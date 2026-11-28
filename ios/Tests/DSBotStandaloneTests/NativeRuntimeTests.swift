@@ -359,7 +359,9 @@ final class NativeRuntimeTests: XCTestCase {
                 .appendingPathComponent("meta.db")
             try FileManager.default.createSymbolicLink(at: forgedLink, withDestinationURL: privateRootfs)
             do {
-                let unexpectedStream = try await runtime.openPTY(owner: owner, timeoutSeconds: 60)
+                let unexpectedStream = try await runtime.openPTY(
+                    owner: owner, rows: 24, columns: 80, timeoutSeconds: 60
+                )
                 _ = unexpectedStream
                 await runtime.closePTY(owner: owner)
                 XCTFail("The iSH runtime must reject a host symlink from the project to private app data.")
@@ -416,7 +418,9 @@ final class NativeRuntimeTests: XCTestCase {
                 kind: .native,
                 sessionID: "ish-background-\(UUID().uuidString.lowercased())"
             ))
-            let backgroundStream = try await runtime.openPTY(owner: backgroundOwner)
+            let backgroundStream = try await runtime.openPTY(
+                owner: backgroundOwner, rows: 24, columns: 80, timeoutSeconds: 60
+            )
             print("DSBOT_ISH_TEST_STAGE background-pty-opened")
             try await runtime.sendInput(
                 Data("stty -echo\ntrap '' HUP\nsleep 60 &\nprintf '%s%s:%s\\n' DSBOT_ISH_BACKGROUND_ PID \"$!\"\nexit\nexit\n".utf8),
@@ -440,7 +444,9 @@ final class NativeRuntimeTests: XCTestCase {
                 kind: .native,
                 sessionID: "ish-background-check-\(UUID().uuidString.lowercased())"
             ))
-            let verifierStream = try await runtime.openPTY(owner: verifierOwner)
+            let verifierStream = try await runtime.openPTY(
+                owner: verifierOwner, rows: 24, columns: 80, timeoutSeconds: 30
+            )
             print("DSBOT_ISH_TEST_STAGE verifier-pty-opened")
             let persistenceScript = """
             stty -echo
@@ -487,7 +493,9 @@ final class NativeRuntimeTests: XCTestCase {
                 kind: .native,
                 sessionID: "ish-node-coexist-\(UUID().uuidString.lowercased())"
             ))
-            let coexistStream = try await runtime.openPTY(owner: coexistOwner)
+            let coexistStream = try await runtime.openPTY(
+                owner: coexistOwner, rows: 24, columns: 80, timeoutSeconds: 30
+            )
             try await runtime.sendInput(
                 Data("stty -echo\nprintf '%s%s\\n' DSBOT_ISH_NODE_ COEXISTS\nexit\n".utf8),
                 owner: coexistOwner
@@ -558,8 +566,12 @@ final class NativeRuntimeTests: XCTestCase {
                 kind: .native,
                 sessionID: "ish-cwd-b-\(UUID().uuidString.lowercased())"
             ))
-            let cwdStreamA = try await runtime.openPTY(owner: cwdOwnerA)
-            let cwdStreamB = try await runtime.openPTY(owner: cwdOwnerB)
+            let cwdStreamA = try await runtime.openPTY(
+                owner: cwdOwnerA, rows: 24, columns: 80, timeoutSeconds: 30
+            )
+            let cwdStreamB = try await runtime.openPTY(
+                owner: cwdOwnerB, rows: 24, columns: 80, timeoutSeconds: 30
+            )
             defer {
                 Task {
                     await runtime.closePTY(owner: cwdOwnerA)
