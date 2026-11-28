@@ -445,6 +445,54 @@ final class NativeRuntimeTests: XCTestCase {
             XCTAssertEqual(verifierResult.1, 0)
             await runtime.closePTY(owner: verifierOwner)
 
+            let cwdOwnerA = try XCTUnwrap(ARM64GuestPTYOwner(
+                kind: .native,
+                sessionID: "ish-cwd-a-\(UUID().uuidString.lowercased())"
+            ))
+            let cwdOwnerB = try XCTUnwrap(ARM64GuestPTYOwner(
+                kind: .native,
+                sessionID: "ish-cwd-b-\(UUID().uuidString.lowercased())"
+            ))
+            let cwdStreamA = try await runtime.openPTY(owner: cwdOwnerA)
+            let cwdStreamB = try await runtime.openPTY(owner: cwdOwnerB)
+            defer {
+                Task {
+                    await runtime.closePTY(owner: cwdOwnerA)
+                    await runtime.closePTY(owner: cwdOwnerB)
+                }
+            }
+            print("DSBOT_ISH_TEST_STAGE concurrent-cwd-ptys-opened")
+            let cwdBarrier = projectDirectory.appendingPathComponent(
+                "dsbot-cwd-ready-\(UUID().uuidString.lowercased())"
+            )
+            defer { try? FileManager.default.removeItem(at: cwdBarrier) }
+            try await runtime.sendInput(
+                Data("stty -echo\ncd /tmp\ntouch '/workspace/\(cwdBarrier.lastPathComponent)'\nsleep 5\nprintf '%s%s\\n' DSBOT_ISH_CWD_A_ \"$(pwd)\"\nexit\n".utf8),
+                owner: cwdOwnerA
+            )
+            let cwdBarrierDeadline = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: cwdBarrier.path) && Date() < cwdBarrierDeadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard FileManager.default.fileExists(atPath: cwdBarrier.path) else {
+                throw ARM64GuestPTYProtocolError.timeout("iSH session working-directory barrier")
+            }
+            print("DSBOT_ISH_TEST_STAGE cwd-a-is-in-tmp")
+            try await runtime.sendInput(
+                Data("stty -echo\nprintf '%s%s\\n' DSBOT_ISH_CWD_B_ \"$(pwd)\"\nexit\n".utf8),
+                owner: cwdOwnerB
+            )
+            print("DSBOT_ISH_TEST_STAGE cwd-b-shell-sent")
+            let cwdResultB = try await Self.collectISHPTY(cwdStreamB, timeoutSeconds: 15)
+            let cwdResultA = try await Self.collectISHPTY(cwdStreamA, timeoutSeconds: 15)
+            XCTAssertEqual(cwdResultA.1, 0)
+            XCTAssertEqual(cwdResultB.1, 0)
+            XCTAssertTrue(String(decoding: cwdResultA.0, as: UTF8.self).contains("DSBOT_ISH_CWD_A_/tmp"))
+            XCTAssertTrue(String(decoding: cwdResultB.0, as: UTF8.self).contains("DSBOT_ISH_CWD_B_/workspace"))
+            await runtime.closePTY(owner: cwdOwnerA)
+            await runtime.closePTY(owner: cwdOwnerB)
+            print("DSBOT_ISH_TEST_STAGE concurrent-pty-working-directories-isolated")
+
             let host = await MainActor.run { LocalAgentHost.shared }
             if await MainActor.run(body: { host.state == .idle }) { await host.boot() }
             let hostDeadline = Date().addingTimeInterval(60)
