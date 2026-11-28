@@ -448,9 +448,14 @@ final class NativeRuntimeTests: XCTestCase {
                 owner: verifierOwner, rows: 24, columns: 80, timeoutSeconds: 30
             )
             print("DSBOT_ISH_TEST_STAGE verifier-pty-opened")
+            let markerSplit = rootfsMarkerValue.index(
+                rootfsMarkerValue.startIndex,
+                offsetBy: rootfsMarkerValue.count / 2
+            )
+            let markerShellValue = "'\(rootfsMarkerValue[..<markerSplit])''\(rootfsMarkerValue[markerSplit...])'"
             let persistenceScript = """
             stty -echo
-            if [ "$(cat '/etc/\(rootfsMarker)' 2>/dev/null)" != '\(rootfsMarkerValue)' ]; then
+            if [ "$(cat '/etc/\(rootfsMarker)' 2>/dev/null)" != \(markerShellValue) ]; then
               echo DSBOT_ISH_ROOTFS_NOT_PERSISTED
               exit 1
             fi
@@ -465,7 +470,6 @@ final class NativeRuntimeTests: XCTestCase {
             print("DSBOT_ISH_TEST_STAGE background-reap-verified")
             XCTAssertTrue(String(decoding: verifierResult.0, as: UTF8.self).contains("DSBOT_ISH_BACKGROUND_REAPED"))
             XCTAssertTrue(verifierOutput.contains(rootfsMarkerValue))
-            XCTAssertFalse(verifierOutput.contains("DSBOT_ISH_ROOTFS_NOT_PERSISTED"))
             XCTAssertEqual(verifierResult.1, 0)
             print("DSBOT_ISH_TEST_STAGE persistent-fakefs-state-survived-pty-and-validation")
             await runtime.closePTY(owner: verifierOwner)
@@ -588,7 +592,7 @@ final class NativeRuntimeTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: cwdBarrier) }
             defer { try? FileManager.default.removeItem(at: cwdRelease) }
             try await runtime.sendInput(
-                Data("stty -echo\ncd /tmp\ntouch '/workspace/\(cwdBarrier.lastPathComponent)'\nwhile [ ! -e '/workspace/\(cwdRelease.lastPathComponent)' ]; do sleep 1; done\nprintf '%s%s\\n' DSBOT_ISH_CWD_A_ \"$(pwd)\"\nexit\n".utf8),
+                Data("stty -echo\ncd /tmp\ntouch '/workspace/\(cwdBarrier.lastPathComponent)'\nwhile [ ! -e '/workspace/\(cwdRelease.lastPathComponent)' ]; do sleep 1; done\nprintf '%s%s%s\\n' 'DSBOT_ISH_' 'CWD_A_' \"$(pwd)\"\nexit\n".utf8),
                 owner: cwdOwnerA
             )
             let cwdBarrierDeadline = Date().addingTimeInterval(10)
@@ -599,8 +603,10 @@ final class NativeRuntimeTests: XCTestCase {
                 throw ARM64GuestPTYProtocolError.timeout("iSH session working-directory barrier")
             }
             print("DSBOT_ISH_TEST_STAGE cwd-a-is-in-tmp")
+            // Keep the B probe to one compound input line while A is blocked.
+            // Split the marker in the echoed command so only printf can emit it.
             try await runtime.sendInput(
-                Data("stty -echo\nprintf '%s%s\\n' DSBOT_ISH_CWD_B_ \"$(pwd)\"\nexit\n".utf8),
+                Data("printf '%s%s%s\\n' 'DSBOT_ISH_' 'CWD_B_' \"$(pwd)\"; exit\n".utf8),
                 owner: cwdOwnerB
             )
             print("DSBOT_ISH_TEST_STAGE cwd-b-shell-sent")
