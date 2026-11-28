@@ -6,6 +6,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${DSBOT_OUT_DIR:-$ROOT/dist}"
 REPO="${DSBOT_REPOSITORY:-joeshu/dsh-bot}"
 COMMIT="${DSBOT_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}"
+ISH_OUT="${DSBOT_ISH_OUT_DIR:-$ROOT/dist/ish-arm64-ios}"
+ISH_ROOTFS="${DSBOT_ISH_ROOTFS_DIR:-$ISH_OUT/rootfs}"
+ISH_INCLUDE="${DSBOT_ISH_INCLUDE_DIR:-$ISH_OUT/include}"
+ISH_INTERNAL_INCLUDE="${DSBOT_ISH_INTERNAL_INCLUDE_DIR:-$ISH_OUT/include/ish}"
+ISH_LIBRARY="${DSBOT_ISH_LIBRARY_DIR:-$ISH_OUT/libraries/device}"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 BUILD="$(mktemp -d)"
@@ -15,11 +20,36 @@ if [[ "$(node --version)" != "v24.22.3" || "$(npm --version)" != "11.9.0" ]]; th
   echo "Build requires Node v24.22.3 with npm 11.9.0" >&2
   exit 1
 fi
+if [[ -z "${DSBOT_ISH_ROOTFS_DIR:-}" && \
+      ( ! -f "$ISH_ROOTFS/alpine-rootfs.zip" || ! -f "$ISH_LIBRARY/libish.a" || ! -f "$ISH_OUT/runtime-manifest.json" ) ]]; then
+  DSBOT_ISH_OUT_DIR="$ISH_OUT" bash "$ROOT/scripts/build-ish-arm64-ios.sh"
+fi
+if [[ -z "${DSBOT_ISH_ROOTFS_DIR:-}" ]]; then
+  python3 "$ROOT/scripts/verify-ish-arm64-artifact.py" "$ISH_OUT"
+fi
 npm --prefix "$ROOT/kernel/runtime" ci --ignore-scripts --omit=optional --no-audit --no-fund
 python3 "$ROOT/scripts/prepare-dsh-runtime.py"
 python3 "$ROOT/scripts/prepare-python-runtime.py"
 python3 "$ROOT/scripts/prepare-node-mobile-ios.py"
 python3 "$ROOT/scripts/prepare-quickjs.py"
+for required in \
+  "$ISH_ROOTFS/alpine-rootfs.zip" \
+  "$ISH_ROOTFS/rootfs-manifest.json" \
+  "$ISH_ROOTFS/THIRD-PARTY-NOTICES.txt" \
+  "$(dirname "$ISH_ROOTFS")/licenses/LICENSE.md" \
+  "$(dirname "$ISH_ROOTFS")/licenses/LICENSE.IOS" \
+  "$ISH_INCLUDE/ish/ish.h" \
+  "$ISH_LIBRARY/libish.a" \
+  "$ISH_LIBRARY/libish_emu.a" \
+  "$ISH_LIBRARY/libfakefs.a" \
+  "$ISH_LIBRARY/libish_aot.a"; do
+  if [[ ! -f "$required" ]]; then
+    echo "Missing required iSH ARM64 release input: $required" >&2
+    echo "Build it first with scripts/build-ish-arm64-ios.sh." >&2
+    exit 1
+  fi
+done
+ISH_LINK_FLAGS="${DSBOT_ISH_LINK_FLAGS:--lish_emu -lish -lfakefs -force_load $ISH_LIBRARY/libish_aot.a}"
 cd "$ROOT/ios"
 xcodegen generate --spec project.yml
 xcodebuild archive \
@@ -29,6 +59,13 @@ xcodebuild archive \
   -destination 'generic/platform=iOS' \
   -archivePath "$BUILD/DSBotStandalone.xcarchive" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+  DSBOT_ISH_RUNTIME_ENABLED=1 \
+  DSBOT_ISH_SWIFT_CONDITIONS=DSBOT_ISH_RUNTIME_ENABLED \
+  DSBOT_ISH_INCLUDE_DIR="$ISH_INCLUDE" \
+  DSBOT_ISH_INTERNAL_INCLUDE_DIR="$ISH_INTERNAL_INCLUDE" \
+  DSBOT_ISH_LIBRARY_DIR="$ISH_LIBRARY" \
+  DSBOT_ISH_LINK_FLAGS="$ISH_LINK_FLAGS" \
+  DSBOT_ISH_ROOTFS_DIR="$ISH_ROOTFS" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM=""
 

@@ -139,7 +139,7 @@ private final class ISHPTYOutputBuffer: @unchecked Sendable {
     }
 }
 
-/// iSH host actor behind the same DSH Bot and Web PTY contract used by QEMU.
+/// iSH host actor behind the DSH Bot and Web PTY contract.
 /// The rootfs is installed once and mounted for the app lifetime; each owner
 /// receives a host-generated PTY lease and cannot supply a host path.
 public actor ISHLinuxPTYRuntime: LinuxPTYRuntime {

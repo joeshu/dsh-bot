@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Build source-pinned OpenMinis iSH ARM64 libraries and a pinned Alpine fakefs
-# rootfs for iPhoneOS and Simulator. The app runtime remains separately gated
-# until lifecycle, PTY, project routing, and recovery are wired.
+# rootfs for iPhoneOS and Simulator.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -93,10 +92,9 @@ meson setup "$FAKEFSIFY_BUILD" "$OPENMINIS/deps/ish" \
   --buildtype=release -Dlog="" -Dkernel=ish -Dengine=asbestos -Dguest_arch=arm64
 ninja -C "$FAKEFSIFY_BUILD" tools/fakefsify
 
-# Reuse the verified Alpine pin shared with the Linux guest-image builder.
+# Fetch the exact Alpine input used to create the pinned iSH fakefs image.
 MINIROOTFS_SOURCE="$BUILD_ROOT/alpine-minirootfs-source"
-python3 "$ROOT/scripts/prepare-arm64-guest.py" \
-  --minirootfs-only \
+python3 "$ROOT/scripts/prepare-alpine-minirootfs.py" \
   --output "$MINIROOTFS_SOURCE" \
   --cache "$BUILD_ROOT/alpine-cache"
 MINIROOTFS_FILENAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["file"]["path"])' \

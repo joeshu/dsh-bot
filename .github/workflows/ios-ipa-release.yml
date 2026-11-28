@@ -49,7 +49,7 @@ jobs:
           [[ "$IPA_SHA256" =~ ^[a-f0-9]{64}$ ]]
           RUN="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN")"
           jq -e --arg repo "$GITHUB_REPOSITORY" '
-            (.path == ".github/workflows/ios-ipa-build.yml" or .path == ".github/workflows/qemu-ios-tci-runtime.yml")
+            .path == ".github/workflows/ios-ipa-build.yml"
             and .head_repository.full_name == $repo
             and .conclusion == "success"
             and (.event == "push" or .event == "workflow_dispatch")
@@ -65,6 +65,12 @@ jobs:
           path: candidate
           run-id: ${{ inputs.candidate_run }}
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsbot-ish-arm64-source-and-build
+          path: ish-source
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
       - name: Verify and release the archived candidate
         shell: bash
         run: |
@@ -75,15 +81,23 @@ jobs:
           IPA="${IPAS[0]}"
           python3 scripts/verify-unsigned-ipa.py "$IPA" > "$RUNNER_TEMP/current-report.json"
           jq -e --arg hash "$IPA_SHA256" '.sha256 == $hash' "$RUNNER_TEMP/current-report.json" > /dev/null
+          python3 scripts/verify-ish-arm64-artifact.py ish-source
+          IPA_ROOTFS_SHA="$(jq -r '.guestRuntime.rootfsSha256' "$RUNNER_TEMP/current-report.json")"
+          SOURCE_ROOTFS_SHA="$(jq -r '.baseRootfs.image.sha256' ish-source/runtime-manifest.json)"
+          [[ "$IPA_ROOTFS_SHA" == "$SOURCE_ROOTFS_SHA" ]]
+          ISH_SOURCE_ARCHIVE="$RUNNER_TEMP/DSBot-iSH-ARM64-source-and-build.tar.gz"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -czf "$ISH_SOURCE_ARCHIVE" -C ish-source .
+          (cd "$RUNNER_TEMP" && sha256sum "$(basename "$ISH_SOURCE_ARCHIVE")" > "$(basename "$ISH_SOURCE_ARCHIVE").sha256")
           jq -e '
             .guestRuntime.architecture == "arm64"
-            and .guestRuntime.guestTarget == "aarch64-softmmu"
-            and (.componentSizes.qemuFrameworks.uncompressedBytes // 0) > 0
-            and (.componentSizes.guestRuntime.uncompressedBytes // 0) > 0
-            and .runtime.guestTerminal.guestNetwork == false
-            and .runtime.guestTerminal.hostFilesystemMounted == false
+            and .guestRuntime.backend == "iSH ARM64"
+            and (.guestRuntime.rootfsBytes // 0) > 0
+            and (.componentSizes.ishRuntime.uncompressedBytes // 0) > 0
+            and .runtime.guestTerminal.unrestrictedHostFilesystemMounted == false
+            and .runtime.guestTerminal.fakefsPersistent == true
           ' "$RUNNER_TEMP/current-report.json" > /dev/null || {
-            echo "Candidate IPA must contain the isolated ARM64 QEMU guest runtime." >&2
+            echo "Candidate IPA must contain the pinned iSH ARM64 runtime and persistent Alpine fakefs." >&2
             exit 1
           }
           jq -e --arg commit "$CANDIDATE_COMMIT" --slurpfile current "$RUNNER_TEMP/current-report.json" \
@@ -113,14 +127,14 @@ jobs:
               exit 1
             fi
             if jq -e '.releaseEligible == true and .runtime.node.releaseEligible == true' candidate/ipa-report.json > /dev/null; then
-              printf '%s\n' '内嵌 Node.js + DSH 0.2.2-rc.5 iOS 预发布候选。NodeMobile 已达到报告中的安全版本门槛。该 IPA 尚未签名；正式发布前仍需重新签名，并在 iOS 16.4 与当前 iOS 真机完成安装/升级、离线启动、流式对话、取消/后台恢复、会话与 Keychain 恢复、工具批准/拒绝及插件正常/故障恢复验收，再提交对应签名 IPA 的 SHA-256 和设备报告。' \
+              printf '%s\n' '内嵌 Node.js、DSH 0.2.2-rc.5 和 iSH ARM64 的 iOS 预发布候选。随附 iSH 对应源码、构建脚本、锁文件与许可证包。IPA 尚未签名；正式发布前仍需重新签名，并在 iOS 16.4 与当前 iOS 真机完成安装/升级、离线启动、流式对话、取消/后台恢复、会话与 Keychain 恢复、工具批准/拒绝及插件正常/故障恢复验收，再提交对应签名 IPA 的 SHA-256 和设备报告。' \
                 > "$RUNNER_TEMP/release-notes.md"
             else
               BLOCKER="$(jq -r '.runtime.node.releaseBlocker // "NodeMobile release security gate is not satisfied."' candidate/ipa-report.json)"
-              printf '内嵌 Node.js + DSH 0.2.2-rc.5 iOS 预发布候选。NodeMobile 尚未达到报告中的安全版本门槛：%s。只供审核和真机探测；达到门槛并通过真机验收后才能正式发布。\n' "$BLOCKER" \
+              printf '内嵌 Node.js、DSH 0.2.2-rc.5 和 iSH ARM64 的 iOS 预发布候选，并随附 iSH 源码、构建脚本与许可证。NodeMobile 尚未达到报告中的安全版本门槛：%s。只供审核和真机探测；达到门槛并通过真机验收后才能正式发布。\n' "$BLOCKER" \
                 > "$RUNNER_TEMP/release-notes.md"
             fi
-            gh release create "$TAG" "$IPA" candidate/ipa-report.json candidate/SHA256SUMS.txt candidate/source.json \
+            gh release create "$TAG" "$IPA" candidate/ipa-report.json candidate/SHA256SUMS.txt candidate/source.json "$ISH_SOURCE_ARCHIVE" "$ISH_SOURCE_ARCHIVE.sha256" \
               --target "$CANDIDATE_COMMIT" --title "DS Bot iOS $TAG" --prerelease --latest=false \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           else
@@ -136,8 +150,13 @@ jobs:
             for file in "$NAME" ipa-report.json SHA256SUMS.txt source.json; do
               cmp "candidate/$file" "$RUNNER_TEMP/published/$file"
             done
+            (cd "$RUNNER_TEMP/published" && sha256sum -c "$(basename "$ISH_SOURCE_ARCHIVE").sha256")
+            mkdir "$RUNNER_TEMP/published-ish-source"
+            tar -xzf "$RUNNER_TEMP/published/DSBot-iSH-ARM64-source-and-build.tar.gz" -C "$RUNNER_TEMP/published-ish-source"
+            python3 scripts/verify-ish-arm64-artifact.py "$RUNNER_TEMP/published-ish-source"
+            cmp ish-source/SHA256SUMS.txt "$RUNNER_TEMP/published-ish-source/SHA256SUMS.txt"
             {
-              printf '内嵌 Node.js 与 DSH 0.2.2-rc.5 iOS 版。\n\n'
+              printf '内嵌 Node.js、DSH 0.2.2-rc.5 与 iSH ARM64 的 iOS 版。对应 iSH 源码、构建脚本和许可证已作为发布附件提供。\n\n'
               printf '验证记录\n\n%s\n\nIPA SHA-256\n\n%s\n' "$DEVICE_VERIFICATION" "$IPA_SHA256"
             } > "$RUNNER_TEMP/release-notes.md"
             gh release edit "$TAG" --prerelease=false --latest --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -76,12 +76,20 @@ targets:
           if [[ -n "${DSBOT_ISH_ROOTFS_DIR:-}" ]]; then
             source_ish_rootfs="$DSBOT_ISH_ROOTFS_DIR/alpine-rootfs.zip"
             source_ish_manifest="$DSBOT_ISH_ROOTFS_DIR/rootfs-manifest.json"
+            source_ish_notices="$DSBOT_ISH_ROOTFS_DIR/THIRD-PARTY-NOTICES.txt"
+            source_ish_licenses="$(dirname "$DSBOT_ISH_ROOTFS_DIR")/licenses"
             test -f "$source_ish_rootfs"
             test -f "$source_ish_manifest"
+            test -f "$source_ish_notices"
+            test -f "$source_ish_licenses/LICENSE.md"
+            test -f "$source_ish_licenses/LICENSE.IOS"
             app_ish_rootfs="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/DSBotISHRuntime"
             mkdir -p "$app_ish_rootfs"
             /usr/bin/ditto "$source_ish_rootfs" "$app_ish_rootfs/alpine-rootfs.zip"
             /usr/bin/ditto "$source_ish_manifest" "$app_ish_rootfs/rootfs-manifest.json"
+            /usr/bin/ditto "$source_ish_notices" "$app_ish_rootfs/ALPINE-THIRD-PARTY-NOTICES.txt"
+            /usr/bin/ditto "$source_ish_licenses/LICENSE.md" "$app_ish_rootfs/iSH-LICENSE.md"
+            /usr/bin/ditto "$source_ish_licenses/LICENSE.IOS" "$app_ish_rootfs/iSH-LICENSE.IOS"
           fi
     settings:
       base:

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
@@ -89,128 +90,80 @@ PYTHON_RUNTIME_ARTIFACT_SHA256 = {
 }
 
 
-def verify_guest_runtime(archive, prefix, names):
-    root = prefix + "DSBotGuestRuntime/"
-    entries = [name for name in names if name.startswith(root)]
-    if not entries:
-        return None, set()
-    runtime_path = root + "runtime-manifest.json"
-    build_report_path = root + "qemu-build-report.json"
-    guest_notice_path = root + "THIRD-PARTY-NOTICES.txt"
-    qemu_notice_path = root + "THIRD-PARTY-NOTICES-QEMU.md"
-    required = [runtime_path, build_report_path, guest_notice_path, qemu_notice_path,
-                root + "vmlinuz-virt", root + "rootfs.cpio.gz", root + "manifest.json",
-                root + "qemu-simulator-build-report.json"]
+def verify_ish_runtime(archive, prefix, names):
+    root = prefix + "DSBotISHRuntime/"
+    required = (
+        root + "alpine-rootfs.zip",
+        root + "rootfs-manifest.json",
+        root + "ALPINE-THIRD-PARTY-NOTICES.txt",
+        root + "iSH-LICENSE.md",
+        root + "iSH-LICENSE.IOS",
+    )
     for name in required:
         require(name in names and archive.getinfo(name).file_size > 0,
-                f"Incomplete embedded ARM64 guest runtime: {name}")
+                f"Incomplete embedded iSH ARM64 runtime: {name}")
 
-    manifest = json.loads(archive.read(runtime_path))
-    guest_manifest = json.loads(archive.read(root + "manifest.json"))
-    build_report_bytes = archive.read(build_report_path)
-    build_report = json.loads(build_report_bytes)
-    simulator_report_bytes = archive.read(root + "qemu-simulator-build-report.json")
-    simulator_report = json.loads(simulator_report_bytes)
-    require(manifest.get("schema") == 1 and manifest.get("architecture") == "arm64",
-            "Unexpected ARM64 guest runtime manifest")
-    require(hashlib.sha256(build_report_bytes).hexdigest() == manifest.get("qemuBuildReportSha256"),
-            "Embedded QEMU build report digest mismatch")
-    require(hashlib.sha256(simulator_report_bytes).hexdigest() == manifest.get("qemuSimulatorBuildReportSha256"),
-            "Embedded Simulator QEMU build report digest mismatch")
-    guest_files = manifest.get("guestFiles", {})
-    for filename in ("vmlinuz-virt", "rootfs.cpio.gz"):
-        data = archive.read(root + filename)
-        record = guest_files.get(filename, {})
-        require(isinstance(record.get("bytes"), int) and record["bytes"] == len(data)
-                and re.fullmatch(r"[a-f0-9]{64}", record.get("sha256", ""))
-                and hashlib.sha256(data).hexdigest() == record["sha256"],
-                f"Embedded ARM64 guest image digest or size mismatch: {filename}")
-        source_record = guest_manifest.get("files", {}).get(filename, {})
-        require(source_record.get("sha256") == record.get("sha256")
-                and source_record.get("bytes") == record.get("bytes"),
-                f"Guest image does not match its source manifest: {filename}")
-    require(archive.read(guest_notice_path).strip(), "The ARM64 guest license notice is empty")
-    require(b"QEMU" in archive.read(qemu_notice_path).upper(), "The QEMU license notice is missing")
+    manifest = json.loads(archive.read(root + "rootfs-manifest.json"))
+    image = manifest.get("image", {})
+    rootfs_bytes = archive.read(root + "alpine-rootfs.zip")
+    require(manifest.get("schemaVersion") == 1
+            and manifest.get("format") == "iSH fakefs rootfs ZIP"
+            and manifest.get("distribution") == "Alpine Linux"
+            and manifest.get("architecture") == "aarch64"
+            and isinstance(manifest.get("distributionVersion"), str)
+            and bool(manifest["distributionVersion"]),
+            "Unexpected iSH ARM64 fakefs manifest")
+    require(image.get("path") == "rootfs/alpine-rootfs.zip"
+            and image.get("bytes") == len(rootfs_bytes)
+            and re.fullmatch(r"[a-f0-9]{64}", image.get("sha256", ""))
+            and hashlib.sha256(rootfs_bytes).hexdigest() == image["sha256"]
+            and isinstance(image.get("expandedFakefsBytes"), int)
+            and image["expandedFakefsBytes"] > 0
+            and isinstance(image.get("basePackageCount"), int)
+            and image["basePackageCount"] > 0,
+            "Embedded iSH fakefs ZIP does not match its manifest")
 
-    require(build_report.get("platform") == "iOS device",
-            "Embedded QEMU frameworks must be built for iPhoneOS")
-    toolchain = build_report.get("toolchain", {})
-    require(toolchain.get("sdk") == "iphoneos" and toolchain.get("minimumIos") == "15.0",
-            "Unexpected embedded QEMU SDK or deployment target")
-    qemu_report = build_report.get("qemu", {})
-    source_hash = build_report.get("source", {}).get("qemuSourceSha256")
-    require(qemu_report.get("guestTarget") == "aarch64-softmmu"
-            and qemu_report.get("accelerator") == "TCG threaded interpreter"
-            and qemu_report.get("hvf") is False,
-            "Embedded QEMU must use the pinned in-process ARM64 TCG guest target")
-    entry_points = {"qemu_init", "qemu_main_loop", "qemu_cleanup"}
-    require(set(build_report.get("inProcessEntryPoints", {}).get("verified", [])) == entry_points,
-            "Embedded QEMU build is missing verified in-process entry points")
-    require(simulator_report.get("platform") == "iOS Simulator"
-            and simulator_report.get("qemu", {}).get("guestTarget") == "aarch64-softmmu"
-            and simulator_report.get("qemu", {}).get("accelerator") == "TCG threaded interpreter"
-            and simulator_report.get("toolchain", {}).get("sdk") == "iphonesimulator"
-            and simulator_report.get("toolchain", {}).get("minimumIos") == "15.0"
-            and simulator_report.get("source", {}).get("qemuSourceSha256") == source_hash
-            and set(simulator_report.get("inProcessEntryPoints", {}).get("verified", [])) == entry_points,
-            "Embedded Simulator QEMU report does not match the device build")
+    try:
+        with ZipFile(BytesIO(rootfs_bytes)) as rootfs:
+            entries = rootfs.infolist()
+            rootfs_names = {entry.filename for entry in entries}
+            require(len(rootfs_names) == len(entries), "Duplicate entries in iSH fakefs ZIP")
+            for entry in entries:
+                name = entry.filename
+                parts = PurePosixPath(name).parts
+                require(bool(parts) and not name.startswith("/") and "\\" not in name
+                        and all(part not in ("", ".", "..") for part in name.rstrip("/").split("/")),
+                        f"Unsafe path in iSH fakefs ZIP: {name}")
+                require(not stat.S_ISLNK(entry.external_attr >> 16),
+                        f"Symlink in iSH fakefs ZIP: {name}")
+            require(rootfs.testzip() is None, "Corrupt entry in iSH fakefs ZIP")
+    except BadZipFile as error:
+        raise ValueError("Embedded iSH fakefs is not a valid ZIP archive") from error
 
-    frameworks = build_report.get("frameworks")
-    require(isinstance(frameworks, list) and frameworks, "Embedded QEMU build report has no framework inventory")
-    framework_names = set()
-    qemu_cores = []
-    for record in frameworks:
-        name = record.get("name") if isinstance(record, dict) else None
-        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name)
-                and name not in framework_names and name != "NodeMobile",
-                "Embedded QEMU build report contains an invalid or duplicate framework")
-        framework_names.add(name)
-        expected_path = f"runtime/Frameworks/{name}.framework/{name}"
-        require(record.get("path") == expected_path,
-                f"Unexpected embedded QEMU framework path: {name}")
-        embedded_path = prefix + f"Frameworks/{name}.framework/{name}"
-        require(embedded_path in names, f"Missing embedded QEMU framework binary: {name}")
-        binary = archive.read(embedded_path)
-        require(record.get("architectures") == ["arm64"]
-                and record.get("strippedBytes") == len(binary)
-                and re.fullmatch(r"[a-f0-9]{64}", record.get("sha256", ""))
-                and hashlib.sha256(binary).hexdigest() == record["sha256"],
-                f"Embedded QEMU framework does not match its audited report: {name}")
-        verify_macho(binary, "15.0", file_type=6, platform=2, label=f"QEMU framework {name}")
-        if "aarch64-softmmu" in name:
-            qemu_cores.append((name, record))
-    require(len(qemu_cores) == 1, "Expected exactly one embedded QEMU ARM64 softmmu framework")
-    core_name, core = qemu_cores[0]
+    for path in (
+        "alpine-rootfs/data/bin/ash",
+        "alpine-rootfs/data/bin/busybox",
+        "alpine-rootfs/data/lib/apk/db/installed",
+        "alpine-rootfs/meta.db",
+    ):
+        require(path in rootfs_names, f"iSH fakefs ZIP is missing required path: {path}")
+    for name in required[2:]:
+        require(archive.read(name).strip(), f"Empty iSH runtime notice or license: {name}")
 
-    simulator_cores = [record for record in simulator_report.get("frameworks", [])
-                       if isinstance(record, dict) and "aarch64-softmmu" in str(record.get("name", ""))]
-    require(len(simulator_cores) == 1 and simulator_cores[0].get("architectures") == ["arm64"]
-            and re.fullmatch(r"[a-f0-9]{64}", simulator_cores[0].get("sha256", "")),
-            "Embedded Simulator report is missing the audited ARM64 QEMU framework")
-    runtime_qemu = manifest.get("qemu", {})
-    require(runtime_qemu.get("framework") == core_name
-            and runtime_qemu.get("deviceSHA256") == core.get("sha256")
-            and runtime_qemu.get("simulatorSHA256") == simulator_cores[0].get("sha256")
-            and runtime_qemu.get("sourceArchiveSha256") == source_hash
-            and re.fullmatch(r"[a-f0-9]{64}", source_hash or "")
-            and runtime_qemu.get("guestTarget") == "aarch64-softmmu"
-            and runtime_qemu.get("accelerator") == "TCG threaded interpreter"
-            and runtime_qemu.get("inProcessEntryPoints") == sorted(entry_points),
-            "ARM64 guest runtime manifest does not match the audited QEMU build")
-    require(isinstance(runtime_qemu.get("frameworkPayloadBytes"), int)
-            and runtime_qemu["frameworkPayloadBytes"] > 0,
-            "Invalid embedded QEMU framework payload size")
     return {
         "architecture": "arm64",
-        "guestKernelVersion": manifest.get("guestKernelVersion"),
-        "frameworks": len(framework_names),
-        "frameworkPayloadBytes": runtime_qemu["frameworkPayloadBytes"],
-        "guestImageBytes": sum(guest_files[name]["bytes"] for name in ("vmlinuz-virt", "rootfs.cpio.gz")),
-        "frameworkNames": sorted(framework_names),
-        "qemuVersion": runtime_qemu.get("version"),
-        "guestTarget": "aarch64-softmmu",
-        "accelerator": "TCG threaded interpreter",
-    }, framework_names
+        "backend": "iSH ARM64",
+        "distribution": manifest["distribution"],
+        "distributionVersion": manifest["distributionVersion"],
+        "rootfsBytes": len(rootfs_bytes),
+        "rootfsSha256": image["sha256"],
+        "expandedFakefsBytes": image["expandedFakefsBytes"],
+        "basePackageCount": image["basePackageCount"],
+        "persistentFakefs": True,
+        "guestNetwork": None,
+        "hostFilesystemMounted": False,
+        "workspaceBindMount": "/workspace",
+    }, set()
 
 
 def verify_runtime(archive, prefix, names):
@@ -439,6 +392,16 @@ def verify_runtime(archive, prefix, names):
             "The runtime manifest does not declare the mounted DSH Jobs registry and tool controls")
     require("dsh-web-app" in enabled,
             "The runtime manifest does not declare the mounted DSH Web application")
+    guest_terminal = manifest.get("guestTerminal", {})
+    workspace_mount = guest_terminal.get("workspaceBindMount", {})
+    require(guest_terminal.get("architecture") == "arm64"
+            and guest_terminal.get("backend") == "iSH ARM64"
+            and guest_terminal.get("fakefsPersistent") is True
+            and guest_terminal.get("unrestrictedHostFilesystemMounted") is False
+            and guest_terminal.get("guestDiskPersistent") is True
+            and workspace_mount.get("guestPath") == "/workspace"
+            and workspace_mount.get("scope") == "DSH user project files only",
+            "The DSH runtime must route its shell sessions through isolated persistent iSH fakefs")
     web_ui = manifest.get("webUI", {})
     require(web_ui.get("application") == "@deepseek-ai/dsh-web-app"
             and web_ui.get("frontend") == "@deepseek-ai/dsh-web-frontend"
@@ -495,9 +458,8 @@ def verify_runtime(archive, prefix, names):
     require(framework_info.get("MinimumOSVersion") == "14.0", "Unexpected NodeMobile deployment target")
     verify_macho(binary, "14.0", file_type=6, platform=2, label="NodeMobile dynamic library")
 
-    guest_runtime, guest_framework_names = verify_guest_runtime(archive, prefix, names)
-    if guest_runtime is not None:
-        manifest = {**manifest, "guestRuntime": guest_runtime}
+    guest_runtime, guest_framework_names = verify_ish_runtime(archive, prefix, names)
+    manifest = {**manifest, "guestRuntime": guest_runtime}
     framework_entries = {name for name in names if "/Frameworks/" in name and name != prefix + "Frameworks/"}
     allowed_frameworks = {"NodeMobile", *guest_framework_names}
     require(bool(framework_entries), "The IPA is missing the required NodeMobile.framework")
@@ -581,8 +543,8 @@ def inspect(path):
     component_sizes = {
         "appExecutable": component_size(lambda name: name == prefix + executable),
         "nodeMobileFramework": component_size(lambda name: "/Frameworks/NodeMobile.framework/" in name),
-        "qemuFrameworks": component_size(lambda name: "/Frameworks/" in name and "/Frameworks/NodeMobile.framework/" not in name),
-        "guestRuntime": component_size(lambda name: "/DSBotGuestRuntime/" in name),
+        "ishRuntime": component_size(lambda name: "/DSBotISHRuntime/" in name),
+        "ishRootfs": component_size(lambda name: name.endswith("/DSBotISHRuntime/alpine-rootfs.zip")),
         "dshRuntime": component_size(lambda name: "/DSHRuntime/" in name),
         "assets": component_size(lambda name: name == prefix + "Assets.car"),
     }
