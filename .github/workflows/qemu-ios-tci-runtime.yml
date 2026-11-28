@@ -309,13 +309,135 @@ jobs:
           DSBOT_GUEST_RUNTIME_DIR: ${{ runner.temp }}/dsbot-ios-guest-runtime
         run: |
           set -euo pipefail
-          SIM_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next(d["udid"] for r, items in sorted(devices.items(), reverse=True) if ".iOS-" in r for d in items if d["name"].startswith("iPhone")))')"
-          xcodebuild test -project DSBotStandalone.xcodeproj -scheme DSBotStandalone \
-            -destination "platform=iOS Simulator,id=$SIM_ID,arch=arm64" \
-            -only-testing:DSBotStandaloneTests/NativeRuntimeTests/testEmbeddedQEMUGuestRunsShellOverRealPTYInSimulator \
-            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/DSBotQEMUGuestTests.xcresult" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO \
-            DSBOT_GUEST_RUNTIME_DIR="$RUNNER_TEMP/dsbot-ios-guest-runtime"
+          export SIM_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next(d["udid"] for r, items in sorted(devices.items(), reverse=True) if ".iOS-" in r for d in items if d["name"].startswith("iPhone")))')"
+          python3 - <<'PY'
+          import os
+          import re
+          import signal
+          import subprocess
+          import sys
+          import threading
+          import time
+          from pathlib import Path
+
+          test_name = "testEmbeddedQEMUGuestRunsShellOverRealPTYInSimulator"
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          result_bundle = runner_temp / "DSBotQEMUGuestTests.xcresult"
+          runtime_dir = runner_temp / "dsbot-ios-guest-runtime"
+          sim_id = os.environ["SIM_ID"]
+          command = [
+              "xcodebuild", "test",
+              "-project", "DSBotStandalone.xcodeproj",
+              "-scheme", "DSBotStandalone",
+              "-destination", f"platform=iOS Simulator,id={sim_id},arch=arm64",
+              f"-only-testing:DSBotStandaloneTests/NativeRuntimeTests/{test_name}",
+              "-parallel-testing-enabled", "NO",
+              "-resultBundlePath", str(result_bundle),
+              "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
+              "ENABLE_USER_SCRIPT_SANDBOXING=NO",
+              f"DSBOT_GUEST_RUNTIME_DIR={runtime_dir}",
+          ]
+
+          output_lines = []
+          output_lock = threading.Lock()
+
+          def capture_output(pipe):
+              for raw_line in iter(pipe.readline, b""):
+                  line = raw_line.decode("utf-8", errors="replace")
+                  with output_lock:
+                      output_lines.append(line)
+              pipe.close()
+
+          def output_text():
+              with output_lock:
+                  return "".join(output_lines)
+
+          def has_passing_summary(log):
+              case_passed = re.search(
+                  rf"Test Case '.*{re.escape(test_name)}.*' passed \(", log
+              ) is not None
+              one_test_zero_failures = re.search(
+                  r"Executed 1 test, with 0 failures(?: \(0 unexpected\))? in ", log
+              ) is not None
+              selected_suite_passed = "Test Suite 'Selected tests' passed" in log
+              return case_passed and one_test_zero_failures and selected_suite_passed
+
+          process = subprocess.Popen(
+              command,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              start_new_session=True,
+          )
+          reader = threading.Thread(target=capture_output, args=(process.stdout,), daemon=True)
+          reader.start()
+
+          # This step includes a cold Xcode build, so keep the existing 15-minute
+          # ceiling. Once XCTest itself has emitted a full 1/1, 0-failure result,
+          # only allow a short grace period for xcodebuild's Simulator teardown.
+          deadline = time.monotonic() + 14 * 60
+          passed_summary = False
+          while time.monotonic() < deadline:
+              if has_passing_summary(output_text()):
+                  passed_summary = True
+                  break
+              if process.poll() is not None:
+                  reader.join(timeout=5)
+                  passed_summary = has_passing_summary(output_text())
+                  break
+              time.sleep(0.5)
+
+          if passed_summary and process.poll() is None:
+              try:
+                  process.wait(timeout=20)
+              except subprocess.TimeoutExpired:
+                  print(
+                      "XCTest passed; terminating xcodebuild after its Simulator teardown hang.",
+                      file=sys.stderr,
+                  )
+                  try:
+                      os.killpg(process.pid, signal.SIGTERM)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      process.wait()
+          elif not passed_summary and process.poll() is None:
+              print("QEMU Simulator XCTest did not report a passing 1/1 result before the deadline.", file=sys.stderr)
+              try:
+                  os.killpg(process.pid, signal.SIGTERM)
+              except ProcessLookupError:
+                  pass
+              try:
+                  process.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  process.wait()
+
+          reader.join(timeout=5)
+          log = output_text()
+          print(log, end="" if log.endswith("\n") else "\n")
+          if not passed_summary:
+              sys.exit(process.returncode if process.returncode not in (None, 0) else 1)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write(
+                      f"QEMU iOS Simulator integration: `{test_name}` passed (1 test, 0 failures).\n"
+                  )
+                  if process.returncode != 0:
+                      summary.write(
+                          "`xcodebuild` did not exit cleanly after XCTest completed; the passing XCTest summary was verified before cleanup.\n"
+                      )
+          PY
 
       - name: Build and verify the terminal-capable unsigned IPA
         shell: bash
