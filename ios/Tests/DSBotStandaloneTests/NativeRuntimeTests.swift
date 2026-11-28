@@ -333,7 +333,7 @@ final class NativeRuntimeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: rootfsArchive.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
 
-        let runtime = ISHLinuxPTYRuntime()
+        let runtime = LinuxPTYRuntimeRegistry.shared
         let owner = try XCTUnwrap(ARM64GuestPTYOwner(
             kind: .native,
             sessionID: "ish-simulator-\(UUID().uuidString.lowercased())"
@@ -378,8 +378,11 @@ final class NativeRuntimeTests: XCTestCase {
             )
             print("DSBOT_ISH_TEST_STAGE pty-opened")
             let workspaceProbe = "dsbot-project-\(UUID().uuidString.lowercased())"
+            let rootfsMarker = "dsbot-rootfs-persist-\(UUID().uuidString.lowercased())"
+            let rootfsMarkerValue = "DSBOT_ISH_ROOTFS_PERSISTED_\(UUID().uuidString.lowercased())"
             let workspaceScript = """
             stty -echo
+            printf '%s\\n' '\(rootfsMarkerValue)' > '/etc/\(rootfsMarker)'
             printf '%s\\n' 'shared project file' > '/workspace/\(workspaceProbe)'
             if [ -e '/workspace/\(privateSentinel.lastPathComponent)' ]; then echo DSBOT_PRIVATE_'DATA_EXPOSED'; exit 1; fi
             if ln -s /Library/Application\\ Support/DSBot /workspace/DSBOT_SYMLINK_ESCAPE 2>/dev/null; then
@@ -406,6 +409,8 @@ final class NativeRuntimeTests: XCTestCase {
             XCTAssertFalse(workspaceOutput.contains("DSBOT_SYMLINK_ESCAPE_ALLOWED"))
             XCTAssertEqual(result.1, 0)
             await runtime.closePTY(owner: owner)
+            try await runtime.validateBundledResources()
+            print("DSBOT_ISH_TEST_STAGE existing-rootfs-revalidated")
 
             let backgroundOwner = try XCTUnwrap(ARM64GuestPTYOwner(
                 kind: .native,
@@ -437,61 +442,27 @@ final class NativeRuntimeTests: XCTestCase {
             ))
             let verifierStream = try await runtime.openPTY(owner: verifierOwner)
             print("DSBOT_ISH_TEST_STAGE verifier-pty-opened")
+            let persistenceScript = """
+            stty -echo
+            if [ "$(cat '/etc/\(rootfsMarker)' 2>/dev/null)" != '\(rootfsMarkerValue)' ]; then
+              echo DSBOT_ISH_ROOTFS_NOT_PERSISTED
+              exit 1
+            fi
+            cat '/etc/\(rootfsMarker)'
+            rm -f '/etc/\(rootfsMarker)'
+            """
+            try await runtime.sendInput(Data((persistenceScript + "\n").utf8), owner: verifierOwner)
             let reapScript = "stty -echo\ni=0\nwhile [ -e /proc/\(guestPID) ] && [ \"$i\" -lt 4 ]; do sleep 1; i=$((i + 1)); done\nif [ -e /proc/\(guestPID) ]; then echo DSBOT_ISH_BACKGROUND_LEAK; exit 1; fi\necho DSBOT_ISH_BACKGROUND_REAPED\nexit\n"
             try await runtime.sendInput(Data(reapScript.utf8), owner: verifierOwner)
             let verifierResult = try await Self.collectISHPTY(verifierStream, timeoutSeconds: 20)
+            let verifierOutput = String(decoding: verifierResult.0, as: UTF8.self)
             print("DSBOT_ISH_TEST_STAGE background-reap-verified")
             XCTAssertTrue(String(decoding: verifierResult.0, as: UTF8.self).contains("DSBOT_ISH_BACKGROUND_REAPED"))
+            XCTAssertTrue(verifierOutput.contains(rootfsMarkerValue))
+            XCTAssertFalse(verifierOutput.contains("DSBOT_ISH_ROOTFS_NOT_PERSISTED"))
             XCTAssertEqual(verifierResult.1, 0)
+            print("DSBOT_ISH_TEST_STAGE persistent-fakefs-state-survived-pty-and-validation")
             await runtime.closePTY(owner: verifierOwner)
-
-            let cwdOwnerA = try XCTUnwrap(ARM64GuestPTYOwner(
-                kind: .native,
-                sessionID: "ish-cwd-a-\(UUID().uuidString.lowercased())"
-            ))
-            let cwdOwnerB = try XCTUnwrap(ARM64GuestPTYOwner(
-                kind: .native,
-                sessionID: "ish-cwd-b-\(UUID().uuidString.lowercased())"
-            ))
-            let cwdStreamA = try await runtime.openPTY(owner: cwdOwnerA)
-            let cwdStreamB = try await runtime.openPTY(owner: cwdOwnerB)
-            defer {
-                Task {
-                    await runtime.closePTY(owner: cwdOwnerA)
-                    await runtime.closePTY(owner: cwdOwnerB)
-                }
-            }
-            print("DSBOT_ISH_TEST_STAGE concurrent-cwd-ptys-opened")
-            let cwdBarrier = projectDirectory.appendingPathComponent(
-                "dsbot-cwd-ready-\(UUID().uuidString.lowercased())"
-            )
-            defer { try? FileManager.default.removeItem(at: cwdBarrier) }
-            try await runtime.sendInput(
-                Data("stty -echo\ncd /tmp\ntouch '/workspace/\(cwdBarrier.lastPathComponent)'\nsleep 5\nprintf '%s%s\\n' DSBOT_ISH_CWD_A_ \"$(pwd)\"\nexit\n".utf8),
-                owner: cwdOwnerA
-            )
-            let cwdBarrierDeadline = Date().addingTimeInterval(10)
-            while !FileManager.default.fileExists(atPath: cwdBarrier.path) && Date() < cwdBarrierDeadline {
-                try await Task.sleep(nanoseconds: 50_000_000)
-            }
-            guard FileManager.default.fileExists(atPath: cwdBarrier.path) else {
-                throw ARM64GuestPTYProtocolError.timeout("iSH session working-directory barrier")
-            }
-            print("DSBOT_ISH_TEST_STAGE cwd-a-is-in-tmp")
-            try await runtime.sendInput(
-                Data("stty -echo\nprintf '%s%s\\n' DSBOT_ISH_CWD_B_ \"$(pwd)\"\nexit\n".utf8),
-                owner: cwdOwnerB
-            )
-            print("DSBOT_ISH_TEST_STAGE cwd-b-shell-sent")
-            let cwdResultB = try await Self.collectISHPTY(cwdStreamB, timeoutSeconds: 15)
-            let cwdResultA = try await Self.collectISHPTY(cwdStreamA, timeoutSeconds: 15)
-            XCTAssertEqual(cwdResultA.1, 0)
-            XCTAssertEqual(cwdResultB.1, 0)
-            XCTAssertTrue(String(decoding: cwdResultA.0, as: UTF8.self).contains("DSBOT_ISH_CWD_A_/tmp"))
-            XCTAssertTrue(String(decoding: cwdResultB.0, as: UTF8.self).contains("DSBOT_ISH_CWD_B_/workspace"))
-            await runtime.closePTY(owner: cwdOwnerA)
-            await runtime.closePTY(owner: cwdOwnerB)
-            print("DSBOT_ISH_TEST_STAGE concurrent-pty-working-directories-isolated")
 
             let host = await MainActor.run { LocalAgentHost.shared }
             if await MainActor.run(body: { host.state == .idle }) { await host.boot() }
@@ -526,6 +497,119 @@ final class NativeRuntimeTests: XCTestCase {
             XCTAssertTrue(coexistOutput.contains("DSBOT_ISH_NODE_COEXISTS"))
             XCTAssertEqual(coexistResult.1, 0)
             await runtime.closePTY(owner: coexistOwner)
+
+            let botResult = try await ARM64GuestPTYCommandRunner(runtime: runtime).execute(
+                command: "printf '%s\\n' DSBOT_ISH_BOT_TERMINAL_OK",
+                sessionID: "ish-bot-\(UUID().uuidString.lowercased())",
+                turnID: UUID().uuidString.lowercased(),
+                timeoutSeconds: 30
+            )
+            XCTAssertTrue(botResult.output.contains("DSBOT_ISH_BOT_TERMINAL_OK"))
+            XCTAssertEqual(botResult.exitCode, 0)
+            print("DSBOT_ISH_TEST_STAGE bot-command-runner-uses-ish")
+
+            let webTerminal = ARM64GuestPTYWebTerminal(runtime: runtime)
+            let webSession = try await webTerminal.open(
+                ownerSessionID: "ish-web-\(UUID().uuidString.lowercased())"
+            )
+            defer { Task { await webTerminal.close(sessionID: webSession) } }
+            try await webTerminal.write(
+                "stty -echo\nprintf '%s\\n' 'DSBOT_ISH_WEB_TERMINAL_OK'\n",
+                sessionID: webSession
+            )
+            var webOutput = Data()
+            var webExitCode: Int?
+            let webMarker = Data("DSBOT_ISH_WEB_TERMINAL_OK".utf8)
+            let webOutputDeadline = Date().addingTimeInterval(10)
+            while webOutput.range(of: webMarker) == nil && webExitCode == nil && Date() < webOutputDeadline {
+                let chunk = try await webTerminal.read(sessionID: webSession)
+                if let encoded = chunk["output"] as? String, let bytes = Data(base64Encoded: encoded) {
+                    webOutput.append(bytes)
+                }
+                if chunk["done"] as? Bool == true {
+                    webExitCode = chunk["exitCode"] as? Int
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            XCTAssertTrue(String(decoding: webOutput, as: UTF8.self).contains("DSBOT_ISH_WEB_TERMINAL_OK"))
+            XCTAssertEqual(webExitCode, nil)
+            try await webTerminal.write("exit\n", sessionID: webSession)
+            let webExitDeadline = Date().addingTimeInterval(10)
+            while webExitCode == nil && Date() < webExitDeadline {
+                let chunk = try await webTerminal.read(sessionID: webSession)
+                if let encoded = chunk["output"] as? String, let bytes = Data(base64Encoded: encoded) {
+                    webOutput.append(bytes)
+                }
+                if chunk["done"] as? Bool == true {
+                    webExitCode = chunk["exitCode"] as? Int
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            XCTAssertEqual(webExitCode, 0)
+            await webTerminal.close(sessionID: webSession)
+            print("DSBOT_ISH_TEST_STAGE web-terminal-controller-uses-ish")
+            let cwdOwnerA = try XCTUnwrap(ARM64GuestPTYOwner(
+                kind: .native,
+                sessionID: "ish-cwd-a-\(UUID().uuidString.lowercased())"
+            ))
+            let cwdOwnerB = try XCTUnwrap(ARM64GuestPTYOwner(
+                kind: .native,
+                sessionID: "ish-cwd-b-\(UUID().uuidString.lowercased())"
+            ))
+            let cwdStreamA = try await runtime.openPTY(owner: cwdOwnerA)
+            let cwdStreamB = try await runtime.openPTY(owner: cwdOwnerB)
+            defer {
+                Task {
+                    await runtime.closePTY(owner: cwdOwnerA)
+                    await runtime.closePTY(owner: cwdOwnerB)
+                }
+            }
+            print("DSBOT_ISH_TEST_STAGE concurrent-cwd-ptys-opened")
+            let cwdBarrier = projectDirectory.appendingPathComponent(
+                "dsbot-cwd-ready-\(UUID().uuidString.lowercased())"
+            )
+            let cwdRelease = projectDirectory.appendingPathComponent(
+                "dsbot-cwd-release-\(UUID().uuidString.lowercased())"
+            )
+            defer { try? FileManager.default.removeItem(at: cwdBarrier) }
+            defer { try? FileManager.default.removeItem(at: cwdRelease) }
+            try await runtime.sendInput(
+                Data("stty -echo\ncd /tmp\ntouch '/workspace/\(cwdBarrier.lastPathComponent)'\nwhile [ ! -e '/workspace/\(cwdRelease.lastPathComponent)' ]; do sleep 1; done\nprintf '%s%s\\n' DSBOT_ISH_CWD_A_ \"$(pwd)\"\nexit\n".utf8),
+                owner: cwdOwnerA
+            )
+            let cwdBarrierDeadline = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: cwdBarrier.path) && Date() < cwdBarrierDeadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard FileManager.default.fileExists(atPath: cwdBarrier.path) else {
+                throw ARM64GuestPTYProtocolError.timeout("iSH session working-directory barrier")
+            }
+            print("DSBOT_ISH_TEST_STAGE cwd-a-is-in-tmp")
+            try await runtime.sendInput(
+                Data("stty -echo\nprintf '%s%s\\n' DSBOT_ISH_CWD_B_ \"$(pwd)\"\nexit\n".utf8),
+                owner: cwdOwnerB
+            )
+            print("DSBOT_ISH_TEST_STAGE cwd-b-shell-sent")
+            let cwdResultB = try await Self.collectISHPTY(
+                cwdStreamB, timeoutSeconds: 15, operation: "concurrent iSH cwd session B"
+            )
+            print("DSBOT_ISH_TEST_STAGE cwd-b-shell-exited")
+            try Data().write(to: cwdRelease, options: .atomic)
+            let cwdResultA = try await Self.collectISHPTY(
+                cwdStreamA, timeoutSeconds: 15, operation: "concurrent iSH cwd session A"
+            )
+            print("DSBOT_ISH_TEST_STAGE cwd-a-shell-exited")
+            XCTAssertEqual(cwdResultA.1, 0)
+            XCTAssertEqual(cwdResultB.1, 0)
+            let cwdOutputA = String(decoding: cwdResultA.0, as: UTF8.self)
+            let cwdOutputB = String(decoding: cwdResultB.0, as: UTF8.self)
+            XCTAssertTrue(cwdOutputA.contains("DSBOT_ISH_CWD_A_/tmp"), cwdOutputA.suffix(256).description)
+            XCTAssertTrue(cwdOutputB.contains("DSBOT_ISH_CWD_B_/workspace"), cwdOutputB.suffix(256).description)
+            await runtime.closePTY(owner: cwdOwnerA)
+            await runtime.closePTY(owner: cwdOwnerB)
+            print("DSBOT_ISH_TEST_STAGE concurrent-pty-working-directories-isolated")
             let postISHInfo = try await channel.request("agent.info", timeoutSeconds: 30)
             _ = try await channel.request("session.list", timeoutSeconds: 30)
             XCTAssertEqual(postISHInfo["engine"] as? String, "node+dsh")
@@ -540,15 +624,18 @@ final class NativeRuntimeTests: XCTestCase {
 
     private static func collectISHPTY(
         _ stream: AsyncThrowingStream<ARM64GuestPTYEvent, Error>,
-        timeoutSeconds: UInt64
+        timeoutSeconds: UInt64,
+        operation: String = "iSH Simulator shell"
     ) async throws -> (Data, Int32) {
-        try await withThrowingTaskGroup(of: (Data, Int32).self) { group in
+        let capture = ISHPTYOutputCapture()
+        return try await withThrowingTaskGroup(of: (Data, Int32).self) { group in
             group.addTask {
                 var output = Data()
                 for try await event in stream {
                     switch event {
                     case .output(let bytes):
                         output.append(bytes)
+                        capture.append(bytes)
                     case .exited(let status):
                         return (output, status)
                     }
@@ -557,13 +644,40 @@ final class NativeRuntimeTests: XCTestCase {
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: min(timeoutSeconds, 120) * 1_000_000_000)
-                throw ARM64GuestPTYProtocolError.timeout("iSH Simulator shell")
+                let tail = capture.tail()
+                throw ARM64GuestPTYProtocolError.timeout(
+                    "\(operation); output tail: \(tail.debugDescription)"
+                )
             }
             guard let result = try await group.next() else {
                 throw ARM64GuestPTYProtocolError.transportClosed
             }
             group.cancelAll()
             return result
+        }
+    }
+
+    private final class ISHPTYOutputCapture: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes = Data()
+        private let maxBytes = 8 * 1024
+
+        func append(_ data: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            if data.count >= maxBytes {
+                bytes = Data(data.suffix(maxBytes))
+                return
+            }
+            let excess = max(0, bytes.count + data.count - maxBytes)
+            if excess > 0 { bytes.removeFirst(excess) }
+            bytes.append(data)
+        }
+
+        func tail() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return String(decoding: bytes, as: UTF8.self)
         }
     }
 #endif
