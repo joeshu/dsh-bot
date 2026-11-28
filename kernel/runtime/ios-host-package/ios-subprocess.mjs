@@ -74,12 +74,14 @@ export class IOSGuestPTYSubprocess extends SubprocessRuntime {
       }, 120_000, spec.signal)
       spec.signal?.throwIfAborted()
     } catch (error) {
-      if (spec.signal?.aborted) cancelOpen()
+      spec.signal?.removeEventListener('abort', abortHandler)
+      cancelOpen()
       throw error
     }
     const sessionId = opened?.sessionId
     if (typeof sessionId !== 'string' || !/^[a-f0-9-]{36}$/u.test(sessionId)) {
       spec.signal?.removeEventListener('abort', abortHandler)
+      cancelOpen()
       throw new SubprocessError('The native iOS host returned an invalid guest PTY identity.', 'SUBPROCESS_PTY_UNAVAILABLE')
     }
     openedSessionId = sessionId

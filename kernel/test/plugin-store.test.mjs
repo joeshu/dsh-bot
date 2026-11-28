@@ -18,7 +18,7 @@ function makeTgz(files) {
 
 test('classifyPluginPackage blocks core kernel shadowing (#13730/#1305), desktop natives, and exact-peer skew (#13798)', () => {
   const env = {
-    dshVersion: '0.2.2-rc.5',
+    dshVersion: '0.2.3-alpha.3',
     coreBundles: new Set(['@deepseek-ai/dsh', '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-session-query-sqlite']),
   }
 
@@ -39,7 +39,7 @@ test('classifyPluginPackage blocks core kernel shadowing (#13730/#1305), desktop
 
   const ok = classifyPluginPackage({
     name: '@deepseek-ai/dsh-plugin-weather',
-    peerDependencies: { '@deepseek-ai/dsh-base': '0.2.2-rc.5' },
+    peerDependencies: { '@deepseek-ai/dsh-base': '0.2.3-alpha.3' },
   }, env)
   assert.equal(ok.compatible, true)
   assert.equal(ok.status, 'ios-ready')
@@ -97,7 +97,7 @@ test('DSHPluginStore searches, verifies SHA-512, installs native JS plugin, togg
           json: async () => ({
             objects: [
               { package: { name: 'dsh-plugin-translator', version: '1.2.0', description: 'Translate messages', keywords: ['dsh-plugin'] } },
-              { package: { name: '@deepseek-ai/dsh-bash-local', version: '0.2.2-rc.5', description: 'Local shell', keywords: ['dsh-plugin'] } },
+              { package: { name: '@deepseek-ai/dsh-bash-local', version: '0.2.3-alpha.3', description: 'Local shell', keywords: ['dsh-plugin'] } },
             ],
           }),
         }
@@ -137,7 +137,7 @@ test('DSHPluginStore searches, verifies SHA-512, installs native JS plugin, togg
 
     const store = new DSHPluginStore({
       dshHome,
-      dshVersion: '0.2.2-rc.5',
+      dshVersion: '0.2.3-alpha.3',
       coreBundles: ['@deepseek-ai/dsh', '@deepseek-ai/dsh-base'],
       fetchImpl: mockFetch,
     })
@@ -171,8 +171,8 @@ test('DSHPluginStore searches, verifies SHA-512, installs native JS plugin, togg
   }
 })
 
-test('DSH 0.2.2-rc.5 #13792 & engines.dsh guard: blocks known regression & mismatched engines.dsh', () => {
-  const ctx = { dshVersion: '0.2.2-rc.5', coreBundles: new Set(['@deepseek-ai/dsh']) }
+test('DSH 0.2.3-alpha.3 #13792 & engines.dsh guard: blocks known regression & mismatched engines.dsh', () => {
+  const ctx = { dshVersion: '0.2.3-alpha.3', coreBundles: new Set(['@deepseek-ai/dsh']) }
 
   const reg = classifyPluginPackage(
     { name: '@deepseek-ai/dsh-experimental-session-search', version: '0.2.1-alpha.2' },
@@ -189,7 +189,7 @@ test('DSH 0.2.2-rc.5 #13792 & engines.dsh guard: blocks known regression & misma
   assert.equal(badEngine.status, 'version-mismatch')
 
   const okEngine = classifyPluginPackage(
-    { name: '@ash-qw/dsh-theme-prts', version: '4.2.1', engines: { dsh: '0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.5' } },
+    { name: '@ash-qw/dsh-theme-prts', version: '4.2.1', engines: { dsh: '0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.3-alpha.3' } },
     ctx,
   )
   assert.equal(okEngine.compatible, true)

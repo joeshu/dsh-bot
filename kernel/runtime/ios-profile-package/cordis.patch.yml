@@ -17,6 +17,9 @@
     - id: tools
       name: '@deepseek-ai/dsh-tools'
 
+    - id: deepseek-auth
+      name: '@deepseek-ai/dsh-deepseek-auth'
+
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
       config:
@@ -32,8 +35,8 @@
       config:
         agents: []
 
-    - id: tool-executor-native
-      name: '@deepseek-ai/dsh-tool-executor-native'
+    - id: tool-registry-native
+      name: '@deepseek-ai/dsh-tool-registry-native'
 
     - id: ios-keychain-credentials
       name: '@dsbot/dsh-ios-host/credentials'
@@ -243,9 +246,6 @@
     - id: cordis-host-runner
       name: '@deepseek-ai/dsh-cordis-host-runner'
 
-    - id: cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
-
     - id: agent-preset-standard
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -372,7 +372,7 @@
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
 
-    # The official dsh-tool-executor-ptc writes tool/ptc-dispatch and
+    # The official dsh-tool-registry-ptc writes tool/ptc-dispatch and
     # tool/ptc-dispatch-start into the owning session; the iOS adapter below
     # preserves that event contract while adding native approval/cancellation.
     - id: agent-preset-ptc-python
@@ -646,6 +646,9 @@
       name: '@deepseek-ai/dsh-client-connection'
       config:
         trustedHosts: []
+
+    - id: token-auth
+      name: '@deepseek-ai/dsh-host-authentication-token'
 
     - id: file-upload
       name: '@deepseek-ai/dsh-client-file-upload'

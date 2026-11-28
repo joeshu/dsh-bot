@@ -200,6 +200,8 @@ jobs:
         run: bash scripts/build-unsigned-ipa.sh
       - name: Smoke test DSH IPC and SQLite recovery
         run: python3 scripts/smoke-dsh-runtime.py
+      - name: Smoke test native tools and offline Python PTC
+        run: node scripts/smoke-dsh-tools.mjs
       - name: Smoke test DeepSeek search approval and privacy boundaries
         run: python3 scripts/smoke-dsh-web-search.py
       - uses: actions/upload-artifact@v4

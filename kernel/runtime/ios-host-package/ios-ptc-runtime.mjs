@@ -1,8 +1,8 @@
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import {
-  DUNDER_MEMBER,
-  PORTABLE_RESERVED_WORDS,
+  PtcInspectableValue,
+  RESERVED_BINDING_WORDS,
   PtcRuntime,
   RESERVED_BINDING_GLOBALS,
   RESERVED_ERROR_MEMBERS,
@@ -47,7 +47,7 @@ function pythonBindings(bindings) {
   const occupiedGlobals = new Set()
   return bindings.map((namespace) => {
     if (!namespace || typeof namespace.global !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(namespace.global)
-        || PORTABLE_RESERVED_WORDS.has(namespace.global) || RESERVED_BINDING_GLOBALS.has(namespace.global)
+        || RESERVED_BINDING_WORDS.has(namespace.global) || RESERVED_BINDING_GLOBALS.has(namespace.global)
         || !namespace.functions || typeof namespace.functions !== 'object' || Array.isArray(namespace.functions)) {
       throw new TypeError('PTC binding namespace is invalid.')
     }
@@ -60,9 +60,9 @@ function pythonBindings(bindings) {
     if (namespace.errorClass !== undefined) {
       const error = namespace.errorClass
       if (!error || typeof error.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(error.name)
-          || PORTABLE_RESERVED_WORDS.has(error.name) || RESERVED_BINDING_GLOBALS.has(error.name)
+          || RESERVED_BINDING_WORDS.has(error.name) || RESERVED_BINDING_GLOBALS.has(error.name)
           || typeof error.memberNameProperty !== 'string' || !error.memberNameProperty
-          || RESERVED_ERROR_MEMBERS.has(error.memberNameProperty) || DUNDER_MEMBER.test(error.memberNameProperty)) {
+          || RESERVED_ERROR_MEMBERS.has(error.memberNameProperty) || /^__.+__$/.test(error.memberNameProperty)) {
         throw new TypeError('PTC binding error class is invalid.')
       }
       if (occupiedGlobals.has(error.name)) throw new TypeError('PTC binding error class names must be unique and separate from namespaces.')
@@ -77,7 +77,7 @@ function pythonBindings(bindings) {
 }
 
 function failure(kind, message, logs = '') {
-  return { logs: logs ? [logs.slice(0, MAX_OUTPUT_CHARACTERS)] : [], error: { kind, message: String(message).slice(0, 4_000) } }
+  return { output: logs ? [{ type: 'text', text: logs.slice(0, MAX_OUTPUT_CHARACTERS) }] : [], error: { kind, message: String(message).slice(0, 4_000) } }
 }
 
 /** Offline Python/NumPy PTC backend. It gives Python only the approved PTC binding bridge. */
@@ -183,7 +183,11 @@ export class IOSPythonPtcRuntime extends PtcRuntime {
             if (message.error) settle(failure(message.error.kind === 'protocol' ? 'protocol' : 'exception', message.error.message, combined))
             else if (message.hasValue && !isJsonValue(message.value)) settle(failure('invalid-output', 'PTC Python returned a value outside the lossless JSON contract.', combined))
             else if (message.hasValue && jsonByteLength(message.value) > MAX_BINDING_VALUE_BYTES) settle(failure('output-limit', 'PTC Python return value exceeds the 96 KiB result limit.', combined))
-            else settle({ logs: combined ? [combined] : [], ...(message.hasValue ? { value: message.value } : {}) })
+            else {
+              const text = [combined, message.hasValue ? JSON.stringify(message.value) : ''].filter(Boolean).join('\n')
+              settle({ output: text ? [{ type: 'text', text: text.slice(0, MAX_OUTPUT_CHARACTERS) }] : [],
+                outputTruncated: text.length > MAX_OUTPUT_CHARACTERS })
+            }
             return
           }
           if (message?.type !== 'binding.call') return
@@ -205,7 +209,8 @@ export class IOSPythonPtcRuntime extends PtcRuntime {
               const argumentBytes = Buffer.byteLength(message.argsJSON, 'utf8')
               bridgeBytes += argumentBytes
               if (!Number.isFinite(argumentBytes) || bridgeBytes > MAX_BRIDGE_BYTES) throw new Error('PTC tool calls exceeded the 256 KiB total binding traffic limit.')
-              const value = await binding(args)
+              const result = await binding(args)
+              const value = result instanceof PtcInspectableValue ? result.value : result
               if (!isJsonValue(value)) throw new Error('PTC tool returned a value outside the lossless JSON contract.')
               const valueJSON = JSON.stringify(value)
               const valueBytes = Buffer.byteLength(valueJSON, 'utf8')

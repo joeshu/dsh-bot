@@ -481,7 +481,8 @@ public struct VirtualTerminalFeatureView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("清屏") { terminalChannel.clearScreen() }
                     .disabled(!isConnected)
-                Button("重启 Shell") { Task { await restartTerminal() } }
+                Button(isConnected ? "重启 Shell" : "重新打开") { Task { await restartTerminal() } }
+                    .disabled(isConnecting)
             }
         }
         .task {
@@ -495,7 +496,7 @@ public struct VirtualTerminalFeatureView: View {
     }
 
     private var statusText: String {
-        if isConnecting { return "启动中" }
+        if isConnecting { return "正在打开 Linux 终端" }
         if isConnected { return "已连接 · \(rows)×\(columns)" }
         if isDone { return "Shell 已退出" }
         return "未连接"
@@ -999,7 +1000,7 @@ struct AutoReviewDetailView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("自动授权审查").font(.headline)
                         HStack(spacing: 6) {
-                            Text("v0.2.2-rc.5").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
+                            Text("v0.2.3-alpha.3").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                             Text("实验性").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                         }
                     }
@@ -1066,7 +1067,7 @@ struct DiagnosticsFeatureDetailView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("会话数据诊断与统计").font(.headline)
                         HStack(spacing: 6) {
-                            Text("v0.2.2-rc.5").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
+                            Text("v0.2.3-alpha.3").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                             Text("实验性").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                         }
                     }

@@ -124,7 +124,7 @@ def main():
         "maxOutputCharacters": 32000,
         "ptc": {
             "preset": "ptc-python",
-            "executor": "@deepseek-ai/dsh-tool-executor-ptc@0.2.2-rc.5",
+            "executor": "@deepseek-ai/dsh-tool-registry-ptc@0.2.3-alpha.3",
             "language": "python",
             "programFormat": "function-body",
             "approval": "full-source-per-run",

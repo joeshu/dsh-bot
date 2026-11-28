@@ -101,20 +101,20 @@ export function classifyPluginPackage(pkgManifest, { dshVersion, coreBundles }) 
     }
   }
 
-  // Known upstream regression on DSH 0.2.2-rc.5 (Discussion #13792):
+  // Known upstream regression on DSH 0.2.3-alpha.3 (Discussion #13792):
   // @deepseek-ai/dsh-experimental-session-search@0.2.1-alpha.2 breaks the workspace picker.
-  if (name === '@deepseek-ai/dsh-experimental-session-search' && dshVersion === '0.2.2-rc.5') {
+  if (name === '@deepseek-ai/dsh-experimental-session-search' && dshVersion === '0.2.3-alpha.3') {
     const ver = String(pkgManifest?.version ?? '').trim()
     if (!ver || ver === '0.2.1-alpha.2' || ver.startsWith('0.2.1-')) {
       return {
         compatible: false,
         status: 'known-regression',
-        reason: `Plugin "${name}@${ver || 'unknown'}" breaks the workspace picker on DSH 0.2.2-rc.5 (#13792).`,
+        reason: `Plugin "${name}@${ver || 'unknown'}" breaks the workspace picker on DSH 0.2.3-alpha.3 (#13792).`,
       }
     }
   }
 
-  // Verify `engines.dsh` declaration (exact or `||`-separated version list, e.g. "0.2.2-rc.2 || 0.2.2-rc.5")
+  // Verify `engines.dsh` declaration (exact or `||`-separated version list, e.g. "0.2.2-rc.2 || 0.2.3-alpha.3")
   const enginesDsh = pkgManifest?.engines?.dsh
   if (typeof enginesDsh === 'string' && enginesDsh.trim()) {
     const branches = enginesDsh.split('||').map((s) => s.trim()).filter(Boolean)

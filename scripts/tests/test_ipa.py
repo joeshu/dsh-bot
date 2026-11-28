@@ -16,27 +16,27 @@ ipa = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ipa)
 
 PACKAGES = {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-agent": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-agent-loop": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm-deepseek": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-official-bundles": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-http-proxy": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-cmdline": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session-persistence": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session-projection": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-ptc": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-jobs": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-jobs-local": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-jobs": "0.2.2-rc.5",
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-agent": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-agent-loop": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm-deepseek": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-app-boot": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-official-bundles": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-http-proxy": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-cmdline": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session-persistence": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session-projection": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-system-prompt": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-ptc-runtime": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-registry-native": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-registry-ptc": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-jobs": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-jobs-local": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-jobs": "0.2.3-alpha.3",
 }
 TOP_LEVEL = {
     **PACKAGES,
@@ -89,7 +89,7 @@ class IPARegressionTests(unittest.TestCase):
             app_commands += struct.pack("<4I", 0x1D, 16, 0, 0)
         app_binary = struct.pack("<8I", 0xfeedfacf, 0x100000c, 0, 2, 2 + signature, len(app_commands), 0, 0) + app_commands
         node_binary = macho(6, 2, 0x000E0000, dylib_command(0xD, "@rpath/NodeMobile.framework/NodeMobile"))
-        profile_boot_entry_bytes = b"export { runProfile } from './profile-boot-QhDEDXsF.js';"
+        profile_boot_entry_bytes = b"export { runProfile } from './profile-boot-CNviJeja.js';"
         profile_boot_impl_bytes = b"export async function runProfile() {}"
         app_boot_bytes = b'DS_BOT_IOS_HOST platforms.includes("ios")'
         lock = json.dumps({
@@ -104,8 +104,8 @@ class IPARegressionTests(unittest.TestCase):
             },
         }, sort_keys=True).encode()
         runtime = {
-            "dshVersion": "0.2.2-rc.5",
-            "dshSourceCommit": "9c2670d3bce5275e0d1610272958121af87787bb",
+            "dshVersion": "0.2.3-alpha.3",
+            "dshSourceCommit": "841f76d3c51966375ebed9b25512ebce4ac02079",
             "nodeMinimumVersion": "24.9.0",
             "nativePersistence": "node:sqlite DatabaseSync, WAL, synchronous=FULL",
             "releaseEligible": False,
@@ -114,23 +114,23 @@ class IPARegressionTests(unittest.TestCase):
                 "unrestrictedHostFilesystemMounted": False, "guestDiskPersistent": True,
                 "workspaceBindMount": {"guestPath": "/workspace", "scope": "DSH user project files only"},
             },
-            "launchLifecycle": "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.2-rc.5",
+            "launchLifecycle": "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.3-alpha.3",
             "officialProfileBoot": {
-                "npmPackage": "@deepseek-ai/dsh@0.2.2-rc.5", "export": "./profile-boot",
+                "npmPackage": "@deepseek-ai/dsh@0.2.3-alpha.3", "export": "./profile-boot",
                 "desktopDependenciesExcluded": True, "license": "MIT",
                 "entrySha256": hashlib.sha256(profile_boot_entry_bytes).hexdigest(),
                 "implementationSha256": hashlib.sha256(profile_boot_impl_bytes).hexdigest(),
             },
             "iosPlatformLoaderPatch": {
-                "package": "@deepseek-ai/dsh-app-boot@0.2.2-rc.5",
+                "package": "@deepseek-ai/dsh-app-boot@0.2.3-alpha.3",
                 "mapsIosHostToDarwinBundleDeclarations": True,
                 "sha256": hashlib.sha256(app_boot_bytes).hexdigest(),
             },
             "iosProfile": {"name": "dsbot-ios", "bundle": "@dsbot/dsh-ios-profile"},
             "packageLockSha256": hashlib.sha256(lock).hexdigest(),
             "backgroundJobs": {
-                "registry": "@deepseek-ai/dsh-jobs-local@0.2.2-rc.5",
-                "controls": "@deepseek-ai/dsh-tool-jobs@0.2.2-rc.5",
+                "registry": "@deepseek-ai/dsh-jobs-local@0.2.3-alpha.3",
+                "controls": "@deepseek-ai/dsh-tool-jobs@0.2.3-alpha.3",
                 "producer": "python_job_start",
                 "ownerScope": "one native non-private Bot session",
                 "maxConcurrentPerSession": 1,
@@ -152,7 +152,7 @@ class IPARegressionTests(unittest.TestCase):
             "topLevelPackages": TOP_LEVEL,
             "enabledUpstreamPlugins": ["dsh-agent", "dsh-agent-loop", "dsh-session", "dsh-web-app",
                                        "dsh-session-projection", "dsh-llm", "dsh-llm-deepseek-api-key",
-                                       "dsh-system-prompt", "dsh-tools", "dsh-tool-executor-native",
+                                       "dsh-system-prompt", "dsh-tools", "dsh-tool-registry-native",
                                        "dsh-jobs-local", "dsh-tool-jobs"],
             "webUI": {"application": "@deepseek-ai/dsh-web-app", "frontend": "@deepseek-ai/dsh-web-frontend",
                       "communityPluginPrefix": "dsh-client-ui-"},
@@ -172,7 +172,7 @@ class IPARegressionTests(unittest.TestCase):
                 "pythonMemoryLimitBytes": 268435456, "maxExecutionSeconds": 45,
                 "maxCodeCharacters": 16000, "maxOutputCharacters": 32000,
                 "ptc": {
-                    "preset": "ptc-python", "executor": "@deepseek-ai/dsh-tool-executor-ptc@0.2.2-rc.5",
+                    "preset": "ptc-python", "executor": "@deepseek-ai/dsh-tool-registry-ptc@0.2.3-alpha.3",
                     "language": "python", "programFormat": "function-body", "approval": "full-source-per-run",
                     "retainsState": False, "maxExecutionSeconds": 120, "maxNestedCalls": 60,
                     "maxParallelNestedCalls": 2, "maxBindingBytes": 262144, "maxBindingValueBytes": 96000,
@@ -260,7 +260,7 @@ class IPARegressionTests(unittest.TestCase):
             archive.writestr(base + "DSHRuntime/sqlite-session-persistence.mjs", b"// persistence")
             archive.writestr(base + "DSHRuntime/ipc-protocol.mjs", b"// protocol")
             archive.writestr(base + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot.js", profile_boot_entry_bytes)
-            archive.writestr(base + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot-QhDEDXsF.js", profile_boot_impl_bytes)
+            archive.writestr(base + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot-CNviJeja.js", profile_boot_impl_bytes)
             archive.writestr(base + "DSHRuntime/vendor/dsh-profile-boot/LICENSE", b"MIT")
             archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js", app_boot_bytes)
             archive.writestr(base + "DSHRuntime/node_modules/@dsbot/dsh-ios-profile/package.json", json.dumps({
@@ -270,12 +270,12 @@ class IPARegressionTests(unittest.TestCase):
                              b"@deepseek-ai/dsh-agent @deepseek-ai/dsh-agent-loop @deepseek-ai/dsh-session @deepseek-ai/dsh-session-projection @deepseek-ai/dsh-llm-deepseek-api-key @deepseek-ai/dsh-web-app @deepseek-ai/dsh-jobs-local @deepseek-ai/dsh-tool-jobs @dsbot/dsh-ios-host/native-tools @dsbot/dsh-ios-host/session-persistence @dsbot/dsh-ios-host/ios-subprocess @dsbot/dsh-ios-host/ios-ptc-runtime @dsbot/dsh-ios-host/ios-ptc-executor ptc-python tool/ptc-dispatch")
             archive.writestr(base + "DSHRuntime/node_modules/@dsbot/dsh-ios-host/package.json",
                              json.dumps({"name": "@dsbot/dsh-ios-host", "dependencies": {
-                                 "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.5",
-                                 "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
-                                 "@deepseek-ai/dsh-tool-executor-ptc": "0.2.2-rc.5",
+                                 "@deepseek-ai/dsh-ptc-runtime": "0.2.3-alpha.3",
+                                 "@deepseek-ai/dsh-subprocess": "0.2.3-alpha.3",
+                                 "@deepseek-ai/dsh-tool-registry-ptc": "0.2.3-alpha.3",
                              }}).encode())
             archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-subprocess/package.json",
-                             json.dumps({"version": "0.2.2-rc.5"}).encode())
+                             json.dumps({"version": "0.2.3-alpha.3"}).encode())
             for name in ["index.mjs", "credentials.mjs", "session-persistence.mjs", "native-tools.mjs",
                          "approval.mjs", "ios-python-tool.mjs", "python-execution.mjs", "python-worker.mjs",
                          "python-worker-gate.mjs", "ios-python-jobs.mjs", "ios-ptc-runtime.mjs", "ios-ptc-python-worker.mjs", "ios-ptc-executor.mjs"] + sorted(

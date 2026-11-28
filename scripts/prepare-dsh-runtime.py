@@ -20,10 +20,10 @@ FILES = {
     "ios-host-package/virtual-terminal-policy.mjs": SOURCE / "ios-host-package" / "virtual-terminal-policy.mjs",
     "ipc-protocol.mjs": ROOT / "kernel" / "runtime" / "ipc-protocol.mjs",
 }
-UPSTREAM_COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
+UPSTREAM_COMMIT = "841f76d3c51966375ebed9b25512ebce4ac02079"
 IOS_PROFILE_BUNDLE = "@dsbot/dsh-ios-profile"
 PROFILE_BOOT_ENTRY = "vendor/dsh-profile-boot/lib/profile-boot.js"
-PROFILE_BOOT_IMPLEMENTATION = "vendor/dsh-profile-boot/lib/profile-boot-QhDEDXsF.js"
+PROFILE_BOOT_IMPLEMENTATION = "vendor/dsh-profile-boot/lib/profile-boot-CNviJeja.js"
 PROFILE_PATCH = SOURCE / "ios-profile-package" / "cordis.patch.yml"
 
 
@@ -102,9 +102,23 @@ def main():
     vendor_destination = DESTINATION / "vendor" / "dsh-profile-boot"
     vendor_destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(vendor_source, vendor_destination, ignore=shutil.ignore_patterns("*.map", ".DS_Store"))
+    # The iOS profile supplies its own Python SDK and isolated Worker. Retain
+    # the upstream registry's nested-call pipeline, logging and approval checks.
+    registry = DESTINATION / "node_modules/@deepseek-ai/dsh-tool-registry-ptc/lib/index.js"
+    source = registry.read_text()
+    for old, new in [
+        ('if (runtime.language !== "typescript")', 'if (!["typescript", "python"].includes(runtime.language))'),
+        ('return runtime.programFormat === "function-body" ? TYPESCRIPT_FUNCTION_FLAVOR',
+         'if (runtime.language === "python") return runCodeFlavor("Python", "Print or return a result.");\n'
+         '\treturn runtime.programFormat === "function-body" ? TYPESCRIPT_FUNCTION_FLAVOR'),
+    ]:
+        if source.count(old) != 1:
+            raise SystemExit("Review iOS Python registry compatibility against the upstream release")
+        source = source.replace(old, new)
+    registry.write_text(source)
     profile_loader = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-app-boot" / "lib" / "index.js"
     add_ios_platform_to_official_profile_loader(profile_loader)
-    client_connection = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-client-connection" / "lib" / "index.js"
+    client_connection = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-host-authentication-token" / "lib" / "index.js"
     relax_loopback_cookie_samesite_for_ios_wkwebview(client_connection)
 
     package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
@@ -112,22 +126,22 @@ def main():
     manifest = {
         "schemaVersion": 1,
         "engine": "DeepSeek Harness Core",
-        "dshVersion": "0.2.2-rc.5",
+        "dshVersion": "0.2.3-alpha.3",
         "dshRepository": "https://github.com/deepseek-ai/deepseek-harness",
         "dshSourceCommit": UPSTREAM_COMMIT,
-        "launchLifecycle": "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.2-rc.5",
+        "launchLifecycle": "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.3-alpha.3",
         "officialProfileBoot": {
-            "npmPackage": "@deepseek-ai/dsh@0.2.2-rc.5",
+            "npmPackage": "@deepseek-ai/dsh@0.2.3-alpha.3",
             "export": "./profile-boot",
             "entry": PROFILE_BOOT_ENTRY,
             "entrySha256": digest(vendor_destination / "lib" / "profile-boot.js"),
             "implementation": PROFILE_BOOT_IMPLEMENTATION,
-            "implementationSha256": digest(vendor_destination / "lib" / "profile-boot-QhDEDXsF.js"),
+            "implementationSha256": digest(vendor_destination / "lib" / "profile-boot-CNviJeja.js"),
             "license": "MIT",
             "desktopDependenciesExcluded": True,
         },
         "iosPlatformLoaderPatch": {
-            "package": "@deepseek-ai/dsh-app-boot@0.2.2-rc.5",
+            "package": "@deepseek-ai/dsh-app-boot@0.2.3-alpha.3",
             "file": "node_modules/@deepseek-ai/dsh-app-boot/lib/index.js",
             "sha256": digest(profile_loader),
             "mapsIosHostToDarwinBundleDeclarations": True,
@@ -183,8 +197,8 @@ def main():
         },
         "pythonRuntime": None,
         "backgroundJobs": {
-            "registry": "@deepseek-ai/dsh-jobs-local@0.2.2-rc.5",
-            "controls": "@deepseek-ai/dsh-tool-jobs@0.2.2-rc.5",
+            "registry": "@deepseek-ai/dsh-jobs-local@0.2.3-alpha.3",
+            "controls": "@deepseek-ai/dsh-tool-jobs@0.2.3-alpha.3",
             "producer": "python_job_start",
             "ownerScope": "one native non-private Bot session",
             "maxConcurrentPerSession": 1,
@@ -229,7 +243,7 @@ def main():
         "The following runtime packages are shipped in DSHRuntime/node_modules.",
         "Their upstream package licenses and notices are retained in each package directory.",
         "",
-        "The DSH profile-boot subpath is vendored from @deepseek-ai/dsh 0.2.2-rc.5 (MIT).",
+        "The DSH profile-boot subpath is vendored from @deepseek-ai/dsh 0.2.3-alpha.3 (MIT).",
         "The package's desktop CLI dependency graph is not included.",
         "",
     ]

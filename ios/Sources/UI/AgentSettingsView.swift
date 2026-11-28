@@ -592,7 +592,7 @@ public struct RuntimeDiagnosticsAndBackupView: View {
         Form {
             Section("运行态与 Jetsam 内存遥测") {
                 LabeledContent("应用版本", value: "\(host.appVersion) (\(host.buildNumber))")
-                LabeledContent("内嵌引擎", value: host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.2-rc.5")
+                LabeledContent("内嵌引擎", value: host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.3-alpha.3")
                 LabeledContent("物理内存 / 压力档位", value: String(format: "%.1f MB (%@)", snap.physFootprintMB, snap.tier.displayName))
                 LabeledContent("剩余可用配额", value: snap.availableMB > 0 ? String(format: "%.0f MB", snap.availableMB) : "模拟器/未知")
                 LabeledContent("V8 Worker 堆上限", value: "\(snap.nodeHeapLimitMB) MB")

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "dshVersion": "0.2.2-rc.5",
+  "dshVersion": "0.2.3-alpha.3",
   "dsBotVersion": "0.3.8",
   "ipcProtocolVersion": "1.0.0",
   "minShellVersion": "0.1.0",

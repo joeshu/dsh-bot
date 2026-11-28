@@ -969,7 +969,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
         sensitive: allowRedteamSensitive,
         permissionMode: normalizedPermissionMode,
       }
-      const globalToolDefs = ctx.tools.definitions()
+      const globalToolDefs = ctx.tools.getAll()
       const globalToolNames = new Set(globalToolDefs.map((tool) => tool.name))
       const thirdPartyTools = enabled
         ? globalToolDefs
@@ -1014,8 +1014,10 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
           text: promptParts.join('\n\n'),
         })
       }
-      if (deny.length) toolRestriction = agentCtx.tools.restrict({ deny })
+      const restrictedNames = deny.filter(name => name !== 'run_code')
+      if (restrictedNames.length) toolRestriction = agentCtx.tools.restrict({ deny: restrictedNames })
       toolGuard = agentCtx.tools.guard((execution) => {
+        if (execution.name === 'run_code' && deny.includes('run_code')) return { reason: 'Tool disabled for this session' }
         if (execution.name === 'subagent') {
           const activeTurn = runtime.activeTurns.get(id)
           if (activeTurn?.isGroup) {
@@ -1321,17 +1323,17 @@ async function boot() {
   runtime.toolSubagentFiber = mountedRows.get('ios-tool-subagent')
   runtime.webSearchFiber = mountedRows.get('ios-web-search')
   const requiredRows = ['session', 'session-projection', 'llm', 'llm-deepseek', 'system-prompt', 'tools',
-    'agent', 'agent-loop', 'tool-executor-native', 'ios-web', 'ios-web-search', 'ios-fs', 'ios-working-directory', 'ios-subagent', 'ios-subagent-in-process', 'ios-tool-subagent',
+    'agent', 'agent-loop', 'tool-registry-native', 'ios-web', 'ios-web-search', 'ios-fs', 'ios-working-directory', 'ios-subagent', 'ios-subagent-in-process', 'ios-tool-subagent',
     'commands', 'token-meter', 'compaction-pruner', 'compaction-basic', 'skill', 'user-approval', 'ios-approval', 'ios-fs-search', 'ios-questions',
     'command-feedback', 'message-feedback', 'session-log-export', 'session-query-sqlite', 'attachments',
-    'agent-preset-registry', 'agent-preset-standard', 'agent-preset-creator', 'agent-preset-minimal', 'cordis-host-runner', 'cordis-inspect-providers', 'user-questions',
+    'agent-preset-registry', 'agent-preset-standard', 'agent-preset-creator', 'agent-preset-minimal', 'cordis-host-runner', 'token-auth', 'user-questions',
     'webserver', 'web-runtime', 'modules', 'connection', 'ios-private-session-access',
     'ios-keychain-credentials', 'ios-session-persistence', 'ios-native-tools', 'ios-subprocess',
     'ios-terminal-controller']
   const inactive = requiredRows.filter((id) => mountedRows.get(id)?.state !== 2)
   if (inactive.length) throw new Error(`Required iOS DSH profile rows are inactive: ${inactive.join(', ')}`)
   const presetFailures = (await ctx.agentPresets.list())
-    .filter((preset) => ['standard', 'cordis', 'minimal'].includes(preset.id) && preset.broken)
+    .filter((preset) => ['standard', 'cordis', 'minimal', 'ptc-python'].includes(preset.id) && preset.broken)
   if (presetFailures.length) {
     throw new Error(`Required iOS DSH modes are unavailable: ${presetFailures.map((preset) => `${preset.id}: ${preset.broken}`).join('; ')}`)
   }
@@ -1653,9 +1655,10 @@ async function boot() {
           }
         }
         if (blockedTools.size > 0 && typeof agentCtx.tools?.restrict === 'function') {
-          try {
-            agentCtx.tools.restrict((tool) => !blockedTools.has(tool.name))
-          } catch {}
+          const denied = [...blockedTools].filter(name => name !== 'run_code')
+          if (denied.length) agentCtx.tools.restrict({ deny: denied })
+          if (blockedTools.has('run_code')) agentCtx.tools.guard(exec =>
+            exec.name === 'run_code' ? { reason: 'Tool disabled for this session' } : undefined)
         }
       }
     }
@@ -1694,14 +1697,17 @@ const webUiInfo = () => {
   const port = ctx?.webServer?.port
   if (!Number.isInteger(port) || port <= 0) return { ready: false, url: '', port: 0 }
   const baseUrl = `http://127.0.0.1:${port}/`
-  const authUrl = typeof ctx?.connection?.authenticatedUrl === 'function'
-    ? ctx.connection.authenticatedUrl(baseUrl)
-    : baseUrl
+  const entries = []
+  ctx.emit('webserver/entry-url', baseUrl, entries)
+  const authUrl = entries.find(entry => entry.label === 'dsh web' && entry.open)?.url
+  if (!authUrl || authUrl === baseUrl || new URL(authUrl).origin !== new URL(baseUrl).origin) {
+    return { ready: false, url: '', port: 0 }
+  }
   return { ready: true, url: authUrl, baseUrl, port }
 }
 
 const runtimeInfo = () => ({
-  engine: 'node+dsh', dshVersion: '0.2.2-rc.5', nodeVersion: process.versions.node,
+  engine: 'node+dsh', dshVersion: '0.2.3-alpha.3', nodeVersion: process.versions.node,
   ipcProtocolVersion: '1.0.0', persistentSessions: true,
   bootLifecycle: 'official-runProfile',
   profile: { name: PROFILE, bundles: runtime.profile?.layers?.map((layer) => layer.packageName) ?? [] },
@@ -2241,7 +2247,7 @@ function prepareUserPluginConfigsOverlay(enabled) {
 }
 
 rpc.handle('plugins.runtime.capabilities', async () => {
-  const defs = typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : []
+  const defs = typeof ctx?.tools?.getAll === 'function' ? ctx.tools.getAll() : []
   const thirdPartyTools = defs
     .filter((tool) => tool?.name && !DISABLED_TOOL_NAMES.has(tool.name) && tool.name !== 'subagent' && !String(tool.name).startsWith('redteam_'))
     .map((tool) => ({
@@ -3865,7 +3871,7 @@ async function runSingleVirtualCommand(term, rawSegment) {
       return term.env.USER || 'ios-sandbox'
 
     case 'uname':
-      return `Darwin DSBot-iOS-Sandbox 24.0.0 arm64 Node/${process.versions.node} DSH/0.2.2-rc.5`
+      return `Darwin DSBot-iOS-Sandbox 24.0.0 arm64 Node/${process.versions.node} DSH/0.2.3-alpha.3`
 
     case 'date':
       return new Date().toISOString()
@@ -4364,13 +4370,13 @@ rpc.handle('devtools.inspect', async () => {
     disabled: Boolean(entry.disabled),
     state: entry.fiber?.state === 2 ? 'active' : entry.fiber?.state === 1 ? 'loading' : 'inactive',
   }))
-  const tools = (ctx?.tools?.definitions?.() ?? []).map((t) => ({
+  const tools = (ctx?.tools?.getAll?.() ?? []).map((t) => ({
     name: String(t.name ?? ''),
     description: String(t.description ?? '').slice(0, 140),
   }))
   return {
     nodeVersion: process.versions.node,
-    dshVersion: '0.2.2-rc.5',
+    dshVersion: '0.2.3-alpha.3',
     uptimeSeconds: Math.round(process.uptime()),
     memory: {
       rssMB: Math.round((mem.rss / 1048576) * 10) / 10,
@@ -4420,7 +4426,7 @@ rpc.handle('devtools.eval', async ({ expression } = {}) => {
       activeTurns: [...runtime.activeTurns.keys()],
       redteamToolsEnabled: runtime.redteamToolsEnabled,
     },
-    tools: (ctx?.tools?.definitions?.() ?? []).map((t) => t.name),
+    tools: (ctx?.tools?.getAll?.() ?? []).map((t) => t.name),
     cordisEntries: [...(ctx?.loader?.entries?.() ?? [])].map((e) => ({
       id: e.options?.id,
       name: e.options?.name,

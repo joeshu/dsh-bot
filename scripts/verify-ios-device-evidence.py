@@ -13,6 +13,7 @@ required = {
     "cleanInstall", "sameIdentityUpgrade", "offlineColdLaunch", "deepSeekStreaming",
     "cancel", "backgroundResume", "sessionRecovery", "keychainRecovery",
     "toolApproval", "toolDenial", "pluginLifecycle", "pluginFailureRecovery",
+    "ishBotTerminal", "ishWebTerminal", "ishColdRelaunch",
 }
 try:
     report = json.load(sys.stdin)
@@ -27,8 +28,9 @@ try:
         if not device["model"].strip() or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", device["ios"]):
             raise ValueError("invalid device model or iOS version")
         versions.add(tuple(map(int, device["ios"].split(".")[:2])))
-        if any(device["results"].get(case) != "pass" for case in required):
-            raise ValueError("a required device scenario did not pass")
+        missing = sorted(case for case in required if device["results"].get(case) != "pass")
+        if missing:
+            raise ValueError(f"{device['model']} (iOS {device['ios']}): missing or failed {', '.join(missing)}")
     if (16, 4) not in versions or len(versions) < 2:
         raise ValueError("record results for iOS 16.4 and a current iOS version")
 except (AttributeError, KeyError, TypeError, ValueError) as error:

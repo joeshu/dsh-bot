@@ -1,4 +1,4 @@
-// Headless DSH 0.2.2-rc.5 Worklet Entry Point for DS-Bot iOS Standalone.
+// Headless DSH 0.2.3-alpha.3 Worklet Entry Point for DS-Bot iOS Standalone.
 // Communicates exclusively with the SwiftUI Native Shell over Bare.IPC (JSON-RPC 2.0).
 
 import { IPC_PROTOCOL_VERSION, IPCRpcEndpoint } from './ipc-protocol.mjs'

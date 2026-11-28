@@ -127,11 +127,11 @@ jobs:
               exit 1
             fi
             if jq -e '.releaseEligible == true and .runtime.node.releaseEligible == true' candidate/ipa-report.json > /dev/null; then
-              printf '%s\n' '内嵌 Node.js、DSH 0.2.2-rc.5 和 iSH ARM64 的 iOS 预发布候选。随附 iSH 对应源码、构建脚本、锁文件与许可证包。IPA 尚未签名；正式发布前仍需重新签名，并在 iOS 16.4 与当前 iOS 真机完成安装/升级、离线启动、流式对话、取消/后台恢复、会话与 Keychain 恢复、工具批准/拒绝及插件正常/故障恢复验收，再提交对应签名 IPA 的 SHA-256 和设备报告。' \
+              printf '%s\n' '内嵌 Node.js、DSH 0.2.3-alpha.3 和 iSH ARM64 的 iOS 预发布候选。随附 iSH 对应源码、构建脚本、锁文件与许可证包。IPA 尚未签名；正式发布前仍需重新签名，并在 iOS 16.4 与当前 iOS 真机完成安装/升级、离线启动、流式对话、取消/后台恢复、会话与 Keychain 恢复、工具批准/拒绝及插件正常/故障恢复验收，再提交对应签名 IPA 的 SHA-256 和设备报告。' \
                 > "$RUNNER_TEMP/release-notes.md"
             else
               BLOCKER="$(jq -r '.runtime.node.releaseBlocker // "NodeMobile release security gate is not satisfied."' candidate/ipa-report.json)"
-              printf '内嵌 Node.js、DSH 0.2.2-rc.5 和 iSH ARM64 的 iOS 预发布候选，并随附 iSH 源码、构建脚本与许可证。NodeMobile 尚未达到报告中的安全版本门槛：%s。只供审核和真机探测；达到门槛并通过真机验收后才能正式发布。\n' "$BLOCKER" \
+              printf '内嵌 Node.js、DSH 0.2.3-alpha.3 和 iSH ARM64 的 iOS 预发布候选，并随附 iSH 源码、构建脚本与许可证。NodeMobile 尚未达到报告中的安全版本门槛：%s。只供审核和真机探测；达到门槛并通过真机验收后才能正式发布。\n' "$BLOCKER" \
                 > "$RUNNER_TEMP/release-notes.md"
             fi
             gh release create "$TAG" "$IPA" candidate/ipa-report.json candidate/SHA256SUMS.txt candidate/source.json "$ISH_SOURCE_ARCHIVE" "$ISH_SOURCE_ARCHIVE.sha256" \
@@ -156,7 +156,7 @@ jobs:
             python3 scripts/verify-ish-arm64-artifact.py "$RUNNER_TEMP/published-ish-source"
             cmp ish-source/SHA256SUMS.txt "$RUNNER_TEMP/published-ish-source/SHA256SUMS.txt"
             {
-              printf '内嵌 Node.js、DSH 0.2.2-rc.5 与 iSH ARM64 的 iOS 版。对应 iSH 源码、构建脚本和许可证已作为发布附件提供。\n\n'
+              printf '内嵌 Node.js、DSH 0.2.3-alpha.3 与 iSH ARM64 的 iOS 版。对应 iSH 源码、构建脚本和许可证已作为发布附件提供。\n\n'
               printf '验证记录\n\n%s\n\nIPA SHA-256\n\n%s\n' "$DEVICE_VERIFICATION" "$IPA_SHA256"
             } > "$RUNNER_TEMP/release-notes.md"
             gh release edit "$TAG" --prerelease=false --latest --notes-file "$RUNNER_TEMP/release-notes.md"

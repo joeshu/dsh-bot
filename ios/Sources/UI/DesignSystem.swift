@@ -894,7 +894,7 @@ public struct DSRuntimeStatusBanner: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.2-rc.5")
+                    Text(host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.3-alpha.3")
                         .font(.subheadline.weight(.semibold))
                     DSStatusBadge(
                         host.isDSHRecoveryMode ? "恢复模式" : statusBadge,

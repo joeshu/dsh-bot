@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { getEventListeners } from 'node:events'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -74,6 +75,24 @@ test('iOS Web PTYs use the ARM64 guest bridge and do not expose host subprocesse
   assert.match(readFileSync(join(repoRoot, 'kernel/runtime/dsh-ios-entry.mjs'), 'utf8'), /'ios-subprocess'/)
   assert.match(runtimeFile('dsh-ios-entry.mjs'), /web_terminal\.resolve_owner/)
   assert.match(host, /web_terminal\.resolve_owner/)
+})
+
+test('a failed PTY open releases its abort listener and cancels the outstanding native request', async () => {
+  const calls = []
+  configureIOSHost({ workspace: '/tmp/dsbot-pty', runtime: {}, rpc: {
+    async request(method, params) {
+      calls.push({ method, params })
+      if (method === 'native.web_terminal.open') throw new Error('open timed out')
+    },
+  } })
+  const controller = new AbortController()
+  const provider = Object.create(IOSGuestPTYSubprocess.prototype)
+  await assert.rejects(provider.spawnTerminal({ argv: ['/bin/sh'], rows: 24, cols: 80,
+    env: { DSH_SESSION_ID: 'owner' }, signal: controller.signal }), /open timed out/)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+  controller.abort()
+  assert.deepEqual(calls.map(call => call.method), ['native.web_terminal.open', 'native.web_terminal.cancel_open'])
+  assert.equal(calls[0].params.requestId, calls[1].params.requestId)
 })
 
 test('iOS subprocess provider restricts execution to a guest shell and forwards PTY controls', async () => {

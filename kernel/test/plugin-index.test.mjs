@@ -91,7 +91,7 @@ test('DSHPluginStore installs from GitHub URL and copies from local folder safel
     }))
     const store = new DSHPluginStore({
       dshHome,
-      dshVersion: '0.2.2-rc.5',
+      dshVersion: '0.2.3-alpha.3',
       coreBundles: ['@deepseek-ai/dsh', '@deepseek-ai/dsh-base'],
       fetchImpl: async () => ({
         ok: true,

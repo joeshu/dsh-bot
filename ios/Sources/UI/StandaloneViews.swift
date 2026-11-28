@@ -335,7 +335,7 @@ public struct ToolsHubTabView: View {
                             icon: "terminal.fill",
                             color: .teal,
                             title: "ARM64 Linux Shell / PTY",
-                            subtitle: "交互式 Alpine Linux 客体终端；每个终端隔离运行，退出后清理临时目录"
+                            subtitle: "在 Alpine Shell 中打开 /workspace 可访问项目文件，关闭终端后文件仍会保留"
                         )
                     }
 

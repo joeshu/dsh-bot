@@ -601,7 +601,7 @@ final class NativeRuntimeTests: XCTestCase {
         let info = try await channel.request("agent.info", timeoutSeconds: 30)
         _ = try await channel.request("session.list", timeoutSeconds: 30)
         XCTAssertEqual(info["engine"] as? String, "node+dsh")
-        XCTAssertEqual(info["dshVersion"] as? String, "0.2.2-rc.5")
+        XCTAssertEqual(info["dshVersion"] as? String, "0.2.3-alpha.3")
         XCTAssertNotNil(info["nodeVersion"] as? String)
         XCTAssertEqual(info["bootLifecycle"] as? String, "official-runProfile")
         let plugins = Set(info["plugins"] as? [String] ?? [])

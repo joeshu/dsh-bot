@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { PROFILE_PATCH_FILENAME, PluginPackages, boot, createRuntimeResolution, initProfile, installFailLoud, loadOverlayPatches, loadProfile, readProfilePatches, reportSkippedBundles, resolveProfileDir } from "@deepseek-ai/dsh-app-boot";
+import { PROFILE_PATCH_FILENAME, PluginPackages, boot, createRuntimeResolution, initProfile, installFailLoud, loadProfile, readProfilePatches, reportBundlePluginWarnings, reportSkippedBundles, resolveProfileDir } from "@deepseek-ai/dsh-app-boot";
 import { PROFILE_TEMPLATES } from "@deepseek-ai/dsh-official-bundles";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import { installProxyFromEnvironment } from "@deepseek-ai/dsh-http-proxy";
@@ -237,13 +237,15 @@ function prepareProfile(name, userLayer = true, fromDefaultProfile) {
 async function composeProfile(name, patchFiles, fromDefaultProfile, resolvedProfile) {
 	const profile = resolvedProfile?.profile ?? prepareProfile(name, true, fromDefaultProfile);
 	if (resolvedProfile !== void 0) writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG);
+	const resolution = await createRuntimeResolution({
+		installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR,
+		profile
+	});
+	reportBundlePluginWarnings(NAME, resolution);
 	return {
 		profile,
-		resolution: await createRuntimeResolution({
-			installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR,
-			profile
-		}),
-		overlays: patchFiles.flatMap((file) => loadOverlayPatches(NAME, resolve(file)))
+		resolution,
+		overlayPaths: patchFiles.map((file) => resolve(file))
 	};
 }
 /**
@@ -307,7 +309,7 @@ async function runProfile(options) {
 			startedBundles: composed.profile.layers.map((layer) => layer.packageName),
 			cwd: process.cwd(),
 			home: resolveDshHome(),
-			overlays: composed.overlays,
+			overlayPaths: composed.overlayPaths,
 			telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED
 		};
 		const ctx = await boot(NAME, rootConfig, readProfilePatches(NAME, profileContext, composed.profile), async (hostCtx) => {

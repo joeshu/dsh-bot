@@ -1,27 +1,22 @@
-import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { iosHost } from './index.mjs'
 
 /** PTC executor with a full-source native approval and preset-unload cancellation. */
-export class IOSPtcExecutor extends PtcExecutor {
+export class IOSPtcExecutor extends PtcToolRegistry {
   constructor(ctx, config) {
-    super(ctx, config)
-    this._transport = undefined
+    super(ctx, { name: 'run_code', config })
+    const execute = this.entry.execute.bind(this.entry)
+    this.entry.execute = (args, exec) => this._execute(execute, args, exec)
     this._runs = new Set()
   }
 
-  requirePtcTransport() {
-    if (this._transport) return this._transport
-    const base = super.requirePtcTransport()
-    const wrapper = Object.create(base)
-    Object.defineProperty(wrapper, 'execute', {
-      enumerable: true,
-      value: (args, exec) => this._execute(base, args, exec),
-    })
-    this._transport = wrapper
-    return wrapper
+  renderSdk(toolStep) {
+    const schemas = this.bindings(toolStep.agent, toolStep).map(tool => projectToolSchema(tool, false))
+    return 'Call Python bindings with await tools["name"]({...}). Available tool schemas:\n' + JSON.stringify(schemas)
   }
 
-  async _execute(base, args, exec) {
+  async _execute(execute, args, exec) {
     const sessionId = exec?.agent?.session?.id
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('PTC Python requires an Agent session.')
     if (exec.agent.session.header?.parentSession != null) {
@@ -59,7 +54,7 @@ export class IOSPtcExecutor extends PtcExecutor {
         ? 'PTC Python run approval was cancelled.'
         : 'The user did not approve this PTC Python run.')
       signal.throwIfAborted()
-      return base.execute(args, { ...exec, signal })
+      return execute(args, { ...exec, signal })
     })()
     run.task = task
     runs.add(run)
@@ -82,7 +77,7 @@ export function apply(ctx, config = {}) {
     maxParallelSubCalls: 2,
     ...config,
   })
-  ctx.tools.setExecutor(executor)
+  executor.mountRoot()
   ctx.effect(() => async () => {
     await executor.dispose()
   }, 'dsbot-ios.ptc-python-executor')

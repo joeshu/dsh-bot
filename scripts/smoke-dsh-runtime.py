@@ -66,7 +66,7 @@ class Peer:
         self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
         while True:
             message = self.receive()
-            if message.get("id") == request_id:
+            if "method" not in message and message.get("id") == request_id:
                 if "error" in message:
                     raise RuntimeError(message["error"].get("message", "DSH RPC failed"))
                 return message.get("result")
@@ -214,9 +214,11 @@ def main():
             peer.start()
             info = peer.request("agent.info")
             if (info.get("engine"), info.get("dshVersion"), info.get("nodeVersion")) != (
-                "node+dsh", "0.2.2-rc.5", "24.22.3",
+                "node+dsh", "0.2.3-alpha.3", "24.22.3",
             ):
                 raise AssertionError(f"Unexpected runtime identity: {info}")
+            if not info.get("webUI", {}).get("ready"):
+                raise AssertionError("Token-authenticated Web entry is unavailable")
             plugins = set(info.get("plugins", []))
             if not {"dsh-agent", "dsh-agent-loop", "dsh-session", "dsh-llm",
                     "dsbot-ios-sqlite-session-persistence"}.issubset(plugins):
@@ -256,7 +258,7 @@ def main():
             contents = [item["content"] for item in recovered.get("messages", [])]
             if contents != ["Durable DSH turn 0", "Durable DSH turn 1"]:
                 raise AssertionError(f"DSH session did not survive runtime restart: {contents}")
-            print("DSH 0.2.2-rc.5 runtime, IPC, credential bridge, endpoint update, plugin restart, rollback, preparation abort, and SQLite recovery passed")
+            print("DSH 0.2.3-alpha.3 runtime, IPC, credential bridge, endpoint update, plugin restart, rollback, preparation abort, and SQLite recovery passed")
         finally:
             stop_runtime(peer, process)
 

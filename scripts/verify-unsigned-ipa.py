@@ -53,27 +53,27 @@ def verify_macho(data, min_os, *, file_type=2, platform=2, required_load=None, l
 
 
 REQUIRED_DSH_PACKAGES = {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-agent": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-agent-loop": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm-deepseek": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session-persistence": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-session-projection": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-executor-ptc": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-jobs": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-jobs-local": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-jobs": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-official-bundles": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-http-proxy": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-cmdline": "0.2.2-rc.5",
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-agent": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-agent-loop": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm-deepseek": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session-persistence": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session-projection": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-system-prompt": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-ptc-runtime": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-registry-native": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-registry-ptc": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-jobs": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-jobs-local": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tool-jobs": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-app-boot": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-official-bundles": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-http-proxy": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-cmdline": "0.2.3-alpha.3",
 }
 MINIMUM_RELEASE_NODE_VERSION = (24, 22, 3)
 PYODIDE_NPM_INTEGRITY = "sha512-TkYrUv9m8QmfImADKRmpwZulL48E0uUaBSO+dvRQKyAJc0qh9gu7jn8btyHPh3NZm1r2IH2YrJhIr7Q2B9urAw=="
@@ -178,7 +178,7 @@ def verify_runtime(archive, prefix, names):
     persistence_path = prefix + "DSHRuntime/sqlite-session-persistence.mjs"
     protocol_path = prefix + "DSHRuntime/ipc-protocol.mjs"
     profile_boot_entry = prefix + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot.js"
-    profile_boot_impl = prefix + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot-QhDEDXsF.js"
+    profile_boot_impl = prefix + "DSHRuntime/vendor/dsh-profile-boot/lib/profile-boot-CNviJeja.js"
     profile_boot_license = prefix + "DSHRuntime/vendor/dsh-profile-boot/LICENSE"
     app_boot_path = prefix + "DSHRuntime/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js"
     ios_profile_package = prefix + "DSHRuntime/node_modules/@dsbot/dsh-ios-profile/package.json"
@@ -208,14 +208,14 @@ def verify_runtime(archive, prefix, names):
     for required in ios_host_files:
         require(required in names and archive.getinfo(required).file_size > 0, f"Missing iOS profile adapter module: {required}")
     manifest = json.loads(archive.read(runtime_path))
-    require(manifest.get("dshVersion") == "0.2.2-rc.5", "Expected the exact DSH 0.2.2-rc.5 core")
-    require(manifest.get("dshSourceCommit") == "9c2670d3bce5275e0d1610272958121af87787bb", "Unexpected DSH upstream source commit")
+    require(manifest.get("dshVersion") == "0.2.3-alpha.3", "Expected the exact DSH 0.2.3-alpha.3 core")
+    require(manifest.get("dshSourceCommit") == "841f76d3c51966375ebed9b25512ebce4ac02079", "Unexpected DSH upstream source commit")
     require(manifest.get("nodeMinimumVersion") == "24.9.0", "Unexpected DSH minimum Node version")
     require(manifest.get("nativePersistence") == "node:sqlite DatabaseSync, WAL, synchronous=FULL", "Missing the native DSH SQLite persistence implementation")
     boot = manifest.get("officialProfileBoot", {})
-    require(manifest.get("launchLifecycle") == "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.2-rc.5",
+    require(manifest.get("launchLifecycle") == "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.3-alpha.3",
             "The iOS runtime does not use the official DSH profile boot lifecycle")
-    require(boot.get("npmPackage") == "@deepseek-ai/dsh@0.2.2-rc.5" and boot.get("export") == "./profile-boot"
+    require(boot.get("npmPackage") == "@deepseek-ai/dsh@0.2.3-alpha.3" and boot.get("export") == "./profile-boot"
             and boot.get("desktopDependenciesExcluded") is True and boot.get("license") == "MIT",
             "The vendored profile boot must come from the exact official DSH subpath, without the desktop umbrella graph")
     require(hashlib.sha256(archive.read(profile_boot_entry)).hexdigest() == boot.get("entrySha256"),
@@ -231,10 +231,10 @@ def verify_runtime(archive, prefix, names):
     require(b"DS_BOT_IOS_HOST" in app_boot_bytes and b"platforms.includes(\"ios\")" in app_boot_bytes,
             "The official profile loader does not include the explicit iOS platform admission shim")
     platform_patch = manifest.get("iosPlatformLoaderPatch", {})
-    require(platform_patch.get("package") == "@deepseek-ai/dsh-app-boot@0.2.2-rc.5"
+    require(platform_patch.get("package") == "@deepseek-ai/dsh-app-boot@0.2.3-alpha.3"
             and platform_patch.get("mapsIosHostToDarwinBundleDeclarations") is True
             and hashlib.sha256(app_boot_bytes).hexdigest() == platform_patch.get("sha256"),
-            "The exact rc.5 iOS platform compatibility patch is missing or has changed")
+            "The exact alpha.3 iOS platform compatibility patch is missing or has changed")
     profile_manifest = json.loads(archive.read(ios_profile_package))
     require(profile_manifest.get("name") == "@dsbot/dsh-ios-profile"
             and profile_manifest.get("dsh", {}).get("bundle", {}).get("patch") == "./cordis.patch.yml",
@@ -256,17 +256,17 @@ def verify_runtime(archive, prefix, names):
     host_manifest = json.loads(archive.read(ios_host_package))
     require(host_manifest.get("name") == "@dsbot/dsh-ios-host", "Missing the app-owned iOS adapter plugin package")
     host_dependencies = host_manifest.get("dependencies", {})
-    require(host_dependencies.get("@deepseek-ai/dsh-subprocess") == "0.2.2-rc.5"
-            and host_dependencies.get("@deepseek-ai/dsh-ptc-runtime") == "0.2.2-rc.5"
-            and host_dependencies.get("@deepseek-ai/dsh-tool-executor-ptc") == "0.2.2-rc.5",
+    require(host_dependencies.get("@deepseek-ai/dsh-subprocess") == "0.2.3-alpha.3"
+            and host_dependencies.get("@deepseek-ai/dsh-ptc-runtime") == "0.2.3-alpha.3"
+            and host_dependencies.get("@deepseek-ai/dsh-tool-registry-ptc") == "0.2.3-alpha.3",
             "The iOS PTC adapter must use the exact pinned DSH PTC runtime and executor")
     subprocess_manifest = json.loads(archive.read(subprocess_package))
-    require(subprocess_manifest.get("version") == "0.2.2-rc.5",
+    require(subprocess_manifest.get("version") == "0.2.3-alpha.3",
             "The iOS guest PTY provider requires the exact pinned DSH subprocess service")
     jobs = manifest.get("backgroundJobs", {})
     require(jobs == {
-        "registry": "@deepseek-ai/dsh-jobs-local@0.2.2-rc.5",
-        "controls": "@deepseek-ai/dsh-tool-jobs@0.2.2-rc.5",
+        "registry": "@deepseek-ai/dsh-jobs-local@0.2.3-alpha.3",
+        "controls": "@deepseek-ai/dsh-tool-jobs@0.2.3-alpha.3",
         "producer": "python_job_start",
         "ownerScope": "one native non-private Bot session",
         "maxConcurrentPerSession": 1,
@@ -306,7 +306,7 @@ def verify_runtime(archive, prefix, names):
     ptc = python_runtime.get("ptc", {})
     require(ptc == {
         "preset": "ptc-python",
-        "executor": "@deepseek-ai/dsh-tool-executor-ptc@0.2.2-rc.5",
+        "executor": "@deepseek-ai/dsh-tool-registry-ptc@0.2.3-alpha.3",
         "language": "python",
         "programFormat": "function-body",
         "approval": "full-source-per-run",
@@ -354,8 +354,8 @@ def verify_runtime(archive, prefix, names):
         require(top_level.get(package) == version, f"Missing pinned DSH dependency {package}@{version}")
     dsh_packages = {package: version for package, version in top_level.items()
                      if package.startswith("@deepseek-ai/dsh-")}
-    require(dsh_packages and all(version == "0.2.2-rc.5" for version in dsh_packages.values()),
-            "Every direct DSH package must be pinned to 0.2.2-rc.5")
+    require(dsh_packages and all(version == "0.2.3-alpha.3" for version in dsh_packages.values()),
+            "Every direct DSH package must be pinned to 0.2.3-alpha.3")
     for package, version in dsh_packages.items():
         package_path = prefix + "DSHRuntime/node_modules/" + package + "/package.json"
         require(package_path in names, f"DSH package is absent from the IPA: {package}")
@@ -386,7 +386,7 @@ def verify_runtime(archive, prefix, names):
     enabled = set(manifest.get("enabledUpstreamPlugins", []))
     require({"dsh-agent", "dsh-agent-loop", "dsh-session",
              "dsh-session-projection", "dsh-llm", "dsh-llm-deepseek-api-key",
-             "dsh-system-prompt", "dsh-tools", "dsh-tool-executor-native"}.issubset(enabled),
+             "dsh-system-prompt", "dsh-tools", "dsh-tool-registry-native"}.issubset(enabled),
             "The runtime manifest does not declare the required upstream DSH core plugins")
     require({"dsh-jobs-local", "dsh-tool-jobs"}.issubset(enabled),
             "The runtime manifest does not declare the mounted DSH Jobs registry and tool controls")
@@ -576,14 +576,14 @@ def source(report, repo, ref):
             "name": report["name"],
             "bundleIdentifier": report["bundleIdentifier"],
             "developerName": "DS Bot Standalone Contributors",
-            "subtitle": "内嵌 DSH 0.2.2-rc.5 候选",
-            "localizedDescription": f"内嵌 Node.js 与 DeepSeek Harness Core 0.2.2-rc.5，包含事件日志会话存储和原生 iOS 工具桥。{('支持 ARM64 Linux Shell/PTy' if report.get('guestRuntime') else '未内嵌 ARM64 Linux 客体终端')}。{node_release_status}",
+            "subtitle": "内嵌 DSH 0.2.3-alpha.3 候选",
+            "localizedDescription": f"内嵌 Node.js 与 DeepSeek Harness Core 0.2.3-alpha.3，包含事件日志会话存储和原生 iOS 工具桥。{('支持 ARM64 Linux Shell/PTy' if report.get('guestRuntime') else '未内嵌 ARM64 Linux 客体终端')}。{node_release_status}",
             "iconURL": f"https://raw.githubusercontent.com/{repo}/{ref}/ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
             "tintColor": "#2563EB",
             "versions": [{
                 "version": report["version"],
                 "date": datetime.now(timezone.utc).date().isoformat(),
-                "localizedDescription": f"Node.js + DSH 0.2.2-rc.5 内嵌运行候选。{node_release_status}",
+                "localizedDescription": f"Node.js + DSH 0.2.3-alpha.3 内嵌运行候选。{node_release_status}",
                 "downloadURL": f"https://github.com/{repo}/releases/download/{tag}/{report['file']}",
                 "size": report["size"],
                 "sha256": report["sha256"],
