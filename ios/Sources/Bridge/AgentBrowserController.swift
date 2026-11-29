@@ -96,6 +96,10 @@ public final class AgentBrowserController: NSObject, ObservableObject {
     @Published public var isHumanControlling: Bool = false
 
     public var workspaceDirectory: URL?
+    /// Exact loopback port of the app's own local DSH Web UI (127.0.0.1:<port>)
+    /// synced from `runtime.ready`. Only this exact port is permitted for
+    /// self-inspection; all other loopback/private/LAN addresses remain blocked.
+    public var allowedSelfInspectionPort: Int?
 
     #if canImport(WebKit) && canImport(UIKit)
     public let webView: WKWebView
@@ -187,10 +191,27 @@ public final class AgentBrowserController: NSObject, ObservableObject {
         }
     }
 
+    private func isAllowedSelfInspectionLoopback(_ url: URL) -> Bool {
+        guard let allowedPort = allowedSelfInspectionPort, allowedPort > 0,
+              url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased(),
+              (host == "127.0.0.1" || host == "localhost"),
+              url.port == allowedPort,
+              url.user == nil, url.password == nil else {
+            return false
+        }
+        return true
+    }
+
     public func validatePublicHTTPS(_ raw: String) throws -> URL {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             throw IPCFrameError.remoteError(code: -32602, message: "请输入有效的网页地址。")
+        }
+        // Allow the app's own local DSH Web UI loopback origin strictly on its
+        // bound port so the agent can self-inspect local GUI changes safely.
+        if let rawURL = URL(string: text), isAllowedSelfInspectionLoopback(rawURL) {
+            return rawURL
         }
         if !text.contains("://") {
             text = "https://" + text
@@ -201,7 +222,7 @@ public final class AgentBrowserController: NSObject, ObservableObject {
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(), !host.isEmpty,
               url.user == nil, url.password == nil else {
-            throw IPCFrameError.remoteError(code: -32602, message: "内置浏览器仅支持无凭据的公开 HTTPS 网址。")
+            throw IPCFrameError.remoteError(code: -32602, message: "内置浏览器仅支持无凭据的公开 HTTPS 网址（或本机 DSH Web GUI 自检端口）。")
         }
         if SafeHTTPSRedirects.isPrivateOrLoopbackHost(host) {
             throw IPCFrameError.remoteError(code: -32602, message: "安全策略已拦截内网或本机回环地址：\(host)")
@@ -265,12 +286,17 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             try await navigateAndWait(url: url, timeoutSeconds: 20)
             try? await Task.sleep(nanoseconds: 450_000_000)
             recordLog("Bot 已打开 \(webView.title ?? url.host ?? url.absoluteString)", actor: .bot)
-            return try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 8_000)
+            let openMode = (args["snapshotMode"] as? String)?.lowercased() ?? "full"
+            let openMaxChars = max(500, min(args["maxChars"] as? Int ?? 6_000, 16_000))
+            let openMaxInteractive = max(10, min(args["maxInteractive"] as? Int ?? 50, 80))
+            return try await captureSnapshot(maxChars: openMaxChars, mode: openMode, maxInteractive: openMaxInteractive)
 
         case "snapshot":
-            let maxChars = max(500, min(args["maxChars"] as? Int ?? 10_000, 16_000))
+            let snapMode = (args["snapshotMode"] as? String)?.lowercased() ?? "full"
+            let maxChars = max(500, min(args["maxChars"] as? Int ?? 6_000, 16_000))
+            let maxInteractive = max(10, min(args["maxInteractive"] as? Int ?? 50, 80))
             recordLog("Bot 正在读取页面内容与可交互元素", actor: .bot)
-            var snap = try await captureSnapshot(maxChars: maxChars)
+            var snap = try await captureSnapshot(maxChars: maxChars, mode: snapMode, maxInteractive: maxInteractive)
             if isHumanControlling { snap["humanControlling"] = true }
             if !lastDownloadedFile.isEmpty { snap["lastDownloadedFile"] = lastDownloadedFile }
             return snap
@@ -283,7 +309,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             webView.goBack()
             await waitForLoadSettle(initialDelayMs: 350, maxSeconds: 8)
             recordLog("Bot 已返回 \(webView.title ?? webView.url?.host ?? "上一页")", actor: .bot)
-            return try await captureSnapshot(maxChars: 6_000)
+            let backMode = (args["snapshotMode"] as? String)?.lowercased() ?? "compact"
+            return try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 3_500, mode: backMode)
 
         case "wait":
             let selector = (args["selector"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -311,7 +338,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
                     """
                     let res = try await evalJSONString(checkScript)
                     if res["found"] as? Bool == true {
-                        var snap = try await captureSnapshot(maxChars: 6_000)
+                        let waitMode = (args["snapshotMode"] as? String)?.lowercased() ?? "compact"
+                        var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 1_200, mode: waitMode)
                         snap["matched"] = true
                         return snap
                     }
@@ -320,7 +348,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
-            var snap = try await captureSnapshot(maxChars: 6_000)
+            let waitMode = (args["snapshotMode"] as? String)?.lowercased() ?? "compact"
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 1_200, mode: waitMode)
             snap["matched"] = selector.isEmpty && text.isEmpty
             return snap
 
@@ -373,9 +402,14 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             }
             let clickedLabel = raw["clicked"] as? String ?? "元素"
             recordLog("Bot 点击了「\(clickedLabel)」", actor: .bot)
+            let beforeURL = webView.url?.absoluteString ?? currentURL
             await waitForLoadSettle(initialDelayMs: 450, maxSeconds: 8)
-            var snap = try await captureSnapshot(maxChars: 6_000)
+            let afterURL = webView.url?.absoluteString ?? currentURL
+            let defaultClickMode = (afterURL != beforeURL) ? "full" : "compact"
+            let clickMode = (args["snapshotMode"] as? String)?.lowercased() ?? defaultClickMode
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 3_500, mode: clickMode)
             snap["clicked"] = clickedLabel
+            snap["navigated"] = (afterURL != beforeURL)
             if !lastDownloadedFile.isEmpty { snap["lastDownloadedFile"] = lastDownloadedFile }
             return snap
 
@@ -435,7 +469,9 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             } else {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            var snap = try await captureSnapshot(maxChars: 5_000)
+            let defaultTypeMode = submit ? "full" : "compact"
+            let typeMode = (args["snapshotMode"] as? String)?.lowercased() ?? defaultTypeMode
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? (submit ? 3_500 : 800), mode: typeMode)
             snap["typedLength"] = value.count
             snap["submitted"] = submit
             return snap
@@ -494,7 +530,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             let selectedText = raw["selectedText"] as? String ?? value
             recordLog("Bot 选择了下拉项「\(selectedText)」", actor: .bot)
             await waitForLoadSettle(initialDelayMs: 300, maxSeconds: 5)
-            var snap = try await captureSnapshot(maxChars: 5_000)
+            let selectMode = (args["snapshotMode"] as? String)?.lowercased() ?? "compact"
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 800, mode: selectMode)
             snap["selected"] = selectedText
             return snap
 
@@ -534,7 +571,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             } else {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            var snap = try await captureSnapshot(maxChars: 5_000)
+            let keyMode = (args["snapshotMode"] as? String)?.lowercased() ?? (key == "Enter" ? "full" : "compact")
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? (key == "Enter" ? 3_500 : 800), mode: keyMode)
             snap["key"] = key
             return snap
 
@@ -560,7 +598,8 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             let metrics = try await evalJSONString(script)
             recordLog("Bot 滚动页面（\(direction)）", actor: .bot)
             try? await Task.sleep(nanoseconds: 250_000_000)
-            var snap = try await captureSnapshot(maxChars: 6_000)
+            let scrollMode = (args["snapshotMode"] as? String)?.lowercased() ?? "compact"
+            var snap = try await captureSnapshot(maxChars: args["maxChars"] as? Int ?? 1_200, mode: scrollMode)
             snap["scroll"] = metrics
             return snap
 
@@ -570,19 +609,44 @@ public final class AgentBrowserController: NSObject, ObservableObject {
                 throw IPCFrameError.remoteError(code: -32602, message: "browser_eval 脚本不能为空且不能超过 16 KB。")
             }
             recordLog("Bot 正在页面内提取结构化数据", actor: .bot)
+            // Pass user code as a JSON string so statement syntax (const/let/var/if/for)
+            // never causes a compile-time SyntaxError on the outer wrapper IIFE.
+            let payloadJSON = try Self.encodeJSON(["code": expr])
             let wrapped = """
             (function() {
-              try {
-                const value = (function() { return (\(expr)); })();
+              const { code } = \(payloadJSON);
+              function formatResult(value) {
                 const text = typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2);
                 return JSON.stringify({ ok: true, result: String(text ?? '').slice(0, 12000) });
-              } catch (e) {
+              }
+              function formatError(err) {
+                const name = (err && err.name) ? String(err.name) : 'Error';
+                const message = (err && err.message) ? String(err.message) : String(err);
+                const line = (err && typeof err.line === 'number') ? err.line : null;
+                const column = (err && typeof err.column === 'number') ? err.column : null;
+                const loc = line !== null ? (' (line ' + line + (column !== null ? ':' + column : '') + ')') : '';
+                return JSON.stringify({ ok: false, error: name + ': ' + message + loc, line, column });
+              }
+              try {
+                // 1) Try single expression first (e.g., `document.title` or `({a: 1})`)
+                const exprFn = new Function('return (' + code + ')');
+                return formatResult(exprFn());
+              } catch (exprErr) {
+                if (!(exprErr instanceof SyntaxError)) {
+                  return formatError(exprErr);
+                }
+                // 2) Multi-statement script: if it contains an explicit `return`, run as
+                //    function body; otherwise use indirect eval so the last expression
+                //    statement's completion value is returned (matching `js_eval`).
                 try {
-                  const value = (function() { \(expr) })();
-                  const text = typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2);
-                  return JSON.stringify({ ok: true, result: String(text ?? '').slice(0, 12000) });
-                } catch (err) {
-                  return JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) });
+                  if (/\breturn\b/.test(code)) {
+                    const bodyFn = new Function(code);
+                    return formatResult(bodyFn());
+                  }
+                  const value = (0, eval)(code);
+                  return formatResult(value);
+                } catch (stmtErr) {
+                  return formatError(stmtErr);
                 }
               }
             })();
@@ -614,7 +678,10 @@ public final class AgentBrowserController: NSObject, ObservableObject {
                 webView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
             }
             let config = WKSnapshotConfiguration()
-            config.afterScreenUpdates = webView.window != nil
+            config.afterScreenUpdates = true
+            // Render at 2x Retina width even when WKWebView is off-screen so Vision OCR
+            // receives crisp glyph edges instead of 1x blurred text.
+            config.snapshotWidth = NSNumber(value: Int(max(webView.bounds.width, 390) * 2))
             let image = try await webView.takeSnapshot(configuration: config)
             guard let jpeg = image.jpegData(compressionQuality: 0.78) else {
                 throw IPCFrameError.remoteError(code: -32000, message: "无法生成页面截图。")
@@ -637,6 +704,9 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             ]
             if let ocr, !ocr.isEmpty {
                 result["ocrText"] = ocr
+                result["ocrLineCount"] = ocr.split(separator: "\n").count
+            } else {
+                result["ocrLineCount"] = 0
             }
             return result
 
@@ -673,11 +743,23 @@ public final class AgentBrowserController: NSObject, ObservableObject {
         }
     }
 
-    private func captureSnapshot(maxChars: Int) async throws -> [String: Any] {
+    private func captureSnapshot(maxChars: Int, mode: String = "full", maxInteractive: Int = 50) async throws -> [String: Any] {
+        let normalizedMode = (mode == "none" || mode == "compact") ? mode : "full"
+        if normalizedMode == "none" {
+            return [
+                "url": webView.url?.absoluteString ?? currentURL,
+                "title": webView.title ?? pageTitle,
+                "snapshotMode": "none",
+            ]
+        }
+        let effectiveMaxChars = normalizedMode == "compact" ? min(maxChars, 1_200) : maxChars
+        let includeInteractive = normalizedMode == "full"
         let script = """
         (function() {
           \(Self.shadowDOMHelperJS)
-          const maxChars = \(maxChars);
+          const maxChars = \(effectiveMaxChars);
+          const includeInteractive = \(includeInteractive ? "true" : "false");
+          const maxInteractive = \(maxInteractive);
           const selectors = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
           const nodes = __dsbotQueryAll(selectors);
           const interactive = [];
@@ -718,7 +800,7 @@ public final class AgentBrowserController: NSObject, ObservableObject {
               interactive.push(item);
             }
             idx += 1;
-            if (interactive.length >= 80) break;
+            if (interactive.length >= maxInteractive) break;
           }
           const hasDialog = Boolean(document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]'));
           const bodyText = (document.body ? document.body.innerText : '')
@@ -730,13 +812,15 @@ public final class AgentBrowserController: NSObject, ObservableObject {
           const result = {
             url: window.location.href,
             title: document.title || '',
+            snapshotMode: includeInteractive ? 'full' : 'compact',
             hasDialog,
             hasPasswordField,
             captchaDetected,
+            textLength: bodyText.length,
             text: bodyText.slice(0, maxChars),
             truncated: bodyText.length > maxChars,
             interactiveCount: interactive.length,
-            interactive: interactive
+            ...(includeInteractive ? { interactive } : {})
           };
           if (captchaDetected) {
             result.handoffHint = '检测到人机验证或安全挑战，请立即调用 browser_handoff 请用户在 App 内置浏览器中手动完成验证。';
@@ -760,7 +844,11 @@ public final class AgentBrowserController: NSObject, ObservableObject {
     nonisolated private static func recognizeText(in cgImage: CGImage, maxChars: Int) -> String? {
         #if canImport(Vision)
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        if #available(iOS 16.0, *) {
+            request.automaticallyDetectsLanguage = true
+        }
         request.recognitionLanguages = ["zh-Hans", "en-US"]
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -809,9 +897,10 @@ extension AgentBrowserController: WKNavigationDelegate, WKUIDelegate, WKDownload
     ) -> WKWebView? {
         // Handle target="_blank" links seamlessly inside the same Bot-controlled WebView (HTTPS-only)
         if let url = navigationAction.request.url,
-           url.scheme?.lowercased() == "https",
-           let host = url.host,
-           !SafeHTTPSRedirects.isPrivateOrLoopbackHost(host) {
+           (isAllowedSelfInspectionLoopback(url) || (
+               url.scheme?.lowercased() == "https" &&
+               url.host.map { !SafeHTTPSRedirects.isPrivateOrLoopbackHost($0) } == true
+           )) {
             webView.load(navigationAction.request)
         }
         return nil
@@ -848,6 +937,10 @@ extension AgentBrowserController: WKNavigationDelegate, WKUIDelegate, WKDownload
         }
         let scheme = target.scheme?.lowercased() ?? ""
         if scheme == "about" && target.absoluteString.lowercased().hasPrefix("about:blank") {
+            decisionHandler(.allow)
+            return
+        }
+        if isAllowedSelfInspectionLoopback(target) {
             decisionHandler(.allow)
             return
         }

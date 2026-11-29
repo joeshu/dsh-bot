@@ -380,16 +380,45 @@ static void DSBotISHTerminateProcessSession(int processSessionID) {
     NSString *socketPrefix = [NSString stringWithFormat:@"/tmp/dsbot-uds-%@-",
         [[[NSUUID UUID] UUIDString].lowercaseString substringToIndex:8]];
 #else
-    // On device, NSTemporaryDirectory is inside this app's sandbox and short
-    // enough for Darwin's pathname Unix-domain socket limit.
-    NSString *socketPrefix = [[NSTemporaryDirectory() stringByStandardizingPath]
-        stringByAppendingPathComponent:@"dsh-uds-"];
-#endif
+    // On physical iOS devices, NSTemporaryDirectory() is typically
+    // /private/var/mobile/Containers/Data/Application/<36-char-UUID>/tmp (85 B).
+    // Darwin's sockaddr_un.sun_path is only 104 bytes total (103 + NUL).
+    // Stripping the redundant /private prefix (when /var/... is bindable) saves
+    // 8 bytes, and using a 1-char prefix ("u") instead of "dsh-uds-" saves 7
+    // more bytes (79 B + 17 B suffix = 96 B < 104 B).
+    NSString *rawTmp = [NSTemporaryDirectory() stringByStandardizingPath];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if ([rawTmp hasPrefix:@"/private/var/"]) {
+        NSString *shortTmp = [rawTmp substringFromIndex:[@"/private" length]];
+        [candidates addObject:[shortTmp stringByAppendingPathComponent:@"u"]];
+    }
+    [candidates addObject:[rawTmp stringByAppendingPathComponent:@"u"]];
+    NSString *homeDir = [NSHomeDirectory() stringByStandardizingPath];
+    if ([homeDir hasPrefix:@"/private/var/"]) {
+        NSString *shortHome = [homeDir substringFromIndex:[@"/private" length]];
+        [candidates addObject:[[shortHome stringByAppendingPathComponent:@"tmp"] stringByAppendingPathComponent:@"u"]];
+    }
+    NSString *socketPrefix = nil;
     size_t socketCapacity = sizeof(((struct sockaddr_un *)0)->sun_path);
+    for (NSString *candidate in candidates) {
+        const char *bytes = candidate.fileSystemRepresentation;
+        // Leave room for a maximum pid, separator, and uint32 socket id (17 B).
+        if (bytes != NULL && strlen(bytes) + 17 < socketCapacity && DSBotISHCanBindUnixSocketAtPrefix(candidate)) {
+            socketPrefix = candidate;
+            break;
+        }
+    }
+    if (socketPrefix == nil) {
+        socketPrefix = candidates.firstObject ?: [rawTmp stringByAppendingPathComponent:@"u"];
+    }
+#endif
+#if TARGET_OS_SIMULATOR
+    size_t socketCapacity = sizeof(((struct sockaddr_un *)0)->sun_path);
+#endif
     const char *socketPrefixBytes = socketPrefix.fileSystemRepresentation;
     // Leave room for a maximum pid, separator, and uint32 socket id.
     if (socketPrefixBytes == NULL || strlen(socketPrefixBytes) + 17 >= socketCapacity) {
-        if (error) *error = [self error:21 message:@"The app temporary path is too long for iSH Unix-domain sockets."];
+        if (error) *error = [self error:21 message:[NSString stringWithFormat:@"The app temporary path is too long for iSH Unix-domain sockets (%zu + 17 >= %zu).", socketPrefixBytes ? strlen(socketPrefixBytes) : 0, socketCapacity]];
         return;
     }
     if (!DSBotISHCanBindUnixSocketAtPrefix(socketPrefix)) {

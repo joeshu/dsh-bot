@@ -154,7 +154,11 @@ function apply(ctx) {
       const toolName = String(request?.toolName ?? '')
       // The DSH Web client owns approvals for browser sessions. The bridge only
       // answers requests belonging to a native iOS Bot turn (or its subagents).
-      if (!active || active.done) return next()
+      // Fail-closed: if no downstream Web answerer is attached (next() resolves
+      // to undefined), reject rather than silently allowing sensitive tools.
+      if (!active || active.done) {
+        return Promise.resolve(next()).then((result) => (result === undefined ? 'rejected' : result))
+      }
       if (active.permissionMode === 'readOnly' && toolName !== 'run_code') return 'rejected'
 
       const approvalId = `dsh_${Date.now()}_${Math.random().toString(36).slice(2)}`

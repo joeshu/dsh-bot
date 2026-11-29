@@ -44,6 +44,19 @@ try {
     throw new Error('Invalid local Python worker request.')
   }
 
+  // Pre-flight WASM Exception Handling check: Pyodide 0.29.5 requires
+  // WebAssembly.Tag (Emscripten -fwasm-exceptions). On iOS without JIT
+  // entitlement, NodeMobile's embedded V8 runs --jitless and does not expose
+  // WebAssembly.Tag. Fail fast with an actionable diagnostic rather than an
+  // opaque Emscripten bootstrap crash.
+  if (typeof globalThis.WebAssembly !== 'object' || typeof globalThis.WebAssembly?.Tag !== 'function') {
+    throw new Error(
+      'Offline Pyodide 0.29.5 requires WebAssembly.Tag (WASM Exception Handling), '
+      + 'which is unavailable in iOS NodeMobile --jitless V8. '
+      + 'Use terminal_exec (iSH Alpine python3) or js_eval as a fallback on this device.'
+    )
+  }
+
   // The runtime assets and NumPy wheel are embedded in the app. No package
   // install or network fetch is allowed at execution time.
   const runtimeDirectory = workerData.runtimeDirectory

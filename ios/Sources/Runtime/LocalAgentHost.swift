@@ -2412,6 +2412,11 @@ public final class LocalAgentHost: ObservableObject {
                 bots: bots,
                 tombstones: UserDefaults.standard.stringArray(forKey: "dsbot.privateSessionTombstones") ?? []
             )
+            // Sync POSIX/ICU TZ before starting in-process NodeMobile so Node's
+            // Intl/session header matches iOS TimeZone.current instead of ICU's
+            // compile-time America/Chicago fallback.
+            setenv("TZ", TimeZone.current.identifier, 1)
+            tzset()
             let safeModeBoot = SafeModeBootGuard.shared.beginBootAttempt()
             let transport = try NodeRuntimeTransport.prepare(
                 apiBaseURL: apiBaseURL,
@@ -3509,7 +3514,11 @@ public final class LocalAgentHost: ObservableObject {
             if safeMode || shouldResyncSettings {
                 await MainActor.run { self?.effectiveWebSearchSendOriginalQuestion = false }
             }
+            let webUIPort = (params["webUI"] as? [String: Any])?["port"] as? Int
             await MainActor.run {
+                if let webUIPort, webUIPort > 0 {
+                    AgentBrowserController.shared.allowedSelfInspectionPort = webUIPort
+                }
                 self?.updatePluginRecovery(safeMode, bootError: bootError)
                 self?.runtimeGeneration = UUID()
                 self?.resolveRuntimeReadiness()
@@ -4344,7 +4353,13 @@ public final class LocalAgentHost: ObservableObject {
             return
         }
 
-        if botMode == "autoReview" && lowerTool != "terminal_exec" {
+        // High-risk code/shell execution tools always require explicit human approval,
+        // even when autoReview is enabled.
+        let requiresExplicitApproval = lowerTool == "terminal_exec"
+            || lowerTool == "python_exec"
+            || lowerTool == "run_code"
+            || lowerTool == "python_job_start"
+        if botMode == "autoReview" && !requiresExplicitApproval {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 沙盒免打扰放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
             Task { await respondToApproval(id: id, approved: true) }

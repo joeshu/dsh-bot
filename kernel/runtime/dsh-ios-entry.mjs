@@ -678,7 +678,7 @@ function fullToolResultText(message, error) {
 }
 
 const NATIVE_TOOL_NAMES = [
-  'js_eval', 'python_exec', 'python_job_start', 'device_status', 'memory_save', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
+  'js_eval', 'python_exec', 'python_job_start', 'device_status', 'memory_save', 'memory_list', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
   'workspace_list', 'workspace_read', 'workspace_write', 'workspace_search', 'workspace_edit',
   'terminal_exec', 'git_workspace',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_history', 'schedule_edit',

@@ -18,32 +18,54 @@ const TOOL_OUTPUT = {
   render: (_args, value) => [{ type: 'text', text: value.output }],
 }
 
-function hasUnsafeRegexFeatures(pattern) {
+function validateSafeRegex(pattern) {
   let inCharacterClass = false
   let unboundedQuantifiers = 0
+  let groupDepth = 0
   for (let index = 0; index < pattern.length; index++) {
     const char = pattern[index]
     if (char === '\\') {
       const escaped = pattern[index + 1]
-      if (escaped && /[1-9]/.test(escaped)) return true
+      if (escaped && /[1-9]/.test(escaped)) {
+        return 'backreferences (\\1..\\9) are not supported in grep'
+      }
       index++
       continue
     }
     if (char === '[') inCharacterClass = true
     else if (char === ']') inCharacterClass = false
     if (inCharacterClass) continue
-    // Keep the mobile matcher bounded: grouping can create exponential
-    // backtracking, and three or more unbounded repetitions can create large
-    // polynomial blowups even without groups.
-    if (char === '(' || char === ')') return true
+    if (char === '(') {
+      if (groupDepth >= 1) {
+        return 'nested groups are blocked to prevent catastrophic backtracking (ReDoS)'
+      }
+      // Block lookarounds (?=, (?!, (?<=, (?<!) while allowing plain (...) and (?:...)
+      if (pattern[index + 1] === '?' && pattern[index + 2] !== ':') {
+        return 'lookarounds and special group modifiers are not supported in grep'
+      }
+      groupDepth++
+      continue
+    }
+    if (char === ')') {
+      if (groupDepth === 0) return 'unbalanced closing parenthesis'
+      groupDepth--
+      const next = pattern[index + 1]
+      if (next === '*' || next === '+' || next === '{') {
+        return 'quantified groups such as (...)+ or (...)* are blocked to prevent ReDoS; use a flat alternation like (foo|bar) without a group quantifier'
+      }
+      continue
+    }
     if (char === '*' || char === '+') unboundedQuantifiers++
     else if (char === '{') {
       const quantifier = /^\{\d*,\}/.exec(pattern.slice(index))
       if (quantifier) unboundedQuantifiers++
     }
-    if (unboundedQuantifiers > 2) return true
+    if (unboundedQuantifiers > 2) {
+      return 'more than two unbounded quantifiers (*, +, {n,}) are blocked to prevent polynomial backtracking'
+    }
   }
-  return false
+  if (groupDepth !== 0) return 'unbalanced opening parenthesis'
+  return null
 }
 
 function globExpression(rawPattern) {
@@ -154,7 +176,7 @@ function apply(ctx) {
 
   const grep = defineTool({
     name: 'grep',
-    description: 'Search UTF-8 workspace files with a bounded regular expression. Grouping, lookarounds, backreferences, and more than two unbounded repetitions are unsupported. Results are capped; use path or include to narrow large searches.',
+    description: 'Search UTF-8 workspace files with a bounded regular expression (up to 256 characters). Flat non-quantified groups/alternations like (foo|bar) are supported; nested or quantified groups, lookarounds, backreferences, and >2 unbounded quantifiers are blocked to prevent ReDoS.',
     output: TOOL_OUTPUT,
     parameters: {
       pattern: { type: 'string', required: true, description: 'JavaScript-compatible regular expression.' },
@@ -164,8 +186,12 @@ function apply(ctx) {
     timeoutMs: 45_000,
     async execute(args, exec) {
       const pattern = typeof args.pattern === 'string' ? args.pattern : ''
-      if (!pattern || pattern.length > 180 || /[\x00-\x1f\x7f]/.test(pattern) || hasUnsafeRegexFeatures(pattern)) {
-        throw new Error('pattern must be a safe regular expression of at most 180 characters')
+      if (!pattern || pattern.length > 256 || /[\x00-\x1f\x7f]/.test(pattern)) {
+        throw new Error('pattern must be a non-empty regular expression of at most 256 characters without control characters')
+      }
+      const unsafeReason = validateSafeRegex(pattern)
+      if (unsafeReason) {
+        throw new Error(`Unsafe grep pattern rejected: ${unsafeReason}`)
       }
       const expression = new RegExp(pattern)
       const include = args.include ? globExpression(String(args.include).replaceAll('\\', '/')) : undefined

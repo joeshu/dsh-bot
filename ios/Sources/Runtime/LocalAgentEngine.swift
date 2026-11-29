@@ -329,7 +329,7 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
     func executeNativeTool(name: String, arguments: [String: Any], botId: String, turnId: String, isGroup: Bool,
                            pythonRunner: LocalPythonRunHandler? = nil,
                            terminalRunner: LocalTerminalRunHandler? = nil) async throws -> [String: Any] {
-        guard ["js_eval", "python_exec", "device_status", "memory_save", "group_todo_add", "web_fetch", "web_search", "remote_mcp_list", "remote_mcp_call",
+        guard ["js_eval", "python_exec", "device_status", "memory_save", "memory_list", "group_todo_add", "web_fetch", "web_search", "remote_mcp_list", "remote_mcp_call",
                "workspace_list", "workspace_read", "workspace_write", "workspace_search", "workspace_edit", "terminal_exec"].contains(name) else {
             throw IPCFrameError.remoteError(code: -32601, message: "Unsupported DSH native tool: \(name)")
         }
@@ -529,6 +529,7 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
         tool("js_eval", "Evaluate JavaScript locally for calculations and data transforms.", ["script": "string"], ["script"]),
         tool("python_exec", "Run offline Python 3.13 with NumPy in a fresh, resource-limited local WebAssembly worker. State resets after each call; print results or leave a final expression. No app files, network, process, or MCP bindings are exposed; use workspace tools for files. Each call shows the full code and requires approval.", ["code": "string"], ["code"]),
         tool("memory_save", "Save memory for the current bot.", ["title": "string", "content": "string", "layer": "string"], ["title", "content"]),
+            tool("memory_list", "List or search saved memories for the current bot.", ["layer": "string", "query": "string", "limit": "number"], []),
         tool("group_todo_add", "Add a todo to the current group.", ["text": "string"], ["text"]),
         tool("device_status", "Read iOS device power and thermal status.", [:], []),
         tool("remote_mcp_call", "Call a user-configured MCP connector.", ["connectorName": "string", "toolName": "string", "arguments": "object"], ["connectorName", "toolName"]),
@@ -714,6 +715,25 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
             catch { return error.localizedDescription }
             guard terminalRunner != nil else { return "ARM64 Linux guest terminal is not connected." }
             summary = "在隔离的 ARM64 Linux PTY 中执行（每次命令单独审批；guest 网络关闭）：\n\(command)"
+        case "memory_list":
+            let rootEntityId = SessionAddress(parsing: sessionId)?.botID ?? sessionId
+            let requestedLayer = text("layer").lowercased()
+            let query = text("query").lowercased()
+            let limit = max(1, min((args["limit"] as? NSNumber)?.intValue ?? 30, 100))
+            let all = await store.memoryJournal(botId: rootEntityId)
+            let filtered = all.filter { rec in
+                if !requestedLayer.isEmpty && requestedLayer != "all" {
+                    guard (rec["layer"] ?? "").lowercased() == requestedLayer else { return false }
+                }
+                if !query.isEmpty {
+                    let hay = "\(rec["title"] ?? "") \(rec["content"] ?? "")".lowercased()
+                    guard hay.contains(query) else { return false }
+                }
+                return true
+            }
+            let items = Array(filtered.prefix(limit))
+            let payload: [String: Any] = ["count": items.count, "total": filtered.count, "memories": items]
+            return String(decoding: (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
         case "memory_save":
             guard !text("title").isEmpty, !text("content").isEmpty else { return "Memory title and content are required." }
         case "group_todo_add":

@@ -277,7 +277,7 @@ async function executeWebFallbackTool(context, name, args, exec) {
     }
     return { output: JSON.stringify({ platform: process.platform, arch: process.arch, note: 'Running in DSH Web Workbench context' }) }
   }
-  if (name === 'memory_save' || name === 'group_todo_add' || name === 'remote_mcp_list' || name === 'remote_mcp_call') {
+  if (name === 'memory_save' || name === 'memory_list' || name === 'group_todo_add' || name === 'remote_mcp_list' || name === 'remote_mcp_call') {
     throw new Error(`工具 ${name} 仅在原生 iOS Bot 会话中可用，当前 Web 工作台独立会话不支持该原生端侧桥接。`)
   }
   return undefined
@@ -337,6 +337,15 @@ function apply(context) {
       ...common, name: 'memory_save', description: 'Save a user-approved memory in the selected DS Bot memory space.',
       parameters: { title: { type: 'string', required: true }, content: { type: 'string', required: true }, layer: { type: 'string', enum: ['delta', 'pinned'] } },
       timeoutMs: 70_000, execute: (args, exec) => bridge('memory_save', args, exec),
+    }),
+    defineTool({
+      ...common, name: 'memory_list', description: 'Read, list, or keyword-search saved memories in the current DS Bot memory space (read-only).',
+      parameters: {
+        layer: { type: 'string', enum: ['all', 'pinned', 'delta'], description: 'Optional layer filter (default all).' },
+        query: { type: 'string', description: 'Optional case-insensitive substring filter over title and content.' },
+        limit: { type: 'number', description: 'Maximum entries to return (1–100, default 30).' },
+      },
+      timeoutMs: 15_000, execute: (args, exec) => bridge('memory_list', args, exec),
     }),
     defineTool({
       ...common, name: 'group_todo_add', description: 'Add a user-approved task to the current group bot checklist.',
@@ -476,8 +485,10 @@ function apply(context) {
           ...common, name: 'browser_open',
           description: 'Open a public HTTPS URL inside the live iOS in-app WKWebView browser (visible to the user for live viewing or manual login takeover) and return the page title, visible text, and indexed interactive elements.',
           parameters: {
-            url: { type: 'string', required: true, description: 'Public HTTPS URL to open.' },
-            maxChars: { type: 'number', description: 'Optional max text characters to return (default 8000).' },
+            url: { type: 'string', required: true, description: 'Public HTTPS URL (or local DSH Web GUI self-inspection loopback URL) to open.' },
+            maxChars: { type: 'number', description: 'Optional max text characters to return (500–16000, default 6000).' },
+            snapshotMode: { type: 'string', enum: ['full', 'compact', 'none'], description: 'Snapshot verbosity: full (default), compact (metadata + short excerpt), or none.' },
+            maxInteractive: { type: 'number', description: 'Max interactive elements to return in full mode (10–80, default 50).' },
           },
           timeoutMs: 45_000,
           execute: (args, exec) => runBrowserAction('open', args, exec, {
@@ -489,7 +500,9 @@ function apply(context) {
           ...common, name: 'browser_snapshot',
           description: 'Read the current URL, title, visible text, and indexed interactive elements ([0], [1], ...) of the active iOS in-app browser page.',
           parameters: {
-            maxChars: { type: 'number', description: 'Optional max text characters (500–16000, default 10000).' },
+            maxChars: { type: 'number', description: 'Optional max text characters (500–16000, default 6000).' },
+            snapshotMode: { type: 'string', enum: ['full', 'compact', 'none'], description: 'Snapshot verbosity (default full).' },
+            maxInteractive: { type: 'number', description: 'Max interactive elements in full mode (10–80, default 50).' },
           },
           timeoutMs: 25_000,
           execute: (args, exec) => runBrowserAction('snapshot', args, exec, { mutating: false, askInStandard: false }),
@@ -516,6 +529,7 @@ function apply(context) {
             selector: { type: 'string', description: 'Optional CSS selector for the input.' },
             text: { type: 'string', required: true, description: 'Text to fill into the input.' },
             submit: { type: 'boolean', description: 'Whether to submit the form or press Enter after typing.' },
+            snapshotMode: { type: 'string', enum: ['full', 'compact', 'none'], description: 'Snapshot mode after typing (defaults to compact when submit=false, full when submit=true).' },
           },
           timeoutMs: 35_000,
           execute: (args, exec) => runBrowserAction('type', args, exec, {
@@ -581,6 +595,7 @@ function apply(context) {
             selector: { type: 'string', description: 'Optional CSS selector to wait for.' },
             text: { type: 'string', description: 'Optional visible text substring to wait for.' },
             timeoutSeconds: { type: 'number', description: 'Max seconds to wait (1–20, default 8).' },
+            snapshotMode: { type: 'string', enum: ['full', 'compact', 'none'], description: 'Snapshot mode after wait completes (defaults to compact to conserve context).' },
           },
           timeoutMs: 30_000,
           execute: (args, exec) => runBrowserAction('wait', args, exec, { mutating: false, askInStandard: false }),

@@ -122,7 +122,14 @@ export function mountIOSPythonJobTool(ctx) {
         throw new TypeError('Python job description must contain 1–160 characters.')
       }
       const label = args.description.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 160)
-      const outcome = await ctx.approval.request({
+      // mountIOSPythonJobTool(agentCtx) may be called directly on a child agent
+      // context that did not declare `inject: ['approval', 'jobs']`. Use Cordis
+      // ctx.get() first so Cordis 4.x does not throw "cannot get property without inject".
+      const approvalService = typeof ctx.get === 'function' ? ctx.get('approval') : ctx.approval
+      if (!approvalService || typeof approvalService.request !== 'function') {
+        throw new Error('Python background job approval service is unavailable.')
+      }
+      const outcome = await approvalService.request({
         agent: exec.agent,
         toolName: 'python_job_start',
         callId: exec.callId,
@@ -136,7 +143,11 @@ export function mountIOSPythonJobTool(ctx) {
       if (outcome !== 'allowed-once') throw new Error('Python background job was not approved.')
       exec.signal.throwIfAborted()
 
-      const jobId = ctx.jobs.start({
+      const jobsService = typeof ctx.get === 'function' ? ctx.get('jobs') : ctx.jobs
+      if (!jobsService || typeof jobsService.start !== 'function') {
+        throw new Error('Python background jobs service is unavailable.')
+      }
+      const jobId = jobsService.start({
         kind: 'python',
         label,
         owner: session.id,
