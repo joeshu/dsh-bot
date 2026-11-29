@@ -95,10 +95,10 @@ test('F1-F5: All ported Fish Pocket files preserve MIT attribution (Copyright (c
 });
 
 test('F1-F5: iOS 16.4 compatibility, privacy rules, and hard constraints hold', () => {
-  // 1. Version lock 2.6.10 / 64 & no ALLOW_EXEC_CORE
+  // 1. Version lock 2.6.11 / 65 & no ALLOW_EXEC_CORE
   const projectYml = fs.readFileSync(path.join(repoRoot, 'ios/project.yml'), 'utf8');
-  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.10"'));
-  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "64"'));
+  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.11"'));
+  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "65"'));
 
   // 2. No iOS 17-only @Observable or two-parameter .onChange(of:initial:) in new/ported Swift files
   const swiftFiles = [
