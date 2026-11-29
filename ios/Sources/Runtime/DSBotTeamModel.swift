@@ -201,7 +201,7 @@ public final class DSBotTeamStore: ObservableObject {
 
     private var cachedOrigin: URL?
     private var cachedCookieHeader: String?
-    private var cachedRuntimeGeneration: Int = -1
+    private var cachedRuntimeGeneration: UUID?
     private var lastRevision: Double?
 
     public init() {}

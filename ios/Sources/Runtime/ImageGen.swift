@@ -292,7 +292,7 @@ public final class ImageGenStore: ObservableObject {
 
     private var cachedOrigin: URL?
     private var cachedCookieHeader: String?
-    private var cachedRuntimeGeneration: Int = -1
+    private var cachedRuntimeGeneration: UUID?
 
     private struct StoredMirror: Codable {
         var defaultProvider: ImageGenProvider
