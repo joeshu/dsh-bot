@@ -118,7 +118,7 @@ public struct DSBotNumberedTextPreviewView: View {
 
     public var body: some View {
         let cut = OutputCut(text)
-        let displayed = cut.text(expanded: expanded)
+        let displayed = expanded ? cut.full : cut.folded
         let lines = displayed.components(separatedBy: "\n")
         let gutterWidth = max(28, CGFloat(String(max(1, lines.count)).count) * 9 + 10)
 
@@ -139,7 +139,7 @@ public struct DSBotNumberedTextPreviewView: View {
                             .textSelection(.enabled)
                     }
                 }
-                if cut.isLong {
+                if cut.folds {
                     Button {
                         expanded.toggle()
                     } label: {
