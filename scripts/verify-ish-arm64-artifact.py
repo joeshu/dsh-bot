@@ -31,6 +31,104 @@ def require(condition, message):
         raise ValueError(message)
 
 
+# Mach-O CPU types seen in the cputype field of thin objects and fat slices.
+_MACH_O_ARCH_NAMES = {
+    0x0100000C: "arm64",
+    0x01000007: "x86_64",
+    0x0000000C: "arm",
+    0x00000007: "i386",
+}
+
+
+def _mach_o_architectures(data):
+    """CPU types in one Mach-O object or fat binary, or None if not Mach-O."""
+    if len(data) < 8:
+        return None
+    magic = data[:4]
+    if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):  # MH_MAGIC_64 / MH_MAGIC
+        return {int.from_bytes(data[4:8], "little")}
+    if magic == b"\xca\xfe\xba\xbe":  # FAT_MAGIC (big-endian)
+        count = int.from_bytes(data[4:8], "big")
+        archs = set()
+        for i in range(count):
+            off = 8 + i * 20
+            if len(data) < off + 4:
+                return None
+            archs.add(int.from_bytes(data[off:off + 4], "big"))
+        return archs
+    if magic == b"\xbe\xba\xfe\xca":  # FAT_CIGAM (little-endian)
+        count = int.from_bytes(data[4:8], "little")
+        archs = set()
+        for i in range(count):
+            off = 8 + i * 20
+            if len(data) < off + 4:
+                return None
+            archs.add(int.from_bytes(data[off:off + 4], "little"))
+        return archs
+    return None
+
+
+def _ar_members(data):
+    """Yield (name, payload) for each member of an ar archive (BSD/GNU)."""
+    if not data.startswith(b"!<arch>\n"):
+        return
+    pos = 8
+    string_table = b""
+    while pos + 60 <= len(data):
+        header = data[pos:pos + 60]
+        if header[58:60] != b"`\n":
+            return
+        try:
+            size = int(header[48:58].decode("ascii").strip() or "0")
+        except ValueError:
+            return
+        name = header[0:16].decode("ascii", "replace").strip()
+        body_start = pos + 60
+        body = data[body_start:body_start + size]
+        if name == "//":
+            string_table = body
+        elif name.startswith("#1/"):
+            try:
+                name_len = int(name[3:])
+            except ValueError:
+                name_len = 0
+            yield body[:name_len].decode("ascii", "replace"), body[name_len:]
+        elif name.startswith("/") and name[1:].strip().isdigit():
+            off = int(name[1:].strip())
+            end = string_table.find(b"\n", off)
+            long_name = string_table[off:end if end != -1 else len(string_table)]
+            yield long_name.decode("ascii", "replace").rstrip("/"), body
+        elif name in ("/", "/SYM64/"):
+            pass  # symbol table, not an object file
+        else:
+            yield name.rstrip("/"), body
+        pos = body_start + size + (size % 2)
+
+
+def library_architectures(path, lipo=None):
+    """Architectures in a static library, as `lipo -archs` would report them.
+
+    Prefers the real lipo when present (macOS); on runners without Xcode
+    (e.g. the ubuntu-latest release job) falls back to a pure-Python parse
+    of the ar members' Mach-O headers, with identical semantics: the union
+    of the CPU types of every object in the archive.
+    """
+    if lipo:
+        return subprocess.check_output([lipo, "-archs", str(path)], text=True).split()
+    data = Path(path).read_bytes()
+    found = set()
+    if data.startswith(b"!<arch>\n"):
+        for _name, payload in _ar_members(data):
+            archs = _mach_o_architectures(payload)
+            if archs:
+                found.update(archs)
+    else:
+        archs = _mach_o_architectures(data)
+        if archs:
+            found.update(archs)
+    return sorted(_MACH_O_ARCH_NAMES.get(c, hex(c)) for c in found)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("artifact", type=Path)
@@ -184,7 +282,6 @@ def main():
         require((root / relative).is_file(), f"Missing required source/license/build file: {relative}")
 
     lipo = shutil.which("lipo")
-    require(lipo is not None, "Xcode lipo is required to verify ARM64 static-library slices")
     sizes = manifest.get("componentSizes", {})
     for platform in ("device", "simulator"):
         component = sizes.get(f"{platform}Libraries", {})
@@ -199,7 +296,7 @@ def main():
             record = records[name]
             require(path.stat().st_size == record.get("bytes") and sha256(path) == record.get("sha256"),
                     f"Library hash/size mismatch: {relative}")
-            architectures = subprocess.check_output([lipo, "-archs", str(path)], text=True).split()
+            architectures = library_architectures(path, lipo)
             require(architectures == ["arm64"], f"Unexpected architectures in {relative}: {architectures}")
             total += path.stat().st_size
         require(total == component.get("uncompressedBytes"), f"Incorrect {platform} component byte total")
