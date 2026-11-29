@@ -48,6 +48,8 @@ public struct UnifiedConversationsTabView: View {
     @State private var presentedWebSession: WebSessionSummary?
     @State private var pendingDeleteBot: BotProfile?
     @State private var showDeleteConfirm = false
+    @State private var pendingDeleteWebSession: WebSessionSummary?
+    @State private var showDeleteWebSessionConfirm = false
     @State private var importBanner: String?
 
     public init(host: LocalAgentHost) {
@@ -220,6 +222,24 @@ public struct UnifiedConversationsTabView: View {
                         }
                     }
                     Button("取消", role: .cancel) { pendingDeleteBot = nil }
+                }
+                .confirmationDialog(
+                    "确定删除 Web 会话「\(pendingDeleteWebSession?.sessionId ?? "")」？此操作会从本地引擎彻底删除会话记录，无法恢复。",
+                    isPresented: $showDeleteWebSessionConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("删除", role: .destructive) {
+                        if let target = pendingDeleteWebSession {
+                            pendingDeleteWebSession = nil
+                            if presentedWebSession?.sessionId == target.sessionId {
+                                presentedWebSession = nil
+                            }
+                            Task {
+                                await host.deleteWebSession(target.sessionId)
+                            }
+                        }
+                    }
+                    Button("取消", role: .cancel) { pendingDeleteWebSession = nil }
                 }
         }
     }
@@ -474,6 +494,12 @@ public struct UnifiedConversationsTabView: View {
                         .padding(.vertical, 3)
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button("删除", role: .destructive) {
+                            pendingDeleteWebSession = session
+                            showDeleteWebSessionConfirm = true
+                        }
+                    }
                 }
             }
         } header: {

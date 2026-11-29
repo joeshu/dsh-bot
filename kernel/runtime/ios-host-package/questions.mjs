@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { iosHost } from './index.mjs'
 
+const QUESTION_TIMEOUT_MS = 10 * 60 * 1000
+
 function resolveActiveTurn(ctx, runtime, session) {
   const directId = session?.id
   if (typeof directId === 'string') {
@@ -31,11 +33,16 @@ function apply(ctx) {
 
     const questionId = `dshq_${randomUUID()}`
     let settle
+    let timeoutHandle
     const answer = new Promise((resolveAnswer) => { settle = resolveAnswer })
     const pending = { sessionId: active.botId, turnId: active.turnId, settle }
     runtime.pendingUserQuestions.set(questionId, pending)
     const cleanup = () => {
       if (runtime.pendingUserQuestions.get(questionId) !== pending) return
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle)
+        timeoutHandle = undefined
+      }
       runtime.pendingUserQuestions.delete(questionId)
       request.signal?.removeEventListener('abort', abort)
       rpc.notify('user-question.closed', { questionId })
@@ -47,6 +54,8 @@ function apply(ctx) {
     const abort = () => close(undefined)
     if (request.signal?.aborted) abort()
     else {
+      timeoutHandle = setTimeout(() => close(undefined), QUESTION_TIMEOUT_MS)
+      timeoutHandle.unref?.()
       request.signal?.addEventListener('abort', abort, { once: true })
       rpc.notify('user-question.request', {
         questionId, sessionId: active.botId, turnId: active.turnId,

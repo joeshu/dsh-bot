@@ -2,6 +2,8 @@ import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { iosHost } from './index.mjs'
 
+const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000
+
 function canonicalize(targetPath) {
   let current = resolve(targetPath)
   const suffix = []
@@ -167,11 +169,16 @@ function apply(ctx) {
       const maxSummary = toolName === 'run_code' ? 20_000 : toolName === 'terminal_exec' ? 8_500 : 4_000
       const summary = String(localized ?? request.reason ?? `DSH 需要执行 ${toolName || 'DSH 工具'}。`).slice(0, maxSummary)
       let settle
+      let timeoutHandle
       const answer = new Promise((resolveAnswer) => { settle = resolveAnswer })
       const pending = { sessionId: active.botId, turnId: active.turnId, settle }
       runtime.pendingDshApprovals.set(approvalId, pending)
       const cleanup = () => {
         if (runtime.pendingDshApprovals.get(approvalId) !== pending) return
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle)
+          timeoutHandle = undefined
+        }
         runtime.pendingDshApprovals.delete(approvalId)
         request.signal?.removeEventListener('abort', abort)
         rpc.notify('approval.closed', { approvalId })
@@ -183,6 +190,8 @@ function apply(ctx) {
       const abort = () => close('cancelled')
       if (request.signal?.aborted) abort()
       else {
+        timeoutHandle = setTimeout(() => close('cancelled'), APPROVAL_TIMEOUT_MS)
+        timeoutHandle.unref?.()
         request.signal?.addEventListener('abort', abort, { once: true })
         rpc.notify('approval.request', {
           source: 'dsh', approvalId, sessionId: active.botId, turnId: active.turnId,

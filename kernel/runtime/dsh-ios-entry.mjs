@@ -3985,20 +3985,14 @@ async function syncProviderModelCatalog({ apiBaseURL, models, defaultModel } = {
   } catch {}
 
   // Prevent agentDefaultModel.saveSelection() from invoking configEditor against the read-only
-  // iOS .app bundle or triggering a Cordis reload mid-request (which causes WebKit "Load failed").
+  // iOS .app bundle or triggering a Cordis reload mid-request (which causes WebKit "Load failed"),
+  // and keep Web model switches scoped to the current session without mutating the default model.
   try {
     const defaultModelSvc = ctx?.get?.('agentDefaultModel') ?? ctx?.agentDefaultModel
     if (defaultModelSvc && typeof defaultModelSvc.saveSelection === 'function' && !defaultModelSvc.__dsbotInMemorySavePatched) {
-      defaultModelSvc.saveSelection = async function inMemorySaveSelection(next) {
-        if (!runtime.defaultModelFiber || !next?.provider || !next?.model) return
-        const payload = {
-          provider: String(next.provider),
-          model: String(next.model),
-          ...(next.reasoningEffort === undefined ? {} : { reasoningEffort: String(next.reasoningEffort) }),
-        }
-        try {
-          await runtime.defaultModelFiber.update(payload)
-        } catch {}
+      defaultModelSvc.saveSelection = async function inMemorySaveSelection(_next) {
+        // Intentional no-op (FIX-5): Web UI model switches apply only to the current session
+        // and must not overwrite runtime.defaultModelFiber for subsequent new sessions.
       }
       defaultModelSvc.__dsbotInMemorySavePatched = true
     }

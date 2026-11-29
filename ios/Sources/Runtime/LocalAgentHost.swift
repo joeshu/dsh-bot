@@ -3004,6 +3004,21 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
+    public func deleteWebSession(_ sessionId: String) async {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let channel else { return }
+        if isSessionStreaming(trimmed) {
+            await abortActiveTurn(sessionId: trimmed)
+        }
+        do {
+            _ = try await channel.request("session.clear", params: ["sessionId": trimmed], timeoutSeconds: 60)
+            webStandaloneSessions.removeAll { $0.sessionId == trimmed }
+            await refreshSessionSummaries()
+        } catch {
+            workspaceError = "删除 Web 会话失败（\(trimmed)）：\(error.localizedDescription)"
+        }
+    }
+
     private func schedulePrivateSessionAccessSync() {
         guard state == .ready, let rpc = channel else { return }
         Task { [weak self] in _ = await self?.syncPrivateSessionAccess(on: rpc) }
