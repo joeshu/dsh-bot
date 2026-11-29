@@ -185,18 +185,31 @@ export function wireV4LLMHooks({
   }
 
   // 1 & 3 & 5: Outbound LLM request / pre-step hook (Route + RAG + Privacy Preview)
-  const onOutboundStep = (payload = {}) => {
+  // NOTE (2026-11-29): 'agent/pre-step' and 'system-prompt/assemble' are Cordis
+  // WATERFALL events: a listener that never calls next() vetoes the rest of the
+  // chain and its return value becomes the waterfall result. The first version
+  // of these handlers returned undefined without calling next(), so the
+  // system-prompt assembly came back undefined and the working-directory
+  // contributor crashed on `assembly.contexts` (CI run 46221730801, smoke step).
+  // These handlers only mutate the payload, so they must always pass through.
+  const passThrough = (mutate) => async (payload = {}, ...rest) => {
+    mutate(payload)
+    const next = rest[rest.length - 1]
+    if (typeof next === 'function') return next()
+    return payload
+  }
+  const onOutboundStep = passThrough((payload) => {
     const route = applySessionRoute(payload)
     applyKnowledgeRag(payload)
     applyPrivacyPreview(payload, route)
-  }
+  })
   register('llm/request', onOutboundStep)
   register('agent/pre-step', onOutboundStep)
 
   // 3: Dedicated system-prompt assembly hook for RAG citation injection
-  register('system-prompt/assemble', (payload = {}) => {
+  register('system-prompt/assemble', passThrough((payload) => {
     applyKnowledgeRag(payload)
-  })
+  }))
 
   // 1: Inbound LLM response & session assistant message usage tracking
   register('llm/response', (payload = {}) => {
