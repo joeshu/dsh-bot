@@ -639,7 +639,7 @@ public final class AgentBrowserController: NSObject, ObservableObject {
                 //    function body; otherwise use indirect eval so the last expression
                 //    statement's completion value is returned (matching `js_eval`).
                 try {
-                  if (/\breturn\b/.test(code)) {
+                  if (/\\breturn\\b/.test(code)) {
                     const bodyFn = new Function(code);
                     return formatResult(bodyFn());
                   }
