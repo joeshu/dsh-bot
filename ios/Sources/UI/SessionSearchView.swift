@@ -24,7 +24,30 @@ struct SessionSearchResults: View {
         Set(host.bots.lazy.filter { !$0.isPrivate }.map(\.id))
     }
 
+
+    private static func highlightedSnippet(_ text: String, query: String) -> AttributedString {
+        var attr = AttributedString(text)
+        attr.foregroundColor = .secondary
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return attr }
+        var searchRange = attr.startIndex..<attr.endIndex
+        while let range = attr[searchRange].range(of: trimmed, options: .caseInsensitive) {
+            attr[range].foregroundColor = DSTheme3.brandAdaptive
+            attr[range].font = .subheadline.weight(.semibold)
+            searchRange = range.upperBound..<attr.endIndex
+        }
+        return attr
+    }
+
     var body: some View {
+        Section {
+            NavigationLink {
+                SessionOrganizerView(host: host)
+            } label: {
+                Label("按文件夹、标签整理与导出会话", systemImage: "folder.fill")
+                    .font(.subheadline.weight(.medium))
+            }
+        }
         Section("历史消息") {
             ForEach(results) { hit in
                 if let bot = host.bots.first(where: { $0.id == hit.rootBotId && !$0.isPrivate }) {
@@ -43,7 +66,7 @@ struct SessionSearchResults: View {
                                         .clipShape(Capsule())
                                 }
                             }
-                            Text(hit.snippet).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                            Text(Self.highlightedSnippet(hit.snippet, query: query)).font(.subheadline).lineLimit(3)
                         }
                     }
                 }

@@ -81,6 +81,9 @@ public struct MainTabView: View {
     public var body: some View {
         ZStack(alignment: .bottom) {
             rootTabView
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    GlobalMemoryCrisisBanner(host: host)
+                }
 
             if showPulseBar {
                 GlobalBotPulseBar(
@@ -328,6 +331,16 @@ public struct ToolsHubTabView: View {
                 .listRowBackground(Color.clear)
 
                 Section("开发者沙盒工具（桌面级适配）") {
+                    NavigationLink {
+                        TerminalWorkspaceView(host: host)
+                    } label: {
+                        toolRow(
+                            icon: "apple.terminal.fill",
+                            color: DSTheme3.brandAdaptive,
+                            title: "多标签全屏 iSH 终端工作区",
+                            subtitle: "多会话并行标签、深浅高对比主题、命令历史收藏与文件一键跳转"
+                        )
+                    }
                     NavigationLink {
                         VirtualTerminalFeatureView(host: host)
                     } label: {

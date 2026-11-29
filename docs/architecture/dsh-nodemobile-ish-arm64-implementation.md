@@ -13,7 +13,7 @@ The native IPA build and verifier are being switched to require this iSH runtime
 ## Runtime model
 
 ```text
-DSH 0.2.2-rc.5
+DSH 0.2.3-alpha.2
        │ existing subprocess and RPC adapters
 NodeMobile 24.22.3 in the iOS app process
        │ owner-bound execution lease

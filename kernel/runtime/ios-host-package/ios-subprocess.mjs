@@ -28,11 +28,90 @@ export class IOSGuestPTYSubprocess extends SubprocessRuntime {
     return { platform: 'posix', defaultShell: '/bin/sh' }
   }
 
-  spawn(_spec) {
-    throw new SubprocessError(
-      'iOS only exposes interactive commands through the isolated ARM64 guest PTY.',
-      'SUBPROCESS_PTY_UNAVAILABLE',
-    )
+  spawn(spec) {
+    const argv = Array.isArray(spec?.argv) ? spec.argv : []
+    const ownerSessionId = spec?.env?.DSH_SESSION_ID
+    if (process.env.DSBOT_ENABLE_PIPE_SPAWN !== '1'
+      || argv.length === 0
+      || typeof ownerSessionId !== 'string'
+      || !ownerSessionId) {
+      throw new SubprocessError(
+        'iOS only exposes interactive commands through the isolated ARM64 guest PTY.',
+        'SUBPROCESS_PTY_UNAVAILABLE',
+      )
+    }
+    const cwd = typeof spec?.cwd === 'string' && spec.cwd.startsWith('/workspace') ? spec.cwd : '/workspace'
+    const { rpc } = iosHost()
+    const processId = randomUUID()
+    const windowBytes = 64 * 1024
+    const stdout = new PassThrough({ highWaterMark: windowBytes })
+    const stderr = new PassThrough({ highWaterMark: windowBytes })
+    let streamedChunks = false
+    let pendingWindowCredit = 0
+    const grantWindow = (bytes) => {
+      if (bytes <= 0) return
+      pendingWindowCredit += bytes
+      if (pendingWindowCredit >= 16 * 1024) {
+        const delta = pendingWindowCredit
+        pendingWindowCredit = 0
+        void rpc.request('native.guest_subprocess.window_update', {
+          processId,
+          deltaBytes: delta,
+        }, 5_000).catch(() => {})
+      }
+    }
+    const onChunk = (params) => {
+      if (params?.processId !== processId) return
+      streamedChunks = true
+      const target = params.stream === 'stderr' ? stderr : stdout
+      const chunk = typeof params.dataBase64 === 'string'
+        ? Buffer.from(params.dataBase64, 'base64')
+        : Buffer.alloc(0)
+      if (chunk.length === 0) return
+      const ok = target.write(chunk)
+      if (ok) grantWindow(chunk.length)
+      else target.once('drain', () => grantWindow(chunk.length))
+    }
+    const unsubscribeChunk = typeof rpc.onNotification === 'function'
+      ? rpc.onNotification((method, params) => {
+          if (method === 'native.guest_subprocess.chunk') onChunk(params)
+        })
+      : undefined
+    const done = rpc.request('native.guest_subprocess.spawn', {
+      processId,
+      ownerSessionId,
+      argv,
+      cwd,
+      streaming: true,
+      initialWindowBytes: windowBytes,
+    }, 120_000, spec.signal).then((res) => {
+      if (typeof unsubscribeChunk === 'function') unsubscribeChunk()
+      if (!streamedChunks && typeof res?.stdout === 'string' && res.stdout.length > 0) {
+        stdout.end(Buffer.from(res.stdout, 'base64'))
+      } else {
+        stdout.end()
+      }
+      if (!streamedChunks && typeof res?.stderr === 'string' && res.stderr.length > 0) {
+        stderr.end(Buffer.from(res.stderr, 'base64'))
+      } else {
+        stderr.end()
+      }
+      return { exitCode: Number.isInteger(res?.exitCode) ? res.exitCode : null, signal: null }
+    }).catch((err) => {
+      if (typeof unsubscribeChunk === 'function') unsubscribeChunk()
+      stdout.destroy(err)
+      stderr.destroy(err)
+      throw err
+    })
+    return {
+      pid: 0,
+      stdout,
+      stderr,
+      done,
+      async terminate(signal = 'SIGTERM') {
+        await rpc.request('native.guest_subprocess.kill', { processId, signal }, 5_000).catch(() => {})
+      },
+    }
   }
 
   async spawnTerminal(spec) {
@@ -117,19 +196,76 @@ export class IOSGuestPTYSubprocess extends SubprocessRuntime {
       }
       return nativeCloseTask
     }
+    const usePush = process.env.DSBOT_PTY_TRANSPORT !== 'poll' && typeof rpc.onNotification === 'function'
+    let unsubData
+    let unsubExit
+    if (usePush) {
+      unsubData = rpc.onNotification('native.web_terminal.data', (params) => {
+        if (ended || params?.sessionId !== sessionId) return
+        revision += 1
+        if (params.truncated === true) {
+          output.write(Buffer.from('\r\n[terminal output truncated]\r\n'))
+        }
+        const bytes = typeof params.output === 'string' && params.output.length > 0
+          ? Buffer.from(params.output, 'base64')
+          : Buffer.alloc(0)
+        const byteLength = Number.isInteger(params.byteLength) ? params.byteLength : bytes.length
+        const ack = () => {
+          if (!ended && byteLength > 0) {
+            void rpc.request('native.web_terminal.ack', { sessionId, bytes: byteLength }, 5_000).catch(() => {})
+          }
+        }
+        if (bytes.length > 0) {
+          if (output.write(bytes)) ack()
+          else output.once('drain', ack)
+        } else {
+          ack()
+        }
+      })
+      unsubExit = rpc.onNotification('native.web_terminal.exit', (params) => {
+        if (ended || params?.sessionId !== sessionId) return
+        unsubData?.()
+        unsubExit?.()
+        if (typeof params.error === 'string' && params.error.length > 0) {
+          fail(new SubprocessError(`The iOS guest PTY ended with a transport error: ${params.error}`, 'SUBPROCESS_PTY_UNAVAILABLE'))
+          return
+        }
+        const exitCode = Number.isInteger(params.exitCode) ? params.exitCode : null
+        finish({ exitCode, signal: null })
+      })
+    }
+
     const pump = async () => {
+      let idlePolls = 0
+      let consecutiveTimeouts = 0
       try {
         while (!ended) {
-          const result = await rpc.request(
-            'native.web_terminal.read', { sessionId }, 10_000,
-          )
+          let result
+          try {
+            result = await rpc.request(
+              'native.web_terminal.read', { sessionId }, 15_000,
+            )
+            consecutiveTimeouts = 0
+          } catch (readErr) {
+            const msg = String(readErr?.message ?? '')
+            if (!ended && /timed?\s*out/iu.test(msg) && consecutiveTimeouts < 6) {
+              consecutiveTimeouts += 1
+              continue
+            }
+            throw readErr
+          }
           revision += 1
+          let hadOutput = false
           if (result.truncated === true) {
+            hadOutput = true
             if (!output.write(Buffer.from('\r\n[terminal output truncated]\r\n'))) await once(output, 'drain')
           }
           if (typeof result.output === 'string' && result.output.length > 0) {
             const bytes = Buffer.from(result.output, 'base64')
-            if (bytes.length > 0 && !output.write(bytes)) await once(output, 'drain')
+            if (bytes.length > 0) {
+              hadOutput = true
+              if (!output.write(bytes)) await once(output, 'drain')
+            }
           }
           if (typeof result.error === 'string' && result.error.length > 0) {
             fail(new SubprocessError(`The iOS guest PTY ended with a transport error: ${result.error}`, 'SUBPROCESS_PTY_UNAVAILABLE'))
@@ -140,12 +276,18 @@ export class IOSGuestPTYSubprocess extends SubprocessRuntime {
             finish({ exitCode, signal: null })
             return
           }
+          if (hadOutput) {
+            idlePolls = 0
+          } else {
+            idlePolls = Math.min(idlePolls + 1, 8)
+            await new Promise((r) => setTimeout(r, Math.min(25 * idlePolls, 200)))
+          }
         }
       } catch (error) {
         if (!ended) fail(error)
       }
     }
-    void pump()
+    if (!usePush) void pump()
 
     const terminate = (signal = 'SIGTERM') => {
       if (terminateTask !== undefined) return terminateTask

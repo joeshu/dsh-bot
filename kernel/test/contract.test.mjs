@@ -1,4 +1,4 @@
-// 4-Gate DSH 0.2.2-rc.5 Contract Test Suite + Unit Tests for iOS Standalone Kernel
+// 4-Gate DSH 0.2.3-alpha.2 Contract Test Suite + Unit Tests for iOS Standalone Kernel
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
@@ -12,7 +12,7 @@ import { encodeFrame, FrameDecoder, IPC_PROTOCOL_VERSION, IPCRpcEndpoint } from 
 import { startKernelWorklet, verifyDshContract } from '../src/kernel-entry.mjs'
 import { createDisabledModuleStub, IOSCapabilityUnavailableError } from '../src/shims/disabled-stubs.mjs'
 import { SandboxFSGuard, URLSessionFetchShim } from '../src/shims/ios-bridges.mjs'
-import { normalizeSessionLog, normalizeSessionRecord, SessionWriteBarrier, validateCredentialName } from '../src/shims/legacy-session-guard.mjs'
+import { normalizeSessionLog, normalizeSessionRecord, deduplicatePtcSubCallIds, SessionWriteBarrier, validateCredentialName } from '../src/shims/legacy-session-guard.mjs'
 import { buildKernel } from '../scripts/build-kernel.mjs'
 import { verifyAlignment } from '../scripts/sync-dsh-lock.mjs'
 
@@ -26,8 +26,8 @@ function createLoopbackPair() {
   return [a, b]
 }
 
-// --- Gate 1: Strict DSH 0.2.2-rc.5 Alignment & Service Activation (#13730 / #13798) ---
-test('Gate 1: dsh.lock.json and package.json strictly lock all DSH packages to 0.2.2-rc.5', () => {
+// --- Gate 1: Strict DSH 0.2.3-alpha.2 Alignment & Service Activation (#13730 / #13798) ---
+test('Gate 1: dsh.lock.json and package.json strictly lock all DSH packages to 0.2.3-alpha.2', () => {
   const lock = JSON.parse(readFileSync(join(kernelDir, 'dsh.lock.json'), 'utf8'))
   const pkg = JSON.parse(readFileSync(join(kernelDir, 'package.json'), 'utf8'))
   assert.match(lock.dshVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
@@ -55,7 +55,7 @@ test('Gate 1b: verifyDshContract blocks partial boot when sessionQuery/sessionCo
 // --- Gate 2: Bare.IPC Framing & Protocol Handshake ---
 test('Gate 2: FrameDecoder handles arbitrary split & coalesced byte chunks', () => {
   const f1 = encodeFrame({ jsonrpc: '2.0', id: 1, method: 'kernel.ping' })
-  const f2 = encodeFrame({ jsonrpc: '2.0', id: 2, result: { ok: true, text: '你好 DSH 0.2.2-rc.5' } })
+  const f2 = encodeFrame({ jsonrpc: '2.0', id: 2, result: { ok: true, text: '你好 DSH 0.2.3-alpha.2' } })
   const combined = Buffer.concat([f1, f2])
 
   const decoder = new FrameDecoder()
@@ -66,7 +66,7 @@ test('Gate 2: FrameDecoder handles arbitrary split & coalesced byte chunks', () 
   assert.equal(decoder.pendingBytes, 0)
   assert.equal(out.length, 2)
   assert.equal(out[0].method, 'kernel.ping')
-  assert.equal(out[1].result.text, '你好 DSH 0.2.2-rc.5')
+  assert.equal(out[1].result.text, '你好 DSH 0.2.3-alpha.2')
 })
 
 // --- Gate 3: Legacy Session Log Projection Guard (#13834) ---
@@ -124,7 +124,7 @@ test('Gate 4: startKernelWorklet boots, streams chat, handles approval, diagnost
 
   await startKernelWorklet({
     transport: kernelSide,
-    dshVersion: '0.2.2-rc.5',
+    dshVersion: '0.2.3-alpha.2',
     dshHome: mkdtempSync(join(tmpdir(), 'dsh-gate4-home-')),
     bootDsh: mockBootDsh,
   })
@@ -132,7 +132,7 @@ test('Gate 4: startKernelWorklet boots, streams chat, handles approval, diagnost
   await new Promise((r) => setTimeout(r, 15))
   const ready = events.find((e) => e.method === 'kernel.ready')
   assert.ok(ready, 'Expected kernel.ready notification')
-  assert.equal(ready.params.dshVersion, '0.2.2-rc.5')
+  assert.equal(ready.params.dshVersion, '0.2.3-alpha.2')
   assert.equal(ready.params.ipcProtocolVersion, IPC_PROTOCOL_VERSION)
 
   const ping = await hostRpc.request('kernel.ping')
@@ -214,13 +214,13 @@ test('Disabled desktop stubs allow metadata inspection and throw structured erro
   assert.throws(() => ptyStub.spawn('bash'), IOSCapabilityUnavailableError)
 })
 
-test('buildKernel emits versioned 0.2.2-rc.5 bundle and valid SHA-256 manifest', async () => {
+test('buildKernel emits versioned 0.2.3-alpha.2 bundle and valid SHA-256 manifest', async () => {
   const outDir = mkdtempSync(join(tmpdir(), 'dsh-kernel-build-'))
   try {
     const { bundlePath, manifest } = await buildKernel({ mode: 'portable', outDir })
     const lock = JSON.parse(readFileSync(join(kernelDir, 'dsh.lock.json'), 'utf8'))
   assert.equal(manifest.dshVersion, lock.dshVersion)
-    assert.equal(manifest.bundleFile, 'dsh-kernel-0.2.2-rc.5.bundle')
+    assert.equal(manifest.bundleFile, 'dsh-kernel-0.2.3-alpha.2.bundle')
     const actualSha = createHash('sha256').update(readFileSync(bundlePath)).digest('hex')
     assert.equal(manifest.sha256, actualSha)
     assert.ok(manifest.sizeBytes > 1000)
@@ -229,7 +229,7 @@ test('buildKernel emits versioned 0.2.2-rc.5 bundle and valid SHA-256 manifest',
   }
 })
 
-test('DSH 0.2.2-rc.5 #13857 guard: SessionWriteBarrier serializes & coalesces burst writes', async () => {
+test('DSH 0.2.3-alpha.2 #13857 guard: SessionWriteBarrier serializes & coalesces burst writes', async () => {
   const barrier = new SessionWriteBarrier()
   const executed = []
   let releaseFirst
@@ -249,9 +249,24 @@ test('DSH 0.2.2-rc.5 #13857 guard: SessionWriteBarrier serializes & coalesces bu
   assert.equal(barrier.activeSessionCount(), 0)
 })
 
-test('DSH 0.2.2-rc.5 #13819 guard: validateCredentialName rejects invalid keys before boot crash', () => {
+test('DSH 0.2.3-alpha.2 #13819 guard: validateCredentialName rejects invalid keys before boot crash', () => {
   assert.equal(validateCredentialName('deepseek_api_key'), 'deepseek_api_key')
   assert.equal(validateCredentialName('connector:conn_123'), 'connector:conn_123')
   assert.throws(() => validateCredentialName('bad key/with spaces!'), { code: 'INVALID_CREDENTIAL_NAME' })
   assert.throws(() => validateCredentialName(''), { code: 'INVALID_CREDENTIAL_NAME' })
+})
+
+
+test('DSH 0.2.3-alpha.2 #14273 guard: deduplicatePtcSubCallIds disambiguates repeated cross-turn subCallIds', () => {
+  const records = [
+    { type: 'tool/ptc-dispatch-start', data: { subCallId: 'run_code_0_abc:ptc:1', tool: 'read' } },
+    { type: 'tool/ptc-dispatch', data: { subCallId: 'run_code_0_abc:ptc:1', ok: true } },
+    { type: 'tool/ptc-dispatch-start', data: { subCallId: 'run_code_0_abc:ptc:1', tool: 'read' } },
+    { type: 'tool/ptc-dispatch', data: { subCallId: 'run_code_0_abc:ptc:1', ok: true } },
+  ]
+  const { output, deduplicatedCount } = deduplicatePtcSubCallIds(records)
+  assert.equal(deduplicatedCount, 1)
+  assert.equal(output[0].data.subCallId, 'run_code_0_abc:ptc:1')
+  assert.equal(output[2].data.subCallId, 'run_code_0_abc:ptc:1#dup1')
+  assert.equal(output[3].data.subCallId, 'run_code_0_abc:ptc:1#dup1')
 })

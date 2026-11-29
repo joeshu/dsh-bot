@@ -1,3 +1,13 @@
+import { readFileSync as _readFileSync } from 'node:fs'
+const HOST_DSH_VERSION = (() => {
+  if (typeof process.env.DSH_VERSION === 'string' && process.env.DSH_VERSION.trim()) return process.env.DSH_VERSION.trim()
+  try {
+    const pkg = JSON.parse(_readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+    const v = pkg?.dependencies?.['@deepseek-ai/dsh-agent']
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  } catch {}
+  return '0.2.3-alpha.2'
+})()
 import { randomUUID, createHash } from 'node:crypto'
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
@@ -179,7 +189,7 @@ async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
   const bundledStampMtime = await lstat(join(bundledAiBase, 'dsh-agent-instructions', 'lib', 'index.js'))
     .then((st) => Math.floor(st.mtimeMs))
     .catch(() => 0)
-  const expectedStamp = `${pluginPkg.version ?? '0'}|0.2.2-rc.5|${bundledStampMtime}|${IOS_CORE_WRITABLE_MARKER}`
+  const expectedStamp = `${pluginPkg.version ?? '0'}|${HOST_DSH_VERSION}|${bundledStampMtime}|${IOS_CORE_WRITABLE_MARKER}`
   const currentStamp = await readFile(stampPath, 'utf8').catch(() => '')
   const sentinelExists = await lstat(sentinelTarget).then(() => true).catch(() => false)
   if (currentStamp.trim() === expectedStamp && sentinelExists) {
@@ -912,7 +922,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     validatePackageName(manifest.name)
     if (expectedName && manifest.name !== expectedName) throw new Error('下载包的名称与索引条目不一致')
     if (expectedVersion && manifest.version !== expectedVersion) throw new Error('下载包的版本与索引条目不一致')
-    for (const [engine, version] of [['node', process.versions.node], ['dsh', '0.2.2-rc.5']]) {
+    for (const [engine, version] of [['node', process.versions.node], ['dsh', HOST_DSH_VERSION]]) {
       const range = manifest.engines?.[engine]
       if (range !== undefined && (typeof range !== 'string' || !semver.satisfies(version, range, { includePrerelease: true }))) {
         throw new Error(`插件要求 ${engine} ${String(range)}，本机为 ${version}`)
@@ -1424,12 +1434,12 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     for (const [peerName, range] of Object.entries(peerDeps)) {
       if (typeof range !== 'string' || !range.trim()) continue
       if (peerName === '@deepseek-ai/cordis') {
-        if (!semver.satisfies('4.1.0', range, { includePrerelease: true })) {
-          peerIssues.push(`${peerName} 要求 ${range}（宿主 4.1.0）`)
+        if (!semver.satisfies('4.2.0-alpha.2', range, { includePrerelease: true })) {
+          peerIssues.push(`${peerName} 要求 ${range}（宿主 4.2.0-alpha.2）`)
         }
       } else if (peerName.startsWith('@deepseek-ai/dsh-')) {
-        if (!semver.satisfies('0.2.2-rc.5', range, { includePrerelease: true })) {
-          peerIssues.push(`${peerName} 要求 ${range}（宿主 0.2.2-rc.5）`)
+        if (!semver.satisfies(HOST_DSH_VERSION, range, { includePrerelease: true })) {
+          peerIssues.push(`${peerName} 要求 ${range}（宿主 ${HOST_DSH_VERSION}）`)
         }
       }
     }
@@ -1440,7 +1450,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
 
     const uniqueFindings = [...new Set(findings)].slice(0, 14)
     const dshEngine = typeof manifest.engines?.dsh === 'string' ? manifest.engines.dsh : '未声明'
-    const engineMatches = dshEngine === '未声明' || semver.satisfies('0.2.2-rc.5', dshEngine, { includePrerelease: true })
+    const engineMatches = dshEngine === '未声明' || semver.satisfies(HOST_DSH_VERSION, dshEngine, { includePrerelease: true })
     const dshCompatible = engineMatches && peerIssues.length === 0
     return {
       name: manifest.name,

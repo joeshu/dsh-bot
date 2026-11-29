@@ -89,3 +89,56 @@ public enum PrivacyGate {
         return .allow
     }
 }
+
+
+/// P1-3: Three-tier tool risk classification aligned with `approval.mjs`.
+public enum ToolRiskTier: String, Codable, Sendable, Equatable {
+    case l0ReadOnly = "L0"
+    case l1ScopedMutation = "L1"
+    case l2HighRiskSupplyChain = "L2"
+}
+
+/// Session-scoped capability lease for L1 mutations with path, call-count, and TTL bounds.
+public struct CapabilityLease: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let sessionId: String
+    public let toolPattern: String
+    public let riskTier: ToolRiskTier
+    public let allowedPathPrefixes: [String]
+    public let maxCalls: Int
+    public var usedCalls: Int
+    public let expiresAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        sessionId: String,
+        toolPattern: String,
+        riskTier: ToolRiskTier,
+        allowedPathPrefixes: [String],
+        maxCalls: Int = 25,
+        usedCalls: Int = 0,
+        expiresAt: Date = Date().addingTimeInterval(1800)
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.toolPattern = toolPattern
+        self.riskTier = riskTier
+        self.allowedPathPrefixes = allowedPathPrefixes
+        self.maxCalls = maxCalls
+        self.usedCalls = usedCalls
+        self.expiresAt = expiresAt
+    }
+
+    /// L2 high-risk / supply-chain operations are never eligible for silent lease reuse.
+    public func allows(tool: String, targetPath: String?, now: Date = Date()) -> Bool {
+        guard riskTier != .l2HighRiskSupplyChain else { return false }
+        guard now < expiresAt, usedCalls < maxCalls else { return false }
+        guard toolPattern == "*" || toolPattern == tool || tool.hasPrefix(toolPattern) else { return false }
+        if let targetPath, !allowedPathPrefixes.isEmpty {
+            return allowedPathPrefixes.contains { prefix in
+                targetPath == prefix || targetPath.hasPrefix(prefix.hasSuffix("/") ? prefix : prefix + "/")
+            }
+        }
+        return true
+    }
+}

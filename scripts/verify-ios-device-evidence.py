@@ -8,6 +8,11 @@ import sys
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("commit")
 parser.add_argument("unsigned_sha256")
+parser.add_argument(
+    "--require-tri-engine",
+    action="store_true",
+    help="Require iSH terminal and physical-device memory/FD telemetry fields.",
+)
 args = parser.parse_args()
 required = {
     "cleanInstall", "sameIdentityUpgrade", "offlineColdLaunch", "deepSeekStreaming",
@@ -29,6 +34,15 @@ try:
         versions.add(tuple(map(int, device["ios"].split(".")[:2])))
         if any(device["results"].get(case) != "pass" for case in required):
             raise ValueError("a required device scenario did not pass")
+        if args.require_tri_engine:
+            for extra in ("ishTerminalExec", "ishRootfsPersistence", "memoryPressureRecovery"):
+                if device["results"].get(extra) != "pass":
+                    raise ValueError(f"missing tri-engine pass evidence: {extra}")
+            telemetry = device.get("telemetry") or {}
+            if not isinstance(telemetry.get("peakPhysFootprintMB"), (int, float)) or telemetry["peakPhysFootprintMB"] <= 0:
+                raise ValueError("missing positive peakPhysFootprintMB telemetry")
+            if not isinstance(telemetry.get("coldBootMs"), (int, float)) or telemetry["coldBootMs"] <= 0:
+                raise ValueError("missing positive coldBootMs telemetry")
     if (16, 4) not in versions or len(versions) < 2:
         raise ValueError("record results for iOS 16.4 and a current iOS version")
 except (AttributeError, KeyError, TypeError, ValueError) as error:

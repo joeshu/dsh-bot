@@ -1,4 +1,4 @@
-// Defensive read-time normalizer for DSH 0.2.2-rc.5 regression (Discussion #13834):
+// Defensive read-time normalizer for DSH 0.2.3-alpha.2 regression (Discussion #13834):
 // In 0.2.2-rc.5, @deepseek-ai/dsh-api-session-controller/lib/index.js:501 accesses
 // `turn/end.data.reason.kind` without guarding undefined `reason`, crashing session projection
 // when loading legacy session logs written before `reason` was introduced.
@@ -68,7 +68,7 @@ export function normalizeSessionLog(input) {
 }
 
 // Defensive per-session single-flight write barrier with tail-write coalescing
-// for DSH 0.2.2-rc.5 (Discussion #13857: dsh-session-projection-cache installWritePath
+// for DSH 0.2.3-alpha.2 (Discussion #13857: dsh-session-projection-cache installWritePath
 // concurrent flush & table.put re-entrancy under high-frequency streaming events).
 export class SessionWriteBarrier {
   #inFlight = new Map()
@@ -104,16 +104,50 @@ export class SessionWriteBarrier {
   }
 }
 
-// Defensive credential name validator for DSH 0.2.2-rc.5 (Discussion #13819:
+// Defensive credential name validator for DSH 0.2.3-alpha.2 (Discussion #13819:
 // a single invalid credential key causes hard startup crash with truncated error).
 const VALID_CREDENTIAL_RE = /^[A-Za-z0-9._:-]{1,128}$/u
 
 export function validateCredentialName(account) {
   const name = String(account ?? '').trim()
   if (!VALID_CREDENTIAL_RE.test(name)) {
-    const err = new Error(`Invalid credential name "${name}" (blocked by DSH 0.2.2-rc.5 #13819 guard).`)
+    const err = new Error(`Invalid credential name "${name}" (blocked by DSH 0.2.3-alpha.2 #13819 guard).`)
     err.code = 'INVALID_CREDENTIAL_NAME'
     throw err
   }
   return name
+}
+
+
+// Defensive PTC subCallId deduplicator for DSH 0.2.3-alpha.2 regression (Discussion #14273):
+// When two turns execute identical run_code snippets, derived subCallIds (<rootCallId>:ptc:<n>)
+// collide and trigger `SessionFormatError: PTC dispatch repeats subCallId`, permanently bricking
+// session open. This normalizer disambiguates repeated subCallIds non-destructively in memory.
+export function deduplicatePtcSubCallIds(records) {
+  if (!Array.isArray(records)) return { output: records, deduplicatedCount: 0 }
+  const seen = new Map()
+  const activeRemap = new Map()
+  let deduplicatedCount = 0
+  const output = records.map((rec) => {
+    if (!rec || typeof rec !== 'object') return rec
+    const data = rec.data && typeof rec.data === 'object' ? rec.data : null
+    if (rec.type === 'tool/ptc-dispatch-start' && typeof data?.subCallId === 'string' && data.subCallId) {
+      const orig = data.subCallId
+      const count = seen.get(orig) ?? 0
+      seen.set(orig, count + 1)
+      if (count > 0) {
+        const uniqueId = `${orig}#dup${count}`
+        activeRemap.set(orig, uniqueId)
+        deduplicatedCount += 1
+        return { ...rec, data: { ...data, subCallId: uniqueId, originalSubCallId: orig } }
+      }
+      activeRemap.delete(orig)
+      return rec
+    }
+    if (rec.type === 'tool/ptc-dispatch' && typeof data?.subCallId === 'string' && activeRemap.has(data.subCallId)) {
+      return { ...rec, data: { ...data, subCallId: activeRemap.get(data.subCallId) } }
+    }
+    return rec
+  })
+  return { output, deduplicatedCount }
 }

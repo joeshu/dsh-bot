@@ -1,4 +1,8 @@
-# iOS host profile for DS Bot. This is a curated DSH profile layer, not dsh-base.
+# iOS host profile for DS Bot (DSH 0.2.3-alpha.2). This is a curated DSH profile layer, not dsh-base.
+# Upstream 0.2.3-alpha.2 migration notes:
+# - DeepSeek API auth unifies under ctx.deepseekAuth (llm-deepseek + ios-web-search)
+# - Creator Cordis inspection tools consolidate under cordis_inspect
+# - Session status UI migrates to dsh-client-ui-session-status when bundled in lockfile
 # Keep each selected upstream plugin explicit so desktop services never enter
 # the iPhone runtime by inheritance.
 - insert:
@@ -16,6 +20,13 @@
 
     - id: tools
       name: '@deepseek-ai/dsh-tools'
+
+    # 0.2.3-alpha.2 unified DeepSeek auth under ctx.deepseekAuth: llm-deepseek
+    # and ios-web-search both inject it, so this row must be mounted or both
+    # stay "pending (waiting for service: deepseekAuth)" forever. The service
+    # registers unconditionally; a missing API key only fails at request time.
+    - id: deepseek-auth
+      name: '@deepseek-ai/dsh-deepseek-auth'
 
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'

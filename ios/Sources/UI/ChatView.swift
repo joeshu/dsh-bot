@@ -98,6 +98,11 @@ public struct ChatView: View {
     @State private var selectedModel: String
     @State private var sessionViewMode: ChatSessionViewMode = .dialogue
     @State private var showCommandPalette = false
+    @State private var showSessionToolsDrawer = false
+    @State private var showBranchTreeSheet = false
+    @State private var showMultiProviderModelPicker = false
+    @State private var dismissedRecommendations = false
+    @State private var installingChipIDs: Set<String> = []
     @State private var isPlanMode = false
     @State private var activeSectionTitle = ""
     @State private var isPrivateUnlocked = false
@@ -292,6 +297,39 @@ public struct ChatView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             if !isLocked {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DSGlassContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                DSHaptics.impact(.light)
+                                showBranchTreeSheet = true
+                            } label: {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 32, height: 32)
+                            }
+                            .dsLiquidGlass(in: Circle())
+                            .accessibilityLabel("查看对话分支与消息版本")
+
+                            Button {
+                                DSHaptics.impact(.light)
+                                showMultiProviderModelPicker = true
+                            } label: {
+                                Image(systemName: "cpu")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 32, height: 32)
+                            }
+                            .dsLiquidGlass(in: Circle())
+                            .accessibilityLabel("按会话切换模型与厂商")
+
+                            SessionToolCapsuleButton(
+                                activeCount: max(1, host.installedPlugins.filter(\.enabled).count)
+                            ) {
+                                showSessionToolsDrawer = true
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Button {
@@ -545,6 +583,17 @@ public struct ChatView: View {
                     }
                     .help("会话快捷操作")
                 }
+            }
+        }
+        .sheet(isPresented: $showSessionToolsDrawer) {
+            SessionToolsDrawerView(host: host, sessionId: activeSessionId)
+        }
+        .sheet(isPresented: $showBranchTreeSheet) {
+            BranchView(host: host, rootSessionId: activeSessionId)
+        }
+        .sheet(isPresented: $showMultiProviderModelPicker) {
+            ModelPickerSheet(host: host, sessionId: activeSessionId) { _, newModel in
+                selectedModel = newModel
             }
         }
         .sheet(item: $activeSheet) { sheet in
@@ -944,6 +993,28 @@ public struct ChatView: View {
                         }
                     }
                     conversationFooterNotices
+                    if !dismissedRecommendations && input.count <= 12 {
+                        let recChips = host.recommendedCapabilities(
+                            prompt: input.isEmpty ? activeSectionTitle : input,
+                            sessionMode: liveBot.agentPreset,
+                            workspaceExtensions: attachedFiles.map { URL(fileURLWithPath: $0.relativePath).pathExtension }
+                        )
+                        IntentRecommendationBar(
+                            chips: recChips,
+                            installingIDs: installingChipIDs,
+                            onTapChip: { chip in
+                                installingChipIDs.insert(chip.id)
+                                Task {
+                                    _ = await host.provisionSessionTool(sessionId: activeSessionId, name: chip.toolName)
+                                    installingChipIDs.remove(chip.id)
+                                    DSHaptics.notify(.success)
+                                }
+                            },
+                            onDismiss: {
+                                dismissedRecommendations = true
+                            }
+                        )
+                    }
                     composerBar
                 }
                 conversationReadingPill(proxy: proxy)
@@ -1108,6 +1179,9 @@ public struct ChatView: View {
                 },
                 onApproveAndTrustSandbox: {
                     Task { await host.approveAndSwitchToAutoReview(id: approval.id) }
+                },
+                onApproveSessionLease: {
+                    Task { await host.respondToApprovalWithLease(id: approval.id) }
                 }
             )
         }

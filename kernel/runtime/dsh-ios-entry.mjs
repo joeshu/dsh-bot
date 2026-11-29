@@ -5,10 +5,11 @@ import { join } from 'node:path'
 import { parentPort, workerData } from 'node:worker_threads'
 import net from 'node:net'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { configureIOSHost } from '@dsbot/dsh-ios-host'
+import { configureIOSHost, iosHost } from '@dsbot/dsh-ios-host'
 import { auditStartupEntries, initProfile, loadLayeredEnv, loadProfileDirectory, readProfileManifest, resolveProfileDir, writeProfileBundles } from '@deepseek-ai/dsh-app-boot'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { runProfile } from './vendor/dsh-profile-boot/lib/profile-boot.js'
+import { runV4Profile } from './v4-profile-boot.mjs'
+import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs'
 import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
 import {
   cancelAllIOSPythonExecutions,
@@ -22,6 +23,24 @@ import { isIOSPrivateSessionId } from '@dsbot/dsh-ios-host/private-session-acces
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { IPCRpcEndpoint } from './ipc-protocol.mjs'
+import { SessionLifecycleManager } from './session-tool-registry.mjs'
+import { LazyHydrator } from './lazy-hydrator.mjs'
+import { ToolSearchEngine, buildDeferredDeclarations } from './tool-search.mjs'
+import { IntentRouter } from './intent-router.mjs'
+import { CapabilityProvisioner } from './capability-provisioner.mjs'
+import { SessionWorkspaceIsolator } from './session-workspace-isolator.mjs'
+import { SkillDistiller } from './skill-distiller.mjs'
+let DatabaseSync = null; try { ({ DatabaseSync } = await import('node:sqlite')) } catch {}
+import { SessionOrganizerStore } from './session-organizer-store.mjs'
+import { CostTracker } from './cost-tracker.mjs'
+import { ProviderRouter } from './provider-router.mjs'
+import { TerminalHistoryStore, extractWorkspaceFileRefs } from './terminal-history-store.mjs'
+import { KnowledgeRagStore } from './knowledge-rag-store.mjs'
+import { AutomationSchedulerStore } from './automation-scheduler-store.mjs'
+import { PrivacyAuditStore } from './privacy-audit-store.mjs'
+import { DiagnosticsTelemetryStore } from './diagnostics-telemetry-store.mjs'
+import { scaffoldPluginTemplate, smokeTestLocalPlugin, preparePluginReleasePackage } from './plugin-dev-kit.mjs'
+import { BackupRestoreManager } from './backup-restore-manager.mjs'
 import { installCustomEndpointCompatFetch } from './ios-openai-compat-adapter.mjs'
 import { parseEchoRedirection, splitTerminalSegments, tokenizeShellWords } from './ios-host-package/virtual-terminal-policy.mjs'
 
@@ -144,6 +163,18 @@ const runtime = {
   privateBotIds: new Set(initialPrivateBotIds(PRIVATE_SESSION_IDS_ARG)),
 }
 let ctx
+// v4 two-stage services. Declared here, CONSTRUCTED only inside boot() via
+// wireV4Services() after `ctx` exists. Constructing them at module top-level
+// would capture `ctx === undefined` and silently disable the DSH #10348
+// rootCtx guard in SessionLifecycleManager (its mount() scope check
+// `this.rootCtx && agentCtx === this.rootCtx` would never fire).
+let v4Lifecycle
+let v4Hydrator
+let v4ToolSearch
+let v4IntentRouter
+let v4WorkspaceIsolator
+let v4SkillDistiller
+let v4Provisioner
 
 const backgroundWakeGuardedAgents = new WeakSet()
 
@@ -805,6 +836,12 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
   const setup = async (agentCtx) => {
     agentCtx.__dsbotToolsMounted = true
     installModelSelection(agentCtx)
+    // v4 Stage B: hydrate this session's preset on demand (single-flight,
+    // cached). A hydration failure is logged, not fatal: the preset mount
+    // below remains the true gate for a broken preset.
+    await hydratePresetForSession(agentPreset).catch((error) => {
+      ctx?.logger?.warn?.(`Preset hydration skipped for "${agentPreset}": ${String(error)}`)
+    })
     if (agentPreset !== 'minimal') {
       if (agentPreset !== 'ptc-python') mountIOSPythonTool(agentCtx)
       if (agentPreset === 'standard' || agentPreset === 'cordis' || agentPreset === 'redteam') mountIOSPythonJobTool(agentCtx)
@@ -1206,6 +1243,18 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
   }
 }
 
+// Filters session ids for workspace listings, hiding private Bot threads.
+// Hoisted to module top-level so both Stage A (initializeDefault patch) and
+// Stage B (migrateStaleIOSWorkspaces) share one definition.
+function filterVisibleWorkspaceSessions(sessionIds = []) {
+  if (!Array.isArray(sessionIds)) return []
+  return sessionIds.filter((sid) => {
+    if (typeof sid !== 'string' || !sid) return false
+    if (sid.startsWith('ios:') && isPrivateBotOrThread(botIdFromSession(sid))) return false
+    return true
+  })
+}
+
 async function boot() {
   runtime.providerBaseURL = routeForApiBase(runtime.apiBaseURL)
   process.env.DS_BOT_PROVIDER_BASE_URL = runtime.providerBaseURL
@@ -1231,8 +1280,21 @@ async function boot() {
   }
   const profileFailure = profile.skippedBundles.find(({ packageName }) => packageName === PROFILE_BUNDLE)
   if (profileFailure) throw new Error(`The iOS DSH profile could not load: ${profileFailure.reason}`)
+  // v4 Stage A (Boot-Core) — the vendored runProfile() is REMOVED, not
+  // retained: it is incompatible with the installed
+  // @deepseek-ai/dsh-app-boot 0.2.3-alpha.2 (its profileContext lacks the
+  // `overlayPaths` the installed readProfilePatches() requires, so boot
+  // crashed with "Cannot read properties of undefined (reading 'flatMap')").
+  // runV4Profile() (./v4-profile-boot.mjs) calls Cordis boot() directly
+  // with a ProfileContext matching the installed DSH type exactly.
+  // The genuine v4 two-stage change is: (1) signalling runtime.ready after
+  // the minimal core is up, (2) deferring maintenance to post-ready
+  // Stage B, and (3) hydrating presets/tools lazily per session via
+  // v4Hydrator (see wireV4Services). A future profile split (minimal core
+  // profile + runtime ctx.plugin() mounts) could defer the preset rows
+  // themselves; that needs Swift/CI validation and is NOT attempted here.
   configureIOSHost({ rpc, runtime, workspace: WORKSPACE })
-  const application = await runProfile({
+  const application = await runV4Profile({
     environment: loadLayeredEnv('dsh', WORKSPACE),
     profile: PROFILE,
     resolvedProfile: { profile, installAnchor: INSTALL_ANCHOR },
@@ -1290,6 +1352,9 @@ async function boot() {
   runtime.profile = profile
   runtime.profileShutdown = application.shutdown
   runtime.persistence = ctx.get('sessionPersistence')
+  // v4 Stage A: wire the two-stage services now that the root ctx exists.
+  // (Constructing them at module top-level would capture ctx === undefined.)
+  await wireV4Services()
   const profileEntries = [...ctx.loader.entries()]
   const mountedRows = new Map(profileEntries.map((entry) => [entry.options.id, entry.fiber]))
   const hostPluginNames = new Map([
@@ -1342,59 +1407,15 @@ async function boot() {
     await auditStartupEntries(ctx, 'dsh')
     await auditExternalProfileLayers(profile.layers)
   }
-  if (!safeMode) await settlePluginRevision(PROFILE_DIR, false)
-  await cleanupPendingPluginRemovals(PROFILE_DIR)
+  // v4 Stage B: settlePluginRevision(false) + cleanupPendingPluginRemovals()
+  // run after runtime.ready (see runPostReadyMaintenance). They only delete
+  // backup/orphan files and must not block time-to-ready.
   try {
-    const IOS_CONTAINER_WS_RE = /^(\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/dsh-home\/files(\/.*)?$/
     const wsRegistry = ctx?.get?.('workspaceRegistry')
     const wsController = ctx?.get?.('workspaceController')
-    const filterVisibleWorkspaceSessions = (sessionIds = []) => {
-      if (!Array.isArray(sessionIds)) return []
-      return sessionIds.filter((sid) => {
-        if (typeof sid !== 'string' || !sid) return false
-        if (sid.startsWith('ios:') && isPrivateBotOrThread(botIdFromSession(sid))) return false
-        return true
-      })
-    }
-    if (wsRegistry && typeof wsRegistry.list === 'function') {
-      const existingList = wsRegistry.list()
-      const staleWorkspaces = []
-      for (const ws of existingList) {
-        const wsPath = String(ws?.path ?? '')
-        if (!wsPath || wsPath === WORKSPACE_FILES) continue
-        let isMissing = false
-        try {
-          if (typeof ws.status === 'function') {
-            isMissing = (await ws.status()) === 'missing-dir'
-          }
-        } catch {}
-        if (IOS_CONTAINER_WS_RE.test(wsPath) && (isMissing || !existsSync(wsPath))) {
-          staleWorkspaces.push(ws)
-        }
-      }
-      if (staleWorkspaces.length > 0 && typeof wsRegistry.create === 'function') {
-        let currentWs = wsRegistry.list().find((ws) => ws.path === WORKSPACE_FILES)
-        if (!currentWs) {
-          const created = await wsRegistry.create(WORKSPACE_FILES)
-          currentWs = created?.workspace ?? created
-        }
-        if (currentWs) {
-          for (const stale of staleWorkspaces) {
-            const ids = Array.isArray(stale.sessionIds) ? stale.sessionIds : []
-            for (const sid of ids) {
-              if (typeof currentWs.attachSession === 'function') {
-                await currentWs.attachSession(sid).catch(() => {})
-              }
-            }
-            const staleId = stale.id ?? stale.workspaceId
-            if (staleId && typeof wsRegistry.delete === 'function') {
-              await wsRegistry.delete(staleId).catch(() => {})
-            }
-          }
-          ctx?.logger?.info?.(`Migrated ${staleWorkspaces.length} stale iOS container workspace(s) to ${WORKSPACE_FILES}`)
-        }
-      }
-    }
+    // v4 Stage B: stale iOS container workspace migration runs after
+    // runtime.ready (see migrateStaleIOSWorkspaces). Only the default
+    // workspace setup below must block ready, because sessions need it.
     if (wsController && wsRegistry && !wsController.__dsbotDefaultWorkspacePatched) {
       wsController.initializeDefault = async function iosInitializeDefaultWorkspace() {
         let workspace = await wsRegistry.initializeDefault(async () => WORKSPACE_FILES)
@@ -1489,9 +1510,9 @@ async function boot() {
       time: Number.isSafeInteger(event.time) ? event.time : Date.now(),
     })
   }, { global: true })
-  if (!safeMode && redteamStatus().installed) {
-    await ensureRedteamPresetRegistered()
-  }
+  // v4 Stage B: redteam preset registration runs after runtime.ready
+  // (see runPostReadyMaintenance) and is also ensured lazily by the
+  // 'preset:redteam' hydrator before any redteam session is created.
   // Redirect Web UI Settings configEditor writes away from the read-only iOS .app bundle
   // into $DSH_HOME/web-config-overrides.json with fast in-memory fiber.update() hot-apply.
   try {
@@ -1616,9 +1637,22 @@ async function boot() {
     if (!agentCtx || agentCtx.__dsbotToolsMounted) return
     agentCtx.__dsbotToolsMounted = true
     const sid = String(agent?.session?.id ?? '')
-    const presetId = typeof ctx?.agentPresets?.presetForSession === 'function'
-      ? ctx.agentPresets.presetForSession(agent?.session)
-      : 'standard'
+    // presetForSession() reads the session's COMMITTED preset selection and
+    // returns null when none was selected — mount() does not record one, which
+    // is the normal case for a fresh session. The agent then runs the default
+    // preset, so fall back to it: without this, hydratePresetForSession(null)
+    // silently no-ops AND the tool mounting below mis-fires (a null presetId
+    // is not in ['standard','cordis','redteam'], so a fresh standard session
+    // would miss the Python job tool).
+    const presetId = ctx?.agentPresets?.presetForSession?.(agent?.session)
+      ?? ctx?.agentPresets?.defaultId
+      ?? 'standard'
+    // v4 Stage B: warm the preset hydration cache for cold-resumed agents.
+    // Fire-and-forget: this handler is sync and tool mounting below must
+    // not wait on hydration; failures are logged, not fatal.
+    void hydratePresetForSession(presetId).catch((error) => {
+      ctx?.logger?.warn?.(`Preset hydration skipped for "${presetId}": ${String(error)}`)
+    })
     if (presetId !== 'minimal') {
       if (presetId !== 'ptc-python') {
         try { mountIOSPythonTool(agentCtx) } catch {}
@@ -1687,7 +1721,14 @@ async function boot() {
     }
   }, { global: true })
   createIOSPluginManager({ rpc, runtime, workspace: WORKSPACE, profileDir: PROFILE_DIR, installAnchor: INSTALL_ANCHOR, safeMode, drainAgents: () => ctx.subagents.drainDescendants([...runtime.activeAgents.values()].map(({ agent }) => agent)) })
+  // v4 Stage A complete: signal ready to Swift BEFORE post-ready maintenance.
+  // Sessions can be created from here on; Stage B only does maintenance
+  // that must never block time-to-ready.
   await rpc.request('runtime.ready', runtimeInfo(), 30_000)
+  // v4 Stage B (post-ready maintenance). Awaited so boot() failures surface
+  // in one place, but every step is individually guarded: a maintenance
+  // failure is logged, never fatal to the ready runtime.
+  await runPostReadyMaintenance({ profile, safeMode })
 }
 
 const webUiInfo = () => {
@@ -1700,10 +1741,28 @@ const webUiInfo = () => {
   return { ready: true, url: authUrl, baseUrl, port }
 }
 
+const HOST_DSH_VERSION = (() => {
+  if (typeof process.env.DSH_VERSION === 'string' && process.env.DSH_VERSION.trim()) {
+    return process.env.DSH_VERSION.trim()
+  }
+  try {
+    const manifestPath = new URL('./runtime-manifest.json', import.meta.url)
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    if (typeof manifest?.dshVersion === 'string' && manifest.dshVersion.trim()) return manifest.dshVersion.trim()
+  } catch {}
+  try {
+    const pkgPath = new URL('./package.json', import.meta.url)
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+    const v = pkg?.dependencies?.['@deepseek-ai/dsh-agent']
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  } catch {}
+  return '0.2.3-alpha.2'
+})()
+
 const runtimeInfo = () => ({
-  engine: 'node+dsh', dshVersion: '0.2.2-rc.5', nodeVersion: process.versions.node,
+  engine: 'node+dsh', dshVersion: HOST_DSH_VERSION, nodeVersion: process.versions.node,
   ipcProtocolVersion: '1.0.0', persistentSessions: true,
-  bootLifecycle: 'official-runProfile',
+  bootLifecycle: 'v4-two-stage',
   profile: { name: PROFILE, bundles: runtime.profile?.layers?.map((layer) => layer.packageName) ?? [] },
   webProviders: ctx?.web?.listProviders(),
   webUI: webUiInfo(),
@@ -1714,16 +1773,437 @@ const runtimeInfo = () => ({
 })
 rpc.handle('agent.info', async () => runtimeInfo())
 rpc.handle('web.ui.info', async () => webUiInfo())
+// v4 two-stage services -------------------------------------------------
+// wireV4Services() is called from boot() (Stage A) AFTER `ctx` is assigned
+// by runV4Profile(). It must NOT run at module top-level: `ctx` is still
+// undefined there, and SessionLifecycleManager would capture rootCtx ===
+// undefined, silently disabling its DSH #10348 scope guard.
+async function wireV4Services() {
+  if (v4Lifecycle) return
+  v4Lifecycle = new SessionLifecycleManager({ rootCtx: ctx })
+  v4Hydrator = new LazyHydrator()
+  v4ToolSearch = new ToolSearchEngine()
+  v4IntentRouter = new IntentRouter()
+  v4WorkspaceIsolator = new SessionWorkspaceIsolator()
+  v4SkillDistiller = new SkillDistiller()
+  v4Provisioner = new CapabilityProvisioner({
+    pluginInstaller: async (name) => {
+      if (!runtime.pluginManager?.install) throw new Error('Plugin manager unavailable')
+      return v4WorkspaceIsolator.withMutationLock(() => runtime.pluginManager.install({ name }))
+    },
+  })
+  // Stage-B preset hydration. Every loader performs a REAL check against the
+  // live preset registry (no dummy `{ preset, hydratedAt }` stubs): a preset
+  // that is missing or broken fails hydration loudly instead of pretending
+  // to be ready. Results are single-flight cached by LazyHydrator.
+  const hydratePreset = async (presetId) => {
+    const presets = await ctx.agentPresets.list()
+    const record = presets.find((p) => p.id === presetId)
+    if (!record) throw new Error(`v4 hydrate: preset "${presetId}" is not registered`)
+    if (record.broken) throw new Error(`v4 hydrate: preset "${presetId}" is broken: ${record.broken}`)
+    return { preset: presetId, broken: false, hydratedAt: Date.now() }
+  }
+  v4Hydrator.register('preset:standard', () => hydratePreset('standard'))
+  v4Hydrator.register('preset:creator', () => hydratePreset('creator'))
+  v4Hydrator.register('preset:minimal', () => hydratePreset('minimal'))
+  v4Hydrator.register('preset:ptc-python', async () => {
+    // 'ptc-python' is a session mode; it may not be a registry preset.
+    // Hydration verifies the mode is usable: the registry entry when
+    // present, plus the iOS Python PTC tool mount that setupAgent uses.
+    const presets = await ctx.agentPresets.list()
+    const record = presets.find((p) => p.id === 'ptc-python')
+    if (record?.broken) throw new Error(`v4 hydrate: preset "ptc-python" is broken: ${record.broken}`)
+    if (typeof mountIOSPythonTool !== 'function') throw new Error('v4 hydrate: mountIOSPythonTool unavailable')
+    if (!ctx?.tools) throw new Error('v4 hydrate: ctx.tools unavailable for ptc-python')
+    return { preset: 'ptc-python', registered: Boolean(record), broken: false, hydratedAt: Date.now() }
+  })
+  v4Hydrator.register('preset:redteam', async () => {
+    await ensureRedteamPresetRegistered()
+    return hydratePreset('redteam')
+  })
+  v4Hydrator.register('engine:ish-rootfs', async () => {
+    // Real readiness probe via the iOS host bridge. Swift does not yet
+    // implement 'native.ish.status', so until it does this fail-closed
+    // reports unavailable instead of pretending the guest is ready.
+    // (Swift follow-up: register a 'native.ish.status' handler in
+    // LocalAgentHost returning { ready, rootfsPath, packageCount }.)
+    try {
+      const { rpc: hostRPC } = iosHost()
+      const status = await hostRPC.request('native.ish.status', {}, 5_000)
+      return { engine: 'ish-rootfs', available: status?.ready === true, hostStatus: status ?? null, hydratedAt: Date.now() }
+    } catch (error) {
+      return { engine: 'ish-rootfs', available: false, reason: `iSH status unavailable: ${error?.message ?? String(error)}`, hydratedAt: Date.now() }
+    }
+  })
+  // Wire Batch 1/2/3 deferred LLM callbacks onto the live Cordis ctx:
+  // CostTracker.recordCall, ProviderRouter.resolveRoute,
+  // KnowledgeRagStore.queryKnowledge, PrivacyAuditStore.recordOutboundPreview.
+  runtime.v4LLMHooks = wireV4LLMHooks({
+    ctx,
+    runtime,
+    rpc,
+    costTracker: batch1CostTracker,
+    providerRouter: batch1ProviderRouter,
+    knowledgeStore: batch2Knowledge,
+    privacyStore: batch3Privacy,
+  })
+  // Stage A (Boot-Core): verify the core is actually up before ready is
+  // signalled. A failed core check fails boot loudly, never silently.
+  await v4Hydrator.bootCore([async () => {
+    if (!ctx?.agentPresets || typeof ctx.agentPresets.list !== 'function') {
+      throw new Error('v4 core: ctx.agentPresets unavailable')
+    }
+  }])
+}
+
+// Throws a clear error (instead of a confusing TypeError) if a v4 RPC
+// arrives before boot() has wired the services. Swift only sends these
+// after runtime.ready, so this should never fire in practice.
+function requireV4Services() {
+  if (!v4Lifecycle || !v4Hydrator || !v4Provisioner || !v4WorkspaceIsolator || !v4SkillDistiller || !v4ToolSearch || !v4IntentRouter) {
+    throw new Error('v4 services are not wired yet (boot is still in Stage A)')
+  }
+}
+
+// Maps a session preset id to its v4 hydrator key and hydrates it on demand.
+// Called from setupAgent()/agent-created before tools are mounted, so the
+// first session of a mode pays the hydration cost instead of every boot.
+// Unknown preset ids are ignored (no loader registered for them).
+async function hydratePresetForSession(agentPreset) {
+  if (!v4Hydrator) return
+  const key = {
+    standard: 'preset:standard',
+    creator: 'preset:creator',
+    minimal: 'preset:minimal',
+    'ptc-python': 'preset:ptc-python',
+    redteam: 'preset:redteam',
+    cordis: 'preset:standard',
+  }[agentPreset]
+  if (!key) return
+  await v4Hydrator.ensure(key)
+}
+
+// Moves sessions out of stale iOS container workspaces (old
+// /var/mobile/Containers/.../Documents/dsh-home/files paths) into the
+// current WORKSPACE_FILES workspace. Stage B only: it touches workspaces
+// whose directories no longer exist, so no live session can depend on it.
+async function migrateStaleIOSWorkspaces() {
+  const IOS_CONTAINER_WS_RE = /^(\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/dsh-home\/files(\/.*)?$/
+  const wsRegistry = ctx?.get?.('workspaceRegistry')
+  if (!wsRegistry || typeof wsRegistry.list !== 'function') return 0
+  const staleWorkspaces = []
+  for (const ws of wsRegistry.list()) {
+    const wsPath = String(ws?.path ?? '')
+    if (!wsPath || wsPath === WORKSPACE_FILES) continue
+    let isMissing = false
+    try {
+      if (typeof ws.status === 'function') {
+        isMissing = (await ws.status()) === 'missing-dir'
+      }
+    } catch {}
+    if (IOS_CONTAINER_WS_RE.test(wsPath) && (isMissing || !existsSync(wsPath))) {
+      staleWorkspaces.push(ws)
+    }
+  }
+  if (staleWorkspaces.length === 0 || typeof wsRegistry.create !== 'function') return 0
+  let currentWs = wsRegistry.list().find((ws) => ws.path === WORKSPACE_FILES)
+  if (!currentWs) {
+    const created = await wsRegistry.create(WORKSPACE_FILES)
+    currentWs = created?.workspace ?? created
+  }
+  if (!currentWs) return 0
+  for (const stale of staleWorkspaces) {
+    const ids = Array.isArray(stale.sessionIds) ? stale.sessionIds : []
+    for (const sid of ids) {
+      if (typeof currentWs.attachSession === 'function') {
+        await currentWs.attachSession(sid).catch(() => {})
+      }
+    }
+    const staleId = stale.id ?? stale.workspaceId
+    if (staleId && typeof wsRegistry.delete === 'function') {
+      await wsRegistry.delete(staleId).catch(() => {})
+    }
+  }
+  ctx?.logger?.info?.(`Migrated ${staleWorkspaces.length} stale iOS container workspace(s) to ${WORKSPACE_FILES}`)
+  return staleWorkspaces.length
+}
+
+// v4 Stage B (post-ready maintenance). Runs AFTER `runtime.ready` is
+// signalled so Swift gets a usable runtime first. Every step is guarded:
+// a maintenance failure is logged, never fatal to the ready runtime.
+async function runPostReadyMaintenance({ profile, safeMode }) {
+  if (!safeMode) {
+    try { await settlePluginRevision(PROFILE_DIR, false) } catch (error) {
+      ctx?.logger?.warn?.(`Post-ready plugin revision settle skipped: ${String(error)}`)
+    }
+  }
+  try { await cleanupPendingPluginRemovals(PROFILE_DIR) } catch (error) {
+    ctx?.logger?.warn?.(`Post-ready plugin removal cleanup skipped: ${String(error)}`)
+  }
+  try { await migrateStaleIOSWorkspaces() } catch (error) {
+    ctx?.logger?.warn?.(`Post-ready stale workspace migration skipped: ${String(error)}`)
+  }
+  if (!safeMode && redteamStatus().installed) {
+    try { await ensureRedteamPresetRegistered() } catch (error) {
+      ctx?.logger?.warn?.(`Post-ready redteam preset registration skipped: ${String(error)}`)
+    }
+  }
+  // v4 Stage B: start Batch 2 AutomationSchedulerStore background trigger loop
+  if (!safeMode) {
+    try {
+      runtime.stopAutomationScheduler?.()
+      const schedulerLoop = startAutomationSchedulerLoop({
+        automationStore: batch2Automation,
+        ctx,
+        rpc,
+        intervalMs: 60_000,
+      })
+      runtime.automationSchedulerLoop = schedulerLoop
+      runtime.stopAutomationScheduler = () => schedulerLoop.stop()
+    } catch (error) {
+      ctx?.logger?.warn?.(`Post-ready automation scheduler skipped: ${String(error)}`)
+    }
+  }
+}
+
+rpc.handle('session.tools.provision', async (params = {}) => {
+  requireV4Services()
+  const sessionId = String(params.sessionId ?? '')
+  const name = String(params.name ?? '')
+  return v4WorkspaceIsolator.withMutationLock(() => v4Provisioner.provision({ name, sessionId }))
+})
+
+rpc.handle('session.tools.unmount', async (params = {}) => {
+  const sessionId = String(params.sessionId ?? '')
+  const toolId = String(params.toolId ?? params.name ?? '')
+  const reg = sessionId ? v4Lifecycle.getOrCreate(sessionId) : null
+  const removed = reg ? await reg.unmount(toolId, 'user') : false
+  return { ok: true, sessionId, toolId, removed }
+})
+
+rpc.handle('session.tools.archive', async (params = {}) => {
+  requireV4Services()
+  const sessionId = String(params.sessionId ?? '')
+  const disposed = await v4Lifecycle.archiveSession(sessionId)
+  v4WorkspaceIsolator.releaseTurn(sessionId)
+  return { ok: true, sessionId, disposedFibers: disposed }
+})
+
+const batch1DbPath = process.argv.find((arg) => arg.startsWith('--database='))?.slice('--database='.length) || ':memory:'
+const batch1Db = DatabaseSync ? new DatabaseSync(batch1DbPath) : batch1DbPath
+if (DatabaseSync && batch1Db && typeof batch1Db.exec === 'function') {
+  try { batch1Db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;') } catch {}
+}
+const batch1Organizer = new SessionOrganizerStore(batch1Db)
+const batch1CostTracker = new CostTracker(batch1Db)
+const batch1ProviderRouter = new ProviderRouter(batch1Db)
+
+// Feature 1: Session Organizer, Full-Text Search, Export, Edit-Regenerate & Branching RPCs
+rpc.handle('organizer.folders.list', async () => ({ folders: batch1Organizer.listFolders() }))
+rpc.handle('organizer.folders.create', async (params = {}) => ({ folder: batch1Organizer.createFolder(params) }))
+rpc.handle('organizer.folders.delete', async ({ folderId } = {}) => ({ deleted: batch1Organizer.deleteFolder(folderId) }))
+rpc.handle('organizer.session.assignFolder', async ({ sessionId, folderId } = {}) => ({ meta: batch1Organizer.assignFolder(sessionId, folderId ?? null) }))
+rpc.handle('organizer.session.setTags', async ({ sessionId, tags } = {}) => ({ meta: batch1Organizer.setTags(sessionId, tags) }))
+rpc.handle('organizer.sessions.list', async (params = {}) => ({ sessions: batch1Organizer.listSessions(params) }))
+rpc.handle('organizer.search', async (params = {}) => ({ hits: batch1Organizer.searchSessions(params) }))
+rpc.handle('organizer.export', async ({ sessionId, format = 'markdown', includeToolCalls = true } = {}) => (
+  batch1Organizer.exportSession(sessionId, { format, includeToolCalls })
+))
+rpc.handle('organizer.message.editVersion', async (params = {}) => ({ version: batch1Organizer.editMessageAndCreateVersion(params) }))
+rpc.handle('organizer.message.switchVersion', async (params = {}) => ({ active: batch1Organizer.switchMessageVersion(params) }))
+rpc.handle('organizer.message.versions', async ({ sessionId, versionGroupId } = {}) => ({ versions: batch1Organizer.listMessageVersions(sessionId, versionGroupId) }))
+rpc.handle('organizer.session.fork', async (params = {}) => batch1Organizer.forkSession(params))
+rpc.handle('organizer.session.branchTree', async ({ sessionId } = {}) => ({ tree: batch1Organizer.getBranchTree(sessionId) }))
+
+// Feature 2: CostTracker SQLite Usage & Budget RPCs
+rpc.handle('usage.ledger.record', async (params = {}) => batch1CostTracker.recordCall(params))
+rpc.handle('usage.ledger.summary', async (params = {}) => batch1CostTracker.querySummary(params))
+rpc.handle('usage.budget.get', async () => batch1CostTracker.evaluateBudget())
+rpc.handle('usage.budget.set', async (params = {}) => ({ budget: batch1CostTracker.setBudget(params), status: batch1CostTracker.evaluateBudget() }))
+
+// Feature 3: Multi-Provider & Per-Session Model Routing RPCs (Keychain-only, zero plaintext API keys)
+rpc.handle('providers.list', async () => ({ providers: batch1ProviderRouter.listProviders() }))
+rpc.handle('providers.upsert', async (params = {}) => ({ provider: batch1ProviderRouter.upsertProvider(params) }))
+rpc.handle('providers.delete', async ({ id } = {}) => ({ deleted: batch1ProviderRouter.deleteProvider(id) }))
+rpc.handle('providers.session.bindModel', async (params = {}) => ({ route: batch1ProviderRouter.bindSessionModel(params) }))
+rpc.handle('providers.session.resolveRoute', async ({ sessionId } = {}) => ({ route: batch1ProviderRouter.resolveRoute(sessionId) }))
+
+const batch2Terminal = new TerminalHistoryStore(batch1Db)
+const batch2Knowledge = new KnowledgeRagStore(batch1Db)
+const batch2Automation = new AutomationSchedulerStore(batch1Db)
+
+// Batch 2 Feature 1: Multi-Tab Terminal History, Favorites & File-Link Parser RPCs
+rpc.handle('terminal.tabs.list', async () => ({ tabs: batch2Terminal.listTabs() }))
+rpc.handle('terminal.tabs.create', async (params = {}) => ({ tab: batch2Terminal.createTab(params) }))
+rpc.handle('terminal.tabs.updateCwd', async ({ tabId, cwd } = {}) => batch2Terminal.updateTabCwd(tabId, cwd))
+rpc.handle('terminal.tabs.close', async ({ tabId } = {}) => ({ closed: batch2Terminal.closeTab(tabId) }))
+rpc.handle('terminal.history.record', async (params = {}) => ({ item: batch2Terminal.recordCommand(params) }))
+rpc.handle('terminal.history.search', async (params = {}) => ({ items: batch2Terminal.searchHistory(params) }))
+rpc.handle('terminal.history.toggleFavorite', async ({ id, isFavorite } = {}) => batch2Terminal.toggleFavorite(id, isFavorite))
+rpc.handle('terminal.output.extractFiles', async ({ outputText } = {}) => ({ files: extractWorkspaceFileRefs(outputText) }))
+
+// Batch 2 Feature 2: Long-Term Memory Timeline & Local RAG Knowledge Base RPCs
+rpc.handle('knowledge.memory.list', async (params = {}) => ({ memories: batch2Knowledge.listMemories(params) }))
+rpc.handle('knowledge.memory.add', async (params = {}) => ({ memory: batch2Knowledge.addMemory(params) }))
+rpc.handle('knowledge.memory.update', async (params = {}) => ({ memory: batch2Knowledge.updateMemory(params) }))
+rpc.handle('knowledge.memory.forget', async ({ id, reason } = {}) => ({ forgotten: batch2Knowledge.forgetMemory(id, reason) }))
+rpc.handle('knowledge.memory.timeline', async (params = {}) => ({ events: batch2Knowledge.getTimeline(params) }))
+rpc.handle('knowledge.docs.list', async () => ({ documents: batch2Knowledge.listDocuments() }))
+rpc.handle('knowledge.docs.ingest', async (params = {}) => ({ document: batch2Knowledge.ingestDocument(params) }))
+rpc.handle('knowledge.docs.delete', async ({ docId } = {}) => ({ deleted: batch2Knowledge.deleteDocument(docId) }))
+rpc.handle('knowledge.rag.query', async (params = {}) => ({ citations: batch2Knowledge.queryKnowledge(params) }))
+
+// Batch 2 Feature 3: Automation Scheduler, Agenda, Executions & Failure Alerts RPCs
+rpc.handle('automation.tasks.list', async (params = {}) => ({ tasks: batch2Automation.listTasks(params) }))
+rpc.handle('automation.tasks.create', async (params = {}) => ({ task: batch2Automation.createTask(params) }))
+rpc.handle('automation.tasks.toggle', async ({ taskId, enabled } = {}) => batch2Automation.toggleTask(taskId, enabled))
+rpc.handle('automation.tasks.delete', async ({ taskId } = {}) => ({ deleted: batch2Automation.deleteTask(taskId) }))
+rpc.handle('automation.agenda', async (params = {}) => ({ tasks: batch2Automation.getAgenda(params) }))
+rpc.handle('automation.executions.list', async ({ taskId, limit } = {}) => ({ executions: batch2Automation.listExecutions(taskId, limit) }))
+rpc.handle('automation.executions.record', async (params = {}) => ({ execution: batch2Automation.recordExecution(params) }))
+rpc.handle('automation.failures.unread', async () => ({ failures: batch2Automation.listUnreadFailures() }))
+rpc.handle('automation.failures.ack', async ({ execId } = {}) => batch2Automation.acknowledgeFailure(execId))
+
+const batch3Privacy = new PrivacyAuditStore(batch1Db)
+const batch3Diagnostics = new DiagnosticsTelemetryStore(batch1Db)
+const batch3Backup = new BackupRestoreManager(batch1Db)
+
+// Batch 3 Feature 1: Security & Privacy Center RPCs
+rpc.handle('privacy.dashboard', async () => ({
+  inventory: batch3Privacy.getDataInventory(),
+  permissions: batch3Privacy.getPermissions(),
+  outboundPreviews: batch3Privacy.listOutboundPreviews(30),
+  audits: batch3Privacy.listAudits(40),
+}))
+rpc.handle('privacy.permission.set', async ({ key, enabled } = {}) => ({ permissions: batch3Privacy.setPermission(key, enabled) }))
+rpc.handle('privacy.exportAll', async () => ({
+  json: batch3Privacy.exportPersonalDataJSON({
+    extraSnapshots: {
+      sessions: batch1Organizer.listSessions(),
+      memories: batch2Knowledge.listMemories(),
+      knowledgeDocs: batch2Knowledge.listDocuments(),
+    },
+  }),
+}))
+rpc.handle('privacy.clear', async ({ scope = 'all', confirmPhrase = '' } = {}) => batch3Privacy.clearData({ scope, confirmPhrase }))
+
+// Batch 3 Feature 2: Diagnostics Dashboard RPCs
+rpc.handle('diagnostics.snapshot', async () => ({
+  engines: batch3Diagnostics.getEngineHealthSnapshot(),
+  memorySeries: batch3Diagnostics.getMemorySeries(60),
+  toolRanking: batch3Diagnostics.getToolLatencyRanking(15),
+  errors: batch3Diagnostics.listErrors(30),
+}))
+rpc.handle('diagnostics.memory.sample', async (params = {}) => ({ sample: batch3Diagnostics.recordMemorySample(params) }))
+rpc.handle('diagnostics.tool.record', async (params = {}) => ({ metric: batch3Diagnostics.recordToolMetric(params) }))
+rpc.handle('diagnostics.exportSupport', async (params = {}) => batch3Diagnostics.exportSupportBundle(params))
+
+// Batch 3 Feature 3: Plugin Dev Studio RPCs
+rpc.handle('plugindev.scaffold', async (params = {}) => scaffoldPluginTemplate(params))
+rpc.handle('plugindev.smoketest', async ({ pluginDir } = {}) => smokeTestLocalPlugin(pluginDir))
+rpc.handle('plugindev.package', async ({ pluginDir } = {}) => preparePluginReleasePackage(pluginDir))
+
+// Batch 3 Feature 4: Backup & Restore RPCs
+rpc.handle('backup.create', async ({ destination = 'local', passphrase = null } = {}) => (
+  batch3Backup.createBackup({
+    sessions: batch1Organizer.listSessions(),
+    memories: batch2Knowledge.listMemories({ includeForgotten: true }),
+    settings: { permissions: batch3Privacy.getPermissions(), providers: batch1ProviderRouter.listProviders() },
+    knowledgeDocs: batch2Knowledge.listDocuments(),
+    destination,
+    passphrase,
+  })
+))
+rpc.handle('backup.inspect', async ({ bundleJSON, passphrase = null } = {}) => (
+  batch3Backup.inspectAndValidateBackup(bundleJSON, { passphrase })
+))
+rpc.handle('backup.restore', async ({ bundleJSON, passphrase = null } = {}) => {
+  const checked = batch3Backup.inspectAndValidateBackup(bundleJSON, { passphrase })
+  let restoredSessions = 0
+  let restoredMemories = 0
+  for (const s of (checked.data.sessions ?? [])) {
+    if (s?.sessionId) { batch1Organizer.upsertSessionMeta(s); restoredSessions += 1 }
+  }
+  for (const m of (checked.data.memories ?? [])) {
+    if (m?.title) { batch2Knowledge.addMemory(m); restoredMemories += 1 }
+  }
+  const perms = checked.data.settings?.permissions
+  if (perms && typeof perms === 'object') {
+    for (const [k, v] of Object.entries(perms)) {
+      try { batch3Privacy.setPermission(k, Boolean(v)) } catch {}
+    }
+  }
+  return { restored: true, restoredSessions, restoredMemories, sha256: checked.sha256 }
+})
+rpc.handle('backup.history', async () => ({ history: batch3Backup.listHistory(20) }))
+
+rpc.handle('session.skills.distill', async (params = {}) => {
+  requireV4Services()
+  const trajectories = Array.isArray(params.trajectories) ? params.trajectories : []
+  return { skills: v4SkillDistiller.distill(trajectories) }
+})
+
+rpc.handle('runtime.memory.evict', async (params = {}) => {
+  requireV4Services()
+  const force = params.tier === 'urgent' || params.tier === 'critical'
+  const hibernated = await v4Lifecycle.hibernateIdle({
+    idleMs: Number(params.idleMs) || 120_000,
+    force,
+    preserveSessionIds: Array.isArray(params.preserveSessionIds) ? params.preserveSessionIds : [],
+  })
+  const evictedCaps = await v4Provisioner.evictUnused({ force })
+  if (typeof globalThis.gc === 'function' && force) {
+    try { globalThis.gc() } catch {}
+  }
+  return { ok: true, hibernatedSessions: hibernated, evictedCapabilities: evictedCaps, stats: v4Lifecycle.getStats() }
+})
+
+rpc.handle('session.tools.search', async (params = {}) => {
+  requireV4Services()
+  const sessionId = String(params.sessionId ?? '')
+  const reg = sessionId ? v4Lifecycle.getOrCreate(sessionId) : null
+  const installedTools = reg ? reg.listVisibleSchemas() : []
+  const searchResult = v4ToolSearch.search(params.query ?? '', {
+    installedTools,
+    pluginCatalog: Array.isArray(params.pluginCatalog) ? params.pluginCatalog : [],
+    apkCatalog: Array.isArray(params.apkCatalog) ? params.apkCatalog : [],
+    limit: Number(params.limit) || 5,
+  })
+  const intentRecommendations = v4IntentRouter.route({
+    prompt: params.query ?? '',
+    sessionMode: params.sessionMode ?? 'standard',
+    workspaceExtensions: params.workspaceExtensions ?? [],
+    installedNames: installedTools.map((t) => t.name),
+  })
+  return {
+    ...searchResult,
+    intentRecommendations,
+    declarationsPreviewCount: buildDeferredDeclarations(installedTools).length,
+  }
+})
+
+rpc.handle('session.tools.stats', async () => {
+  requireV4Services()
+  return {
+    lifecycle: v4Lifecycle.getStats(),
+    hydrator: v4Hydrator.status(),
+    workspaceIsolation: v4WorkspaceIsolator.stats(),
+  }
+})
+
 rpc.handle('agent.presets.list', async () => ({
   defaultId: ctx.agentPresets.defaultId,
   presets: await ctx.agentPresets.list(),
 }))
 
-rpc.handle('approval.respond', async ({ approvalId, sessionId, turnId, approved }) => {
+rpc.handle('approval.respond', async ({ approvalId, sessionId, turnId, approved, outcome }) => {
   const pending = runtime.pendingDshApprovals.get(String(approvalId ?? ''))
   if (!pending || pending.sessionId !== sessionId || pending.turnId !== turnId) return { found: false }
-  pending.settle(approved === true ? 'allowed-once' : 'rejected')
-  return { found: true }
+  const resolved = approved === true
+    ? (outcome === 'allowed-session' ? 'allowed-session' : 'allowed-once')
+    : 'rejected'
+  pending.settle(resolved)
+  return { found: true, outcome: resolved }
 })
 
 rpc.handle('user-question.respond', async ({ questionId, sessionId, turnId, answers }) => {
@@ -2367,6 +2847,39 @@ rpc.handle('agent.resume', async () => {
   }
   return { suspended: false }
 })
+rpc.handle('runtime.memory_pressure', async (params = {}) => {
+  const tier = typeof params?.tier === 'string' ? params.tier : 'warning'
+  let checkpointed = false
+  let evictedAgents = 0
+  if (typeof runtime.persistence?.checkpointWal === 'function') {
+    try {
+      runtime.persistence.checkpointWal('TRUNCATE')
+      checkpointed = true
+    } catch {}
+  }
+  // Tiered shedding: under urgent/critical pressure, evict idle inactive agent instances
+  if (tier === 'urgent' || tier === 'critical') {
+    for (const [id, active] of runtime.activeAgents) {
+      if (!runtime.activeTurns.has(id) && active?.agent?.status !== 'running') {
+        runtime.activeAgents.delete(id)
+        evictedAgents += 1
+      }
+    }
+  }
+  if (typeof globalThis.gc === 'function') {
+    try { globalThis.gc() } catch {}
+  }
+  const mem = process.memoryUsage()
+  return {
+    acknowledged: true,
+    tier,
+    checkpointed,
+    evictedAgents,
+    rssMB: Math.round((mem.rss / 1048576) * 10) / 10,
+    heapUsedMB: Math.round((mem.heapUsed / 1048576) * 10) / 10,
+  }
+})
+
 rpc.handle('runtime.health', async () => {
   const mem = process.memoryUsage()
   const webPort = ctx?.webServer?.port
@@ -3865,7 +4378,7 @@ async function runSingleVirtualCommand(term, rawSegment) {
       return term.env.USER || 'ios-sandbox'
 
     case 'uname':
-      return `Darwin DSBot-iOS-Sandbox 24.0.0 arm64 Node/${process.versions.node} DSH/0.2.2-rc.5`
+      return `Darwin DSBot-iOS-Sandbox 24.0.0 arm64 Node/${process.versions.node} DSH/0.2.3-alpha.2`
 
     case 'date':
       return new Date().toISOString()
@@ -4370,7 +4883,7 @@ rpc.handle('devtools.inspect', async () => {
   }))
   return {
     nodeVersion: process.versions.node,
-    dshVersion: '0.2.2-rc.5',
+    dshVersion: HOST_DSH_VERSION,
     uptimeSeconds: Math.round(process.uptime()),
     memory: {
       rssMB: Math.round((mem.rss / 1048576) * 10) / 10,
@@ -4449,7 +4962,9 @@ wire.once('close', () => {
       await ctx?.subagents?.drainDescendants([...runtime.activeAgents.values()].map(({ agent }) => agent))
       await runtime.persistence?.flush()
     } finally {
-      await runtime.profileShutdown?.shutdown(0)
+      runtime.stopAutomationScheduler?.()
+  runtime.v4LLMHooks?.dispose?.()
+  await runtime.profileShutdown?.shutdown(0)
       if (workerData?.supervised) parentPort.close()
     }
   })()

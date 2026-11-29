@@ -3,6 +3,16 @@
 import hashlib
 import json
 from pathlib import Path
+
+def _load_dsh_lock_meta() -> tuple[str, str]:
+    lock_file = Path(__file__).resolve().parents[1] / "kernel" / "dsh.lock.json"
+    if lock_file.exists():
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        return str(data.get("dshVersion", "0.2.3-alpha.2")), str(data.get("nodeMinVersion", "24.22.3"))
+    return "0.2.3-alpha.2", "24.22.3"
+
+DSH_VERSION, DSH_NODE_MIN_VERSION = _load_dsh_lock_meta()
+
 import re
 import shutil
 
@@ -19,11 +29,29 @@ FILES = {
     "sqlite-session-persistence.mjs": SOURCE / "sqlite-session-persistence.mjs",
     "ios-host-package/virtual-terminal-policy.mjs": SOURCE / "ios-host-package" / "virtual-terminal-policy.mjs",
     "ipc-protocol.mjs": ROOT / "kernel" / "runtime" / "ipc-protocol.mjs",
+    "session-tool-registry.mjs": SOURCE / "session-tool-registry.mjs",
+    "lazy-hydrator.mjs": SOURCE / "lazy-hydrator.mjs",
+    "tool-search.mjs": SOURCE / "tool-search.mjs",
+    "intent-router.mjs": SOURCE / "intent-router.mjs",
+    "capability-provisioner.mjs": SOURCE / "capability-provisioner.mjs",
+    "skill-distiller.mjs": SOURCE / "skill-distiller.mjs",
+    "session-workspace-isolator.mjs": SOURCE / "session-workspace-isolator.mjs",
+    "v4-profile-boot.mjs": SOURCE / "v4-profile-boot.mjs",
+    "v4-llm-hooks.mjs": SOURCE / "v4-llm-hooks.mjs",
+    "session-organizer-store.mjs": SOURCE / "session-organizer-store.mjs",
+    "cost-tracker.mjs": SOURCE / "cost-tracker.mjs",
+    "provider-router.mjs": SOURCE / "provider-router.mjs",
+    "terminal-history-store.mjs": SOURCE / "terminal-history-store.mjs",
+    "knowledge-rag-store.mjs": SOURCE / "knowledge-rag-store.mjs",
+    "automation-scheduler-store.mjs": SOURCE / "automation-scheduler-store.mjs",
+    "privacy-audit-store.mjs": SOURCE / "privacy-audit-store.mjs",
+    "diagnostics-telemetry-store.mjs": SOURCE / "diagnostics-telemetry-store.mjs",
+    "plugin-dev-kit.mjs": SOURCE / "plugin-dev-kit.mjs",
+    "backup-restore-manager.mjs": SOURCE / "backup-restore-manager.mjs",
 }
 UPSTREAM_COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
 IOS_PROFILE_BUNDLE = "@dsbot/dsh-ios-profile"
-PROFILE_BOOT_ENTRY = "vendor/dsh-profile-boot/lib/profile-boot.js"
-PROFILE_BOOT_IMPLEMENTATION = "vendor/dsh-profile-boot/lib/profile-boot-QhDEDXsF.js"
+V4_PROFILE_BOOT = "v4-profile-boot.mjs"
 PROFILE_PATCH = SOURCE / "ios-profile-package" / "cordis.patch.yml"
 
 
@@ -70,7 +98,7 @@ def relax_loopback_cookie_samesite_for_ios_wkwebview(path):
     needle = 'const attributes = `${name}=${value}; Max-Age=${String(maxAgeSeconds)}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=Strict`;'
     replacement = 'const sameSite = process.env.DS_BOT_IOS_HOST === "1" ? "Lax" : "Strict";\n\tconst attributes = `${name}=${value}; Max-Age=${String(maxAgeSeconds)}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=${sameSite}`;'
     if source.count(needle) != 1:
-        raise SystemExit("Unexpected dsh-client-connection sessionCookie format; review iOS WKWebView SameSite patch")
+        raise SystemExit("Unexpected dsh-host-authentication-token sessionCookie format; review iOS WKWebView SameSite patch")
     path.write_text(source.replace(needle, replacement, 1), encoding="utf-8")
 
 
@@ -98,36 +126,42 @@ def main():
             "libreoffice-kit*", "dsh-office-kit",
         ),
     )
-    vendor_source = SOURCE / "vendor" / "dsh-profile-boot"
-    vendor_destination = DESTINATION / "vendor" / "dsh-profile-boot"
-    vendor_destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(vendor_source, vendor_destination, ignore=shutil.ignore_patterns("*.map", ".DS_Store"))
+    # The vendored profile-boot bundle (kernel/runtime/vendor/dsh-profile-boot)
+    # is NOT staged: it is incompatible with the installed dsh-app-boot
+    # (its profileContext lacks `overlayPaths`) and the entry now boots via
+    # kernel/runtime/v4-profile-boot.mjs instead. The vendor dir stays in the
+    # repo only as the reference the v4 boot's ports were taken from.
     profile_loader = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-app-boot" / "lib" / "index.js"
     add_ios_platform_to_official_profile_loader(profile_loader)
-    client_connection = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-client-connection" / "lib" / "index.js"
-    relax_loopback_cookie_samesite_for_ios_wkwebview(client_connection)
+    # The SameSite session-cookie code moved upstream: in 0.2.3-alpha.2 it lives
+    # in @deepseek-ai/dsh-host-authentication-token (sessionCookie(), whose
+    # template matches the needle exactly), not dsh-client-connection (which no
+    # longer sets a cookie). Patch the host token minter: it is what the local
+    # Web server uses for the WKWebView loopback session. The remote-connection
+    # cookie in dsh-client-remote-connection is intentionally untouched (remote
+    # clients only; the iOS app never connects to a remote host).
+    host_auth_token = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-host-authentication-token" / "lib" / "index.js"
+    relax_loopback_cookie_samesite_for_ios_wkwebview(host_auth_token)
 
     package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
     lock = json.loads(lockfile.read_text(encoding="utf-8"))
     manifest = {
         "schemaVersion": 1,
         "engine": "DeepSeek Harness Core",
-        "dshVersion": "0.2.2-rc.5",
+        "dshVersion": DSH_VERSION,
         "dshRepository": "https://github.com/deepseek-ai/deepseek-harness",
         "dshSourceCommit": UPSTREAM_COMMIT,
-        "launchLifecycle": "official @deepseek-ai/dsh/profile-boot runProfile() from 0.2.2-rc.5",
-        "officialProfileBoot": {
-            "npmPackage": "@deepseek-ai/dsh@0.2.2-rc.5",
-            "export": "./profile-boot",
-            "entry": PROFILE_BOOT_ENTRY,
-            "entrySha256": digest(vendor_destination / "lib" / "profile-boot.js"),
-            "implementation": PROFILE_BOOT_IMPLEMENTATION,
-            "implementationSha256": digest(vendor_destination / "lib" / "profile-boot-QhDEDXsF.js"),
+        "launchLifecycle": f"v4 two-stage boot via kernel/runtime/v4-profile-boot.mjs (direct Cordis boot, DSH {DSH_VERSION})",
+        "v4ProfileBoot": {
+            "module": V4_PROFILE_BOOT,
+            "entrySha256": digest(DESTINATION / V4_PROFILE_BOOT),
+            "replaces": "vendored @deepseek-ai/dsh/profile-boot runProfile()",
+            "replacedBecause": "vendored profileContext lacks overlayPaths required by installed dsh-app-boot readProfilePatches()",
             "license": "MIT",
             "desktopDependenciesExcluded": True,
         },
         "iosPlatformLoaderPatch": {
-            "package": "@deepseek-ai/dsh-app-boot@0.2.2-rc.5",
+            "package": f"@deepseek-ai/dsh-app-boot@{DSH_VERSION}",
             "file": "node_modules/@deepseek-ai/dsh-app-boot/lib/index.js",
             "sha256": digest(profile_loader),
             "mapsIosHostToDarwinBundleDeclarations": True,
@@ -138,7 +172,7 @@ def main():
             "directory": "$DSH_HOME/profiles/dsbot-ios",
             "composition": "Profile Loader rows from ios-profile-package/cordis.patch.yml",
         },
-        "nodeMinimumVersion": "24.9.0",
+        "nodeMinimumVersion": DSH_NODE_MIN_VERSION,
         "node": None,
         "packageLockSha256": digest(lockfile),
         "packageManager": package.get("packageManager", f"npm (lockfile v{lock.get('lockfileVersion')})"),
@@ -152,7 +186,7 @@ def main():
             "communityPluginPrefix": "dsh-client-ui-",
         },
         "iosHostAdapters": [
-            "official DSH profile-boot runProfile lifecycle",
+            "v4 two-stage boot (direct Cordis boot via v4-profile-boot.mjs)",
             "DSH SQLite SessionPersistence backed by node:sqlite",
             "iOS Keychain credentials provider",
             "DSH native tools bridged to iOS capabilities",
@@ -183,8 +217,8 @@ def main():
         },
         "pythonRuntime": None,
         "backgroundJobs": {
-            "registry": "@deepseek-ai/dsh-jobs-local@0.2.2-rc.5",
-            "controls": "@deepseek-ai/dsh-tool-jobs@0.2.2-rc.5",
+            "registry": f"@deepseek-ai/dsh-jobs-local@{DSH_VERSION}",
+            "controls": f"@deepseek-ai/dsh-tool-jobs@{DSH_VERSION}",
             "producer": "python_job_start",
             "ownerScope": "one native non-private Bot session",
             "maxConcurrentPerSession": 1,
@@ -229,7 +263,8 @@ def main():
         "The following runtime packages are shipped in DSHRuntime/node_modules.",
         "Their upstream package licenses and notices are retained in each package directory.",
         "",
-        "The DSH profile-boot subpath is vendored from @deepseek-ai/dsh 0.2.2-rc.5 (MIT).",
+        "The DSH profile boot is the v4 two-stage boot in kernel/runtime/v4-profile-boot.mjs (MIT).",
+        "The vendored @deepseek-ai/dsh/profile-boot subpath is no longer shipped: it is incompatible with the installed dsh-app-boot.",
         "The package's desktop CLI dependency graph is not included.",
         "",
     ]

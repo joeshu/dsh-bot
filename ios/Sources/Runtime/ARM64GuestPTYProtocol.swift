@@ -6,12 +6,15 @@ public enum ARM64GuestPTYFrameType: UInt16, Equatable, Sendable {
     case resize = 3
     case close = 4
     case ping = 5
+    case windowUpdate = 0x06
     case output = 0x81
     case exit = 0x82
     case error = 0x83
     case ready = 0x84
     case pong = 0x85
     case progress = 0x86
+    case pipeStdout = 0x87
+    case pipeStderr = 0x88
 }
 
 public struct ARM64GuestPTYFrame: Equatable, Sendable {
@@ -69,6 +72,14 @@ public enum ARM64GuestPTYCodec {
     public static let protocolVersion: UInt16 = 1
     public static let headerBytes = 16
     public static let maxPayloadBytes = 64 * 1024
+    public static let defaultPipeWindowBytes: UInt32 = 64 * 1024
+    public static let maxPipeChunkBytes = 16 * 1024
+
+    public static func encodeWindowUpdate(sessionID: UInt32, deltaBytes: UInt32) throws -> Data {
+        var payload = [UInt8]()
+        append(deltaBytes, to: &payload)
+        return try encode(ARM64GuestPTYFrame(type: .windowUpdate, sessionID: sessionID, payload: Data(payload)))
+    }
     private static let magic: [UInt8] = [0x44, 0x53, 0x42, 0x50] // DSBP
 
     public static func encode(_ frame: ARM64GuestPTYFrame) throws -> Data {

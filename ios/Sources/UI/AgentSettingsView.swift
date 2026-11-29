@@ -45,7 +45,24 @@ public struct SettingsAndExploreTabView: View {
                     .listRowBackground(Color.clear)
                 }
 
+                TriEngineDashboardSection(host: host)
+
                 Section("高频核心配置") {
+                    NavigationLink {
+                        ProviderSettingsView(host: host)
+                    } label: {
+                        Label("多厂商与模型管理（Keychain 隔离）", systemImage: "cpu.fill")
+                    }
+                    NavigationLink {
+                        UsageDashboardView(host: host)
+                    } label: {
+                        Label("Token 用量、成本图表与日/月预算", systemImage: "chart.bar.xaxis")
+                    }
+                    NavigationLink {
+                        SessionOrganizerView(host: host)
+                    } label: {
+                        Label("会话文件夹、标签与导出", systemImage: "folder.badge.gearshape")
+                    }
                     NavigationLink {
                         ModelServiceSettingsView(host: host)
                     } label: {
@@ -159,6 +176,21 @@ public struct SettingsAndExploreTabView: View {
                 }
 
                 Section("系统诊断、DevTools 与备份") {
+                    NavigationLink {
+                        PrivacyCenterView(host: host)
+                    } label: {
+                        Label("安全与隐私中心（脱敏预览与权限审计）", systemImage: "hand.raised.shield.fill")
+                    }
+                    NavigationLink {
+                        DiagnosticsDashboardView(host: host)
+                    } label: {
+                        Label("诊断仪表盘（三引擎 / 内存曲线 / 耗时）", systemImage: "waveform.path.ecg.rectangle")
+                    }
+                    NavigationLink {
+                        BackupRestoreView(host: host)
+                    } label: {
+                        Label("加密备份与恢复（本地 / iCloud Drive）", systemImage: "externaldrive.fill.badge.icloud")
+                    }
                     NavigationLink {
                         RuntimeDiagnosticsAndBackupView(host: host)
                     } label: {
@@ -592,7 +624,7 @@ public struct RuntimeDiagnosticsAndBackupView: View {
         Form {
             Section("运行态与 Jetsam 内存遥测") {
                 LabeledContent("应用版本", value: "\(host.appVersion) (\(host.buildNumber))")
-                LabeledContent("内嵌引擎", value: host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.2-rc.5")
+                LabeledContent("内嵌引擎", value: host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.3-alpha.2")
                 LabeledContent("物理内存 / 压力档位", value: String(format: "%.1f MB (%@)", snap.physFootprintMB, snap.tier.displayName))
                 LabeledContent("剩余可用配额", value: snap.availableMB > 0 ? String(format: "%.0f MB", snap.availableMB) : "模拟器/未知")
                 LabeledContent("V8 Worker 堆上限", value: "\(snap.nodeHeapLimitMB) MB")
@@ -600,6 +632,13 @@ public struct RuntimeDiagnosticsAndBackupView: View {
                 LabeledContent("MetricKit 遥测", value: snap.lastMetricSummary)
                 LabeledContent("本地 SQLite 存储", value: ByteCountFormatter.string(fromByteCount: host.sqliteDatabaseSizeBytes(), countStyle: .file))
                 LabeledContent("Web 工作台", value: "Loopback 认证端口（支持 dsh-client-ui-*）")
+                Button {
+                    Task {
+                        _ = try? await ISHRootfsStore.shared.migrateOrResetRootfs(strategy: .backupAndReplace)
+                    }
+                } label: {
+                    Label("备份并升级/修复 iSH Linux 根文件系统", systemImage: "arrow.triangle.2.circlepath.doc.on.clipboard")
+                }
                 Button {
                     memoryGovernor.refreshSnapshot()
                     host.trimMemoryCachesForPressure()

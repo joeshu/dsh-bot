@@ -10,11 +10,10 @@ import {
   splitTerminalSegments,
 } from '../runtime/ios-host-package/virtual-terminal-policy.mjs'
 import { configureIOSHost } from '../runtime/ios-host-package/index.mjs'
-import { IOSGuestPTYSubprocess } from '../runtime/ios-host-package/ios-subprocess.mjs'
-
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../..')
 const runtimeFile = (name) => readFileSync(join(repoRoot, 'kernel/runtime', name), 'utf8')
 const HAS_RUNTIME_SESSION_MODULES = existsSync(join(repoRoot, 'kernel/runtime/node_modules/@deepseek-ai/dsh-session-persistence/lib/index.js'))
+const HAS_RUNTIME_SUBPROCESS_MODULES = existsSync(join(repoRoot, 'kernel/runtime/node_modules/@deepseek-ai/dsh-subprocess/package.json'))
 
 test('virtual terminal write policy recognizes supported writes and leaves isolated evaluators read-only', () => {
   for (const command of ['mkdir notes', 'touch notes/a.txt', 'cp a b', 'mv a b', 'rm a', 'export FLAG=1', 'git commit -m done', 'git snapshot save']) {
@@ -76,7 +75,10 @@ test('iOS Web PTYs use the ARM64 guest bridge and do not expose host subprocesse
   assert.match(host, /web_terminal\.resolve_owner/)
 })
 
-test('iOS subprocess provider restricts execution to a guest shell and forwards PTY controls', async () => {
+test('iOS subprocess provider restricts execution to a guest shell and forwards PTY controls', {
+  skip: !HAS_RUNTIME_SUBPROCESS_MODULES && 'kernel/runtime/node_modules not installed in lightweight kernel-tests job',
+}, async () => {
+  const { IOSGuestPTYSubprocess } = await import('../runtime/ios-host-package/ios-subprocess.mjs')
   const provider = Object.create(IOSGuestPTYSubprocess.prototype)
   assert.equal(await provider.resolveExecutable('/bin/sh'), '/bin/sh')
   assert.equal(await provider.resolveExecutable('ash'), '/bin/ash')

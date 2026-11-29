@@ -106,19 +106,34 @@ public final class MemoryGovernor: ObservableObject {
 
     private init() {}
 
+    /// Coordinated memory budgets across NodeMobile (Supervisor + DSH Worker),
+    /// Pyodide WASM, and iSH ARM64 guest PTYs to prevent Jetsam collisions.
+    public struct TriEngineMemoryBudget: Sendable, Equatable {
+        public let supervisorOldSpaceMB: Int
+        public let workerHeapMB: Int
+        public let pyodideMaxMB: Int
+        public let ishMaxSessions: Int
+    }
+
+    nonisolated public static func recommendedTriEngineBudget(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> TriEngineMemoryBudget {
+        let gib = Double(physicalMemoryBytes) / 1_073_741_824.0
+        if gib <= 4.5 {
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 96, workerHeapMB: 384, pyodideMaxMB: 192, ishMaxSessions: 2)
+        } else if gib <= 6.5 {
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 640, pyodideMaxMB: 256, ishMaxSessions: 3)
+        } else {
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 896, pyodideMaxMB: 256, ishMaxSessions: 4)
+        }
+    }
+
     /// Recommended V8 `--max-old-space-size` (in MB) tiered by device physical RAM
     /// to stay safely below iOS Jetsam limits across 4GB / 6GB / 8GB+ devices.
     nonisolated public static func recommendedNodeOldSpaceMB(
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Int {
-        let gib = Double(physicalMemoryBytes) / 1_073_741_824.0
-        if gib <= 4.5 {
-            return 512
-        } else if gib <= 6.5 {
-            return 768
-        } else {
-            return 1024
-        }
+        recommendedTriEngineBudget(physicalMemoryBytes: physicalMemoryBytes).workerHeapMB
     }
 
     public func startMonitoring() {
@@ -167,6 +182,14 @@ public final class MemoryGovernor: ObservableObject {
         if tier != .normal {
             NotificationCenter.default.post(name: .dsbotMemoryPressureTrim, object: tier.rawValue)
             onPressureTrim?(tier)
+            let currentTier = tier
+            let currentAvailableMB = snapshot.availableMB
+            Task { @MainActor in
+                await TriEngineMemoryArbiter.shared.enforcePressureLadder(
+                    tier: currentTier,
+                    availableMB: currentAvailableMB
+                )
+            }
         }
         if tier == .critical {
             onCriticalPressure?()

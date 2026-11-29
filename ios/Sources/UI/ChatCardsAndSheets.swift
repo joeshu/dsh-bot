@@ -590,15 +590,31 @@ public struct DSHPendingApprovalCard: View {
     let approval: PendingApproval
     let onRespond: (Bool) -> Void
     let onApproveAndTrustSandbox: (() -> Void)?
+    let onApproveSessionLease: (() -> Void)?
 
     public init(
         approval: PendingApproval,
         onRespond: @escaping (Bool) -> Void,
-        onApproveAndTrustSandbox: (() -> Void)? = nil
+        onApproveAndTrustSandbox: (() -> Void)? = nil,
+        onApproveSessionLease: (() -> Void)? = nil
     ) {
         self.approval = approval
         self.onRespond = onRespond
         self.onApproveAndTrustSandbox = onApproveAndTrustSandbox
+        self.onApproveSessionLease = onApproveSessionLease
+    }
+
+    private var riskTier: ToolRiskTier {
+        let lower = approval.tool.lowercased()
+        let sum = approval.summary.lowercased()
+        if lower.hasPrefix("redteam_") || lower.contains("install") || lower.contains("provision")
+            || lower == "terminal_exec" || lower == "curl" || sum.contains("[l2]") || sum.contains("..") {
+            return .l2HighRiskSupplyChain
+        }
+        if lower == "read" || lower == "glob" || lower == "grep" || lower == "tool_search" || sum.contains("[l0]") {
+            return .l0ReadOnly
+        }
+        return .l1ScopedMutation
     }
 
     private var canUpgradeToSandboxAuto: Bool {
@@ -627,11 +643,12 @@ public struct DSHPendingApprovalCard: View {
             HStack {
                 Image(systemName: "hand.raised.fill")
                     .foregroundColor(riskBadge.color)
-                Text("需要审批：\(approval.tool)")
+                let tierBadge = DSTheme3.riskBadge(for: riskTier)
+                Text("\(tierBadge.prefix) 需要审批：\(approval.tool)")
                     .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Spacer()
-                DSStatusBadge(riskBadge.label, color: riskBadge.color)
+                DSStatusBadge("\(tierBadge.prefix) \(riskBadge.label)", color: tierBadge.color, icon: tierBadge.icon)
             }
             if approval.tool.lowercased() == "terminal_exec" {
                 Text("Bot 生成的每条命令都需单独批准；「沙盒免打扰」不会跳过终端审批。请完整检查下方命令。")
@@ -677,46 +694,39 @@ public struct DSHPendingApprovalCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
-                Button {
-                    DSHaptics.impact(.medium)
-                    onRespond(true)
-                } label: {
-                    Label("批准执行", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button(role: .destructive) {
-                    DSHaptics.impact(.light)
+                DSActionButton("拒绝", icon: "xmark.circle", variant: .glass) {
                     onRespond(false)
-                } label: {
-                    Label("拒绝", systemImage: "xmark.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                Spacer(minLength: 8)
+                DSActionButton(
+                    riskTier == .l2HighRiskSupplyChain ? "确认批准 [L2]" : "仅本次允许",
+                    icon: riskTier == .l2HighRiskSupplyChain ? "exclamationmark.shield.fill" : "checkmark.circle.fill",
+                    variant: riskTier == .l2HighRiskSupplyChain ? .dangerL2 : .prominent
+                ) {
+                    onRespond(true)
+                }
             }
-            if canUpgradeToSandboxAuto, let onApproveAndTrustSandbox {
-                Button {
+            if riskTier == .l1ScopedMutation, let onApproveSessionLease {
+                DSActionButton("本会话信任该工具（30 分钟 · 限当前工作区）", icon: "lock.shield.fill", variant: .glass) {
+                    DSHaptics.notify(.success)
+                    onApproveSessionLease()
+                }
+            } else if riskTier != .l2HighRiskSupplyChain, canUpgradeToSandboxAuto, let onApproveAndTrustSandbox {
+                DSActionButton("批准并将本 Bot 切至「沙盒免打扰」", icon: "bolt.shield.fill", variant: .glass) {
                     DSHaptics.notify(.success)
                     onApproveAndTrustSandbox()
-                } label: {
-                    Label("批准并将本 Bot 切至「沙盒免打扰」", systemImage: "bolt.shield.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .tint(DSTheme.success)
             }
         }
         .padding(14)
-        .background(DSTheme.warning.opacity(0.12))
+        .dsLiquidGlass(in: RoundedRectangle(cornerRadius: DSTheme.cornerCard, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: DSTheme.cornerCard, style: .continuous)
-                .stroke(DSTheme.warning.opacity(0.32), lineWidth: 1)
+                .stroke(
+                    (riskTier == .l2HighRiskSupplyChain ? DSTheme3.dangerCrimson : DSTheme3.brandAdaptive).opacity(0.45),
+                    lineWidth: riskTier == .l2HighRiskSupplyChain ? 1.5 : 1
+                )
         )
-        .clipShape(RoundedRectangle(cornerRadius: DSTheme.cornerCard, style: .continuous))
     }
 }
 

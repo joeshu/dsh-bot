@@ -14,6 +14,9 @@ public actor ARM64GuestPTYWebTerminal {
         var exitCode: Int32?
         var error: String?
         var readWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        var nextPushSeq: UInt64 = 1
+        var creditBytes: Int = 65_536
+        var exitPushed: Bool = false
     }
 
     private let runtime: any LinuxPTYRuntime
@@ -21,9 +24,64 @@ public actor ARM64GuestPTYWebTerminal {
     private let maxBufferedOutputBytes = 256 * 1024
     private let maxReadBytes = 32 * 1024
     private let maxPendingReadsPerSession = 8
+    private let maxCreditBytes = 256 * 1024
     private var openingTasks: [String: Task<String, Error>] = [:]
     private var requestSessions: [String: String] = [:]
     private var sessions: [String: Session] = [:]
+    private var pushHandler: (@Sendable (_ method: String, _ params: [String: Any]) -> Void)?
+
+    /// Installs an event-push sink (`native.web_terminal.data` / `native.web_terminal.exit`)
+    /// so PTY output streams over AF_UNIX notifications with credit-based backpressure instead of polling.
+    public func setPushHandler(_ handler: (@Sendable (_ method: String, _ params: [String: Any]) -> Void)?) {
+        pushHandler = handler
+    }
+
+    /// Replenishes flow-control credit after Node consumes pushed terminal chunks.
+    public func acknowledge(sessionID: String, bytes: Int) {
+        guard var session = authorizedSession(sessionID), bytes > 0 else { return }
+        session.creditBytes = min(maxCreditBytes, session.creditBytes + bytes)
+        sessions[sessionID] = session
+        flushPushIfPossible(sessionID: sessionID)
+    }
+
+    private func flushPushIfPossible(sessionID: String) {
+        guard let pushHandler, var session = sessions[sessionID] else { return }
+        while !session.output.isEmpty && session.creditBytes > 0 {
+            let chunkLen = min(maxReadBytes, min(session.output.count, session.creditBytes))
+            guard chunkLen > 0 else { break }
+            let chunk = Data(session.output.prefix(chunkLen))
+            session.output.removeFirst(chunkLen)
+            session.creditBytes -= chunkLen
+            let seq = session.nextPushSeq
+            session.nextPushSeq += 1
+            let truncated = session.outputWasTruncated
+            session.outputWasTruncated = false
+            sessions[sessionID] = session
+            pushHandler("native.web_terminal.data", [
+                "sessionId": sessionID,
+                "seq": seq,
+                "output": chunk.base64EncodedString(),
+                "byteLength": chunkLen,
+                "truncated": truncated,
+            ])
+            guard let refreshed = sessions[sessionID] else { return }
+            session = refreshed
+        }
+        if !session.exitPushed, session.output.isEmpty, (session.exitCode != nil || session.error != nil) {
+            session.exitPushed = true
+            let seq = session.nextPushSeq
+            session.nextPushSeq += 1
+            sessions[sessionID] = session
+            var payload: [String: Any] = [
+                "sessionId": sessionID,
+                "seq": seq,
+                "done": true,
+                "error": session.error ?? "",
+            ]
+            if let exitCode = session.exitCode { payload["exitCode"] = Int(exitCode) }
+            pushHandler("native.web_terminal.exit", payload)
+        }
+    }
 
     public init(runtime: any LinuxPTYRuntime = LinuxPTYRuntimeRegistry.shared) {
         self.runtime = runtime

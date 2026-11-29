@@ -65,6 +65,7 @@ public struct MemoryVaultView: View {
 
     public var body: some View {
         List {
+            KnowledgeBaseAndTimelineSection(host: host, botId: activeBotId)
             if allowsSwitchingBot && publicBots.count > 1 {
                 Section("选择智能体记忆空间") {
                     ScrollView(.horizontal, showsIndicators: false) {

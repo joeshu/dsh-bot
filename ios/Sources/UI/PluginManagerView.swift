@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 private enum PluginManagerSection: String, CaseIterable, Identifiable {
     case installed = "已安装"
     case discover = "发现"
+    case alpineCli = "Alpine CLI"
     case sources = "索引源"
     var id: String { rawValue }
 }
@@ -25,6 +26,8 @@ private enum PendingPluginInstall: Identifiable {
 public struct PluginManagerView: View {
     @ObservedObject var host: LocalAgentHost
     @State private var section: PluginManagerSection = .installed
+    @State private var installingAlpineNames: Set<String> = []
+    @State private var alpineStatusNote: String?
     @State private var searchText = ""
     @State private var newSourceURL = ""
     @State private var githubRepoURL = ""
@@ -94,6 +97,12 @@ public struct PluginManagerView: View {
             pluginSecurityNoticeSection
 
             Section {
+                NavigationLink {
+                    PluginDevStudioView(host: host)
+                } label: {
+                    Label("插件开发工作室（模板 / 冒烟测试 / 打包）", systemImage: "hammer.fill")
+                        .font(.subheadline.weight(.medium))
+                }
                 Picker("插件视图", selection: $section) {
                     ForEach(PluginManagerSection.allCases) { item in
                         Text(item.rawValue).tag(item)
@@ -107,6 +116,8 @@ public struct PluginManagerView: View {
                 installedSection
             case .discover:
                 discoverSection
+            case .alpineCli:
+                alpineCliSection
             case .sources:
                 sourcesSection
             }
@@ -220,6 +231,73 @@ public struct PluginManagerView: View {
     }
 
     @ViewBuilder
+    private struct CuratedAlpineCliPkg: Identifiable {
+        let name: String
+        let version: String
+        let desc: String
+        let riskTier: ToolRiskTier
+        let diskMB: String
+        var id: String { name }
+    }
+
+    private static let curatedAlpinePackages: [CuratedAlpineCliPkg] = [
+        CuratedAlpineCliPkg(name: "jq", version: "1.8.2-r0", desc: "轻量 JSON 命令行处理器", riskTier: .l0ReadOnly, diskMB: "0.4 MB"),
+        CuratedAlpineCliPkg(name: "git", version: "2.52.1-r0", desc: "分布式版本控制工具", riskTier: .l1ScopedMutation, diskMB: "6.8 MB"),
+        CuratedAlpineCliPkg(name: "ripgrep", version: "15.1.0-r0", desc: "高速正则全文搜索工具", riskTier: .l0ReadOnly, diskMB: "3.0 MB"),
+        CuratedAlpineCliPkg(name: "sqlite", version: "3.53.4-r0", desc: "本地 SQLite 数据库命令行", riskTier: .l0ReadOnly, diskMB: "1.9 MB"),
+        CuratedAlpineCliPkg(name: "curl", version: "8.23.0-r0", desc: "受控网络传输工具（需网络策略）", riskTier: .l2HighRiskSupplyChain, diskMB: "0.3 MB"),
+    ]
+
+    private var alpineCliSection: some View {
+        Section {
+            ForEach(Self.curatedAlpinePackages) { pkg in
+                let badge = DSTheme3.riskBadge(for: pkg.riskTier)
+                HStack(spacing: DSTheme3.s12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("\(pkg.name) v\(pkg.version)")
+                                .font(.subheadline.weight(.semibold))
+                            Text(badge.prefix)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(badge.color)
+                        }
+                        Text("\(pkg.desc) · \(pkg.diskMB)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.caption2)
+                                .foregroundStyle(DSTheme3.activeTeal)
+                            Text("Alpine v3.23 aarch64 · RSA + SHA-256 已钉死")
+                                .font(.caption2)
+                                .foregroundStyle(DSTheme3.activeTeal)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    DSActionButton(
+                        "装配",
+                        variant: pkg.riskTier == .l2HighRiskSupplyChain ? .dangerL2 : .prominent,
+                        isLoading: installingAlpineNames.contains(pkg.name)
+                    ) {
+                        installingAlpineNames.insert(pkg.name)
+                        Task {
+                            let msg = await host.provisionSessionTool(sessionId: "main", name: pkg.name)
+                            installingAlpineNames.remove(pkg.name)
+                            alpineStatusNote = msg
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("Alpine v3.23 aarch64 签名 CLI 目录（5 包）")
+        } footer: {
+            if let alpineStatusNote {
+                Text(alpineStatusNote).foregroundStyle(DSTheme3.activeTeal)
+            }
+        }
+    }
+
     private var installedSection: some View {
         Section("dsh-purge-safe · iOS 适配与授权") {
             if host.redteamStatus.installed {

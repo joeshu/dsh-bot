@@ -238,6 +238,678 @@ public final class LocalAgentHost: ObservableObject {
     @Published public private(set) var pluginInstallStage: String = ""
     @Published public private(set) var isLoadingPlugins = false
     @Published public private(set) var pluginCatalogTotal = 0
+    public lazy var apkOverlayManager: ApkOverlayManager = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return ApkOverlayManager(appSupportURL: base)
+    }()
+    public lazy var offlinePackStore: OfflinePackStore = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return OfflinePackStore(appSupportURL: base)
+    }()
+
+    public func recommendedCapabilities(
+        prompt: String,
+        sessionMode: String = "standard",
+        workspaceExtensions: [String] = []
+    ) -> [CapabilityRecommendationChip] {
+        let installed = Set(installedPlugins.map(\.name))
+        return CapabilityRecommender.recommendTopThree(
+            prompt: prompt,
+            sessionMode: sessionMode,
+            workspaceFileExtensions: workspaceExtensions,
+            installedToolNames: installed
+        )
+    }
+
+    public func searchSessionTools(sessionId: String, query: String) async -> [String] {
+        guard let rpcChannel = channel else { return [] }
+        guard let res = try? await rpcChannel.request(
+            "session.tools.search",
+            params: ["sessionId": sessionId, "query": query],
+            timeoutSeconds: 8
+        ) else { return [] }
+        var names: [String] = []
+        if let refs = res["toolReferences"] as? [[String: Any]] {
+            names.append(contentsOf: refs.compactMap { $0["tool_name"] as? String })
+        }
+        if let recs = res["intentRecommendations"] as? [[String: Any]] {
+            names.append(contentsOf: recs.compactMap { $0["name"] as? String })
+        }
+        return Array(NSOrderedSet(array: names)) as? [String] ?? names
+    }
+
+    public func provisionSessionTool(sessionId: String, name: String) async -> String {
+        guard let rpcChannel = channel else { return "运行时尚未就绪" }
+        do {
+            let res = try await rpcChannel.request(
+                "session.tools.provision",
+                params: ["sessionId": sessionId, "name": name],
+                timeoutSeconds: 20
+            )
+            let status = res["status"] as? String ?? "unknown"
+            if status == "mounted" {
+                return "已为当前会话热挂载 \(name)"
+            }
+            return res["reason"] as? String ?? "挂载状态：\(status)"
+        } catch {
+            return "挂载失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func distillSkills() async -> [DistilledSkillCandidate] {
+        guard let rpcChannel = channel else { return [] }
+        guard let res = try? await rpcChannel.request("session.skills.distill", params: [:], timeoutSeconds: 10),
+              let rows = res["skills"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let id = row["skillId"] as? String,
+                  let sig = row["signature"] as? String else { return nil }
+            let occ = row["occurrences"] as? Int ?? 1
+            return DistilledSkillCandidate(id: id, signature: sig, occurrences: occ)
+        }
+    }
+
+    public func triggerManualMemoryEvict() async {
+        _ = apkOverlayManager.evictZeroRefOverlays()
+        trimMemoryCachesForPressure(tier: MemoryGovernor.shared.tier)
+        if let rpcChannel = channel {
+            _ = try? await rpcChannel.request(
+                "runtime.memory.evict",
+                params: [
+                    "tier": "urgent",
+                    "preserveSessionIds": Array(activeTurnsBySession.keys)
+                ],
+                timeoutSeconds: 5
+            )
+        }
+    }
+
+    public func unmountSessionTool(sessionId: String, name: String) async -> String {
+        guard let rpcChannel = channel else { return "运行时尚未就绪" }
+        _ = try? await rpcChannel.request(
+            "session.tools.unmount",
+            params: ["sessionId": sessionId, "toolId": name],
+            timeoutSeconds: 8
+        )
+        return "已从当前会话卸载 \(name)"
+    }
+
+    public func respondToApprovalWithLease(id: String) async {
+        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id) else { return }
+        guard let approval = pendingApprovals.first(where: { $0.id == id }),
+              let ctx = activeTurnsBySession[approval.sessionId],
+              approval.turnId == ctx.turnId, !ctx.sentCancellation else {
+            pendingApprovals.removeAll { $0.id == id }
+            return
+        }
+        inFlightRequestIDs.insert(id)
+        defer { inFlightRequestIDs.remove(id) }
+        let params: [String: Any] = [
+            "approvalId": id,
+            "turnId": approval.turnId,
+            "sessionId": approval.sessionId,
+            "approved": true,
+            "outcome": "allowed-session"
+        ]
+        if approval.isDSH {
+            _ = try? await channel?.request("approval.respond", params: params, timeoutSeconds: 10)
+        } else {
+            _ = try? await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
+        }
+        if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
+        resolvedRequestIDs.insert(id)
+        pendingApprovals.removeAll { $0.id == id }
+    }
+
+    // MARK: - Batch 1 Feature Bridges (Organizer / Branch / CostTracker / ProviderRouter)
+
+    public func listOrganizerFolders() async -> [SessionFolderRecord] {
+        guard let res = try? await channel?.request("organizer.folders.list", params: [:], timeoutSeconds: 8),
+              let rows = res["folders"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let name = r["name"] as? String else { return nil }
+            return SessionFolderRecord(
+                id: id,
+                name: name,
+                icon: r["icon"] as? String ?? "folder.fill",
+                color: r["color"] as? String ?? "#2563EB"
+            )
+        }
+    }
+
+    public func createOrganizerFolder(name: String) async {
+        _ = try? await channel?.request("organizer.folders.create", params: ["name": name], timeoutSeconds: 8)
+    }
+
+    public func deleteOrganizerFolder(id: String) async {
+        _ = try? await channel?.request("organizer.folders.delete", params: ["folderId": id], timeoutSeconds: 8)
+    }
+
+    public func assignSession(_ sessionId: String, toFolder folderId: String?) async {
+        var params: [String: Any] = ["sessionId": sessionId]
+        if let folderId { params["folderId"] = folderId }
+        _ = try? await channel?.request("organizer.session.assignFolder", params: params, timeoutSeconds: 8)
+    }
+
+    public func listOrganizedSessions() async -> [OrganizedSessionRecord] {
+        guard let res = try? await channel?.request("organizer.sessions.list", params: [:], timeoutSeconds: 8),
+              let rows = res["sessions"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let sid = r["sessionId"] as? String else { return nil }
+            return OrganizedSessionRecord(
+                sessionId: sid,
+                title: r["title"] as? String ?? sid,
+                folderId: r["folderId"] as? String,
+                tags: r["tags"] as? [String] ?? []
+            )
+        }
+    }
+
+    public func exportOrganizedSession(sessionId: String, format: String) async -> (filename: String, content: String)? {
+        guard let res = try? await channel?.request(
+            "organizer.export",
+            params: ["sessionId": sessionId, "format": format, "includeToolCalls": true],
+            timeoutSeconds: 15
+        ),
+        let filename = res["filename"] as? String,
+        let content = res["content"] as? String else { return nil }
+        return (filename, content)
+    }
+
+    public func forkOrganizedSession(sourceSessionId: String, fromMessageId: String, title: String) async -> String? {
+        guard let res = try? await channel?.request(
+            "organizer.session.fork",
+            params: ["sourceSessionId": sourceSessionId, "fromMessageId": fromMessageId, "title": title],
+            timeoutSeconds: 10
+        ) else { return nil }
+        return res["newSessionId"] as? String
+    }
+
+    public func fetchBranchTree(sessionId: String) async -> SessionBranchNode? {
+        guard let res = try? await channel?.request("organizer.session.branchTree", params: ["sessionId": sessionId], timeoutSeconds: 8),
+              let tree = res["tree"] as? [String: Any] else { return nil }
+        func decode(_ obj: [String: Any]) -> SessionBranchNode {
+            let sid = obj["sessionId"] as? String ?? sessionId
+            let title = obj["title"] as? String ?? sid
+            let forkId = obj["forkMessageId"] as? String
+            let rawChildren = obj["children"] as? [[String: Any]] ?? []
+            return SessionBranchNode(sessionId: sid, title: title, forkMessageId: forkId, children: rawChildren.map(decode))
+        }
+        return decode(tree)
+    }
+
+    public func editMessageAndCreateVersion(sessionId: String, messageId: String, newContent: String) async {
+        _ = try? await channel?.request(
+            "organizer.message.editVersion",
+            params: ["sessionId": sessionId, "messageId": messageId, "newContent": newContent],
+            timeoutSeconds: 8
+        )
+    }
+
+    public func switchMessageVersion(sessionId: String, versionGroupId: String, versionIndex: Int) async {
+        _ = try? await channel?.request(
+            "organizer.message.switchVersion",
+            params: ["sessionId": sessionId, "versionGroupId": versionGroupId, "versionIndex": versionIndex],
+            timeoutSeconds: 8
+        )
+    }
+
+    public func listMessageVersions(sessionId: String, versionGroupId: String) async -> [MessageVersionRecord] {
+        guard let res = try? await channel?.request(
+            "organizer.message.versions",
+            params: ["sessionId": sessionId, "versionGroupId": versionGroupId],
+            timeoutSeconds: 8
+        ),
+        let rows = res["versions"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String else { return nil }
+            return MessageVersionRecord(
+                id: id,
+                versionIndex: r["versionIndex"] as? Int ?? 0,
+                content: r["content"] as? String ?? "",
+                isActive: r["isActive"] as? Bool ?? false
+            )
+        }
+    }
+
+    public func fetchUsageLedgerSummary(dimension: String) async -> (buckets: [LedgerUsageBucket], totalTokens: Int, totalCostUsd: Double, budget: LedgerBudgetSnapshot?) {
+        guard let res = try? await channel?.request("usage.ledger.summary", params: ["dimension": dimension], timeoutSeconds: 10) else {
+            return ([], 0, 0, nil)
+        }
+        let rows = (res["rows"] as? [[String: Any]] ?? []).map { r in
+            LedgerUsageBucket(
+                bucket: r["bucket"] as? String ?? "-",
+                calls: r["calls"] as? Int ?? 0,
+                inputTokens: r["inputTokens"] as? Int ?? 0,
+                cacheReadTokens: r["cacheReadTokens"] as? Int ?? 0,
+                outputTokens: r["outputTokens"] as? Int ?? 0,
+                totalTokens: r["totalTokens"] as? Int ?? 0,
+                costUsd: r["costUsd"] as? Double ?? 0
+            )
+        }
+        let totals = res["totals"] as? [String: Any] ?? [:]
+        let totalTokens = totals["totalTokens"] as? Int ?? 0
+        let totalCostUsd = totals["costUsd"] as? Double ?? 0
+        let budgetRes = try? await channel?.request("usage.budget.get", params: [:], timeoutSeconds: 8)
+        let budget = budgetRes.map { b in
+            LedgerBudgetSnapshot(
+                status: b["status"] as? String ?? "ok",
+                dailySpendUsd: b["dailySpendUsd"] as? Double ?? 0,
+                monthlySpendUsd: b["monthlySpendUsd"] as? Double ?? 0,
+                dailyBudgetUsd: b["dailyBudgetUsd"] as? Double ?? 0,
+                monthlyBudgetUsd: b["monthlyBudgetUsd"] as? Double ?? 0,
+                blockOnExceed: b["blockOnExceed"] as? Bool ?? false,
+                message: b["message"] as? String
+            )
+        }
+        return (rows, totalTokens, totalCostUsd, budget)
+    }
+
+    public func saveUsageBudget(dailyUsd: Double, monthlyUsd: Double, blockOnExceed: Bool) async -> LedgerBudgetSnapshot? {
+        guard let res = try? await channel?.request(
+            "usage.budget.set",
+            params: ["dailyBudgetUsd": dailyUsd, "monthlyBudgetUsd": monthlyUsd, "blockOnExceed": blockOnExceed],
+            timeoutSeconds: 8
+        ),
+        let b = res["status"] as? [String: Any] else { return nil }
+        return LedgerBudgetSnapshot(
+            status: b["status"] as? String ?? "ok",
+            dailySpendUsd: b["dailySpendUsd"] as? Double ?? 0,
+            monthlySpendUsd: b["monthlySpendUsd"] as? Double ?? 0,
+            dailyBudgetUsd: b["dailyBudgetUsd"] as? Double ?? dailyUsd,
+            monthlyBudgetUsd: b["monthlyBudgetUsd"] as? Double ?? monthlyUsd,
+            blockOnExceed: b["blockOnExceed"] as? Bool ?? blockOnExceed,
+            message: b["message"] as? String
+        )
+    }
+
+    public func listLLMProviders() async -> [LLMProviderRecord] {
+        guard let res = try? await channel?.request("providers.list", params: [:], timeoutSeconds: 8),
+              let rows = res["providers"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let name = r["name"] as? String else { return nil }
+            return LLMProviderRecord(
+                id: id,
+                name: name,
+                protocolKind: r["protocol"] as? String ?? "openai",
+                baseUrl: r["baseUrl"] as? String ?? "",
+                keychainAccount: r["keychainAccount"] as? String ?? "provider.api_key.\(id)",
+                models: r["models"] as? [String] ?? [],
+                isDefault: r["isDefault"] as? Bool ?? false
+            )
+        }
+    }
+
+    public func upsertLLMProvider(id: String, name: String, protocolKind: String, baseUrl: String, models: [String]) async {
+        _ = try? await channel?.request(
+            "providers.upsert",
+            params: [
+                "id": id,
+                "name": name,
+                "protocol": protocolKind,
+                "baseUrl": baseUrl,
+                "models": models
+            ],
+            timeoutSeconds: 8
+        )
+    }
+
+    public func deleteLLMProvider(id: String) async {
+        _ = try? await channel?.request("providers.delete", params: ["id": id], timeoutSeconds: 8)
+    }
+
+    public func bindSessionModel(sessionId: String, providerId: String, model: String) async {
+        _ = try? await channel?.request(
+            "providers.session.bindModel",
+            params: ["sessionId": sessionId, "providerId": providerId, "model": model],
+            timeoutSeconds: 8
+        )
+    }
+
+    public func resolveSessionModelRoute(sessionId: String) async -> (providerId: String, model: String, baseURL: String)? {
+        guard let res = try? await channel?.request("providers.session.resolveRoute", params: ["sessionId": sessionId], timeoutSeconds: 8),
+              let route = res["route"] as? [String: Any],
+              let pid = route["providerId"] as? String,
+              let model = route["model"] as? String,
+              let url = route["providerBaseURL"] as? String else { return nil }
+        return (pid, model, url)
+    }
+
+    // MARK: - Batch 2 Feature Bridges (Terminal / Knowledge RAG / Automation)
+
+    public func createTerminalTab(id: String, title: String, cwd: String) async {
+        _ = try? await channel?.request("terminal.tabs.create", params: ["id": id, "title": title, "cwd": cwd], timeoutSeconds: 8)
+    }
+
+    public func updateTerminalTabCwd(tabId: String, cwd: String) async {
+        _ = try? await channel?.request("terminal.tabs.updateCwd", params: ["tabId": tabId, "cwd": cwd], timeoutSeconds: 8)
+    }
+
+    public func closeTerminalTab(id: String) async {
+        _ = try? await channel?.request("terminal.tabs.close", params: ["tabId": id], timeoutSeconds: 8)
+    }
+
+    public func recordTerminalCommand(tabId: String, command: String, cwd: String) async {
+        _ = try? await channel?.request("terminal.history.record", params: ["tabId": tabId, "command": command, "cwd": cwd], timeoutSeconds: 8)
+    }
+
+    public func searchTerminalHistory(query: String) async -> [TerminalHistoryItem] {
+        guard let res = try? await channel?.request("terminal.history.search", params: ["query": query], timeoutSeconds: 8),
+              let rows = res["items"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let cmd = r["command"] as? String else { return nil }
+            return TerminalHistoryItem(id: id, command: cmd, cwd: r["cwd"] as? String ?? "/workspace", isFavorite: r["isFavorite"] as? Bool ?? false)
+        }
+    }
+
+    public func toggleTerminalFavorite(id: String, isFavorite: Bool) async {
+        _ = try? await channel?.request("terminal.history.toggleFavorite", params: ["id": id, "isFavorite": isFavorite], timeoutSeconds: 8)
+    }
+
+    public func extractTerminalFileRefs(outputText: String) async -> [String] {
+        guard let res = try? await channel?.request("terminal.output.extractFiles", params: ["outputText": outputText], timeoutSeconds: 8),
+              let rows = res["files"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { $0["relativePath"] as? String }
+    }
+
+    public func listLongTermMemories(botId: String) async -> [LongTermMemoryEntry] {
+        guard let res = try? await channel?.request("knowledge.memory.list", params: ["botId": botId], timeoutSeconds: 8),
+              let rows = res["memories"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String else { return nil }
+            return LongTermMemoryEntry(
+                id: id,
+                title: r["title"] as? String ?? "未命名记忆",
+                content: r["content"] as? String ?? "",
+                sourceLabel: r["sourceLabel"] as? String ?? "对话沉淀",
+                sessionId: r["sessionId"] as? String
+            )
+        }
+    }
+
+    public func updateLongTermMemory(id: String, content: String) async {
+        _ = try? await channel?.request("knowledge.memory.update", params: ["id": id, "content": content], timeoutSeconds: 8)
+    }
+
+    public func forgetLongTermMemory(id: String) async {
+        _ = try? await channel?.request("knowledge.memory.forget", params: ["id": id], timeoutSeconds: 8)
+    }
+
+    public func fetchMemoryTimeline(botId: String) async -> [MemoryTimelineEvent] {
+        guard let res = try? await channel?.request("knowledge.memory.timeline", params: ["botId": botId], timeoutSeconds: 8),
+              let rows = res["events"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String else { return nil }
+            return MemoryTimelineEvent(
+                id: id,
+                eventType: r["eventType"] as? String ?? "created",
+                summary: r["summary"] as? String ?? "",
+                sessionId: r["sessionId"] as? String,
+                createdAt: Int64(r["createdAt"] as? Int ?? 0)
+            )
+        }
+    }
+
+    public func listKnowledgeDocs() async -> [KnowledgeDocRecord] {
+        guard let res = try? await channel?.request("knowledge.docs.list", params: [:], timeoutSeconds: 8),
+              let rows = res["documents"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let title = r["title"] as? String else { return nil }
+            return KnowledgeDocRecord(
+                id: id,
+                title: title,
+                kind: r["kind"] as? String ?? "text",
+                chunkCount: r["chunkCount"] as? Int ?? 0,
+                byteCount: r["byteCount"] as? Int ?? 0
+            )
+        }
+    }
+
+    public func ingestKnowledgeDoc(title: String, kind: String, content: String) async {
+        _ = try? await channel?.request("knowledge.docs.ingest", params: ["title": title, "kind": kind, "content": content], timeoutSeconds: 15)
+    }
+
+    public func deleteKnowledgeDoc(docId: String) async {
+        _ = try? await channel?.request("knowledge.docs.delete", params: ["docId": docId], timeoutSeconds: 8)
+    }
+
+    public func queryKnowledgeRAG(query: String) async -> [KnowledgeCitationHit] {
+        guard let res = try? await channel?.request("knowledge.rag.query", params: ["query": query, "topK": 5], timeoutSeconds: 8),
+              let rows = res["citations"] as? [[String: Any]] else { return [] }
+        return rows.enumerated().compactMap { idx, r in
+            guard let title = r["title"] as? String, let excerpt = r["excerpt"] as? String else { return nil }
+            return KnowledgeCitationHit(
+                id: "\(r["docId"] as? String ?? "doc")-\(idx)",
+                title: title,
+                chunkIndex: r["chunkIndex"] as? Int ?? 0,
+                score: r["score"] as? Int ?? 1,
+                excerpt: excerpt
+            )
+        }
+    }
+
+    public func fetchAutomationAgenda(scope: String, botId: String) async -> [AutomationTaskRecord] {
+        guard let res = try? await channel?.request("automation.agenda", params: ["scope": scope, "botId": botId], timeoutSeconds: 8),
+              let rows = res["tasks"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let title = r["title"] as? String else { return nil }
+            return AutomationTaskRecord(
+                id: id,
+                title: title,
+                prompt: r["prompt"] as? String ?? "",
+                repeatRule: r["repeatRule"] as? String ?? "daily",
+                nextRunAt: Int64(r["nextRunAt"] as? Int ?? 0),
+                enabled: r["enabled"] as? Bool ?? true
+            )
+        }
+    }
+
+    public func createAutomationTask(botId: String, title: String, prompt: String, repeatRule: String, nextRunAtMs: Int64) async {
+        _ = try? await channel?.request(
+            "automation.tasks.create",
+            params: ["botId": botId, "title": title, "prompt": prompt, "repeatRule": repeatRule, "nextRunAt": Int(nextRunAtMs)],
+            timeoutSeconds: 8
+        )
+    }
+
+    public func toggleAutomationTask(taskId: String, enabled: Bool) async {
+        _ = try? await channel?.request("automation.tasks.toggle", params: ["taskId": taskId, "enabled": enabled], timeoutSeconds: 8)
+    }
+
+    public func deleteAutomationTask(taskId: String) async {
+        _ = try? await channel?.request("automation.tasks.delete", params: ["taskId": taskId], timeoutSeconds: 8)
+    }
+
+    public func listAutomationExecutions() async -> [AutomationExecutionRecord] {
+        guard let res = try? await channel?.request("automation.executions.list", params: [:], timeoutSeconds: 8),
+              let rows = res["executions"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String else { return nil }
+            return AutomationExecutionRecord(
+                id: id,
+                taskId: r["taskId"] as? String ?? "",
+                status: r["status"] as? String ?? "success",
+                outputSummary: r["outputSummary"] as? String ?? "",
+                errorMessage: r["errorMessage"] as? String,
+                executedAt: Int64(r["executedAt"] as? Int ?? 0)
+            )
+        }
+    }
+
+    public func recordAutomationExecution(taskId: String, status: String, outputSummary: String, errorMessage: String?) async {
+        var params: [String: Any] = ["taskId": taskId, "status": status, "outputSummary": outputSummary]
+        if let errorMessage { params["errorMessage"] = errorMessage }
+        _ = try? await channel?.request("automation.executions.record", params: params, timeoutSeconds: 8)
+    }
+
+    public func listUnreadAutomationFailures() async -> [AutomationExecutionRecord] {
+        guard let res = try? await channel?.request("automation.failures.unread", params: [:], timeoutSeconds: 8),
+              let rows = res["failures"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String else { return nil }
+            return AutomationExecutionRecord(
+                id: id,
+                taskId: r["taskId"] as? String ?? "",
+                status: "failed",
+                outputSummary: r["outputSummary"] as? String ?? "",
+                errorMessage: r["errorMessage"] as? String,
+                executedAt: Int64(r["executedAt"] as? Int ?? 0)
+            )
+        }
+    }
+
+    public func acknowledgeAutomationFailure(execId: String) async {
+        _ = try? await channel?.request("automation.failures.ack", params: ["execId": execId], timeoutSeconds: 8)
+    }
+
+    // MARK: - Batch 3 Feature Bridges (Privacy / Diagnostics / PluginDev / BackupRestore)
+
+    public func fetchPrivacyDashboard() async -> (inventory: [PrivacyInventoryItem], permissions: [String: Bool], previews: [PrivacyOutboundPreview], audits: [PrivacyAuditItem]) {
+        guard let res = try? await channel?.request("privacy.dashboard", params: [:], timeoutSeconds: 8) else {
+            return ([], [:], [], [])
+        }
+        let inv = (res["inventory"] as? [[String: Any]] ?? []).compactMap { r -> PrivacyInventoryItem? in
+            guard let loc = r["location"] as? String else { return nil }
+            return PrivacyInventoryItem(location: loc, contents: r["contents"] as? String ?? "", encryptedAtRest: r["encryptedAtRest"] as? String ?? "")
+        }
+        let perms = res["permissions"] as? [String: Bool] ?? [:]
+        let prevs = (res["outboundPreviews"] as? [[String: Any]] ?? []).compactMap { r -> PrivacyOutboundPreview? in
+            guard let id = r["id"] as? String else { return nil }
+            return PrivacyOutboundPreview(
+                id: id,
+                sessionId: r["sessionId"] as? String ?? "main",
+                providerId: r["providerId"] as? String ?? "deepseek",
+                model: r["model"] as? String ?? "",
+                redactedSummary: r["redactedSummary"] as? String ?? "",
+                tokenEstimate: r["tokenEstimate"] as? Int ?? 0
+            )
+        }
+        let auds = (res["audits"] as? [[String: Any]] ?? []).compactMap { r -> PrivacyAuditItem? in
+            guard let id = r["id"] as? String else { return nil }
+            return PrivacyAuditItem(id: id, category: r["category"] as? String ?? "", action: r["action"] as? String ?? "", detail: r["detail"] as? String ?? "")
+        }
+        return (inv, perms, prevs, auds)
+    }
+
+    public func setPrivacyPermission(key: String, enabled: Bool) async {
+        _ = try? await channel?.request("privacy.permission.set", params: ["key": key, "enabled": enabled], timeoutSeconds: 8)
+    }
+
+    public func exportAllPersonalDataJSON() async -> String {
+        guard let res = try? await channel?.request("privacy.exportAll", params: [:], timeoutSeconds: 15),
+              let json = res["json"] as? String else { return "{}" }
+        return json
+    }
+
+    public func clearPrivacyData(scope: String, confirmPhrase: String) async {
+        _ = try? await channel?.request("privacy.clear", params: ["scope": scope, "confirmPhrase": confirmPhrase], timeoutSeconds: 10)
+    }
+
+    public func fetchDiagnosticsSnapshot() async -> (engines: [EngineHealthRecord], memorySeries: [MemorySamplePoint], toolRanking: [ToolLatencyStat], errors: [DiagnosticErrorItem]) {
+        guard let res = try? await channel?.request("diagnostics.snapshot", params: [:], timeoutSeconds: 8) else {
+            return ([], [], [], [])
+        }
+        let engs = (res["engines"] as? [[String: Any]] ?? []).compactMap { r -> EngineHealthRecord? in
+            guard let name = r["engine"] as? String else { return nil }
+            return EngineHealthRecord(engine: name, status: r["status"] as? String ?? "standby", uptimeSeconds: r["uptimeSeconds"] as? Int ?? 0, restartCount: r["restartCount"] as? Int ?? 0)
+        }
+        let mems = (res["memorySeries"] as? [[String: Any]] ?? []).enumerated().map { idx, r in
+            MemorySamplePoint(id: idx, footprintMB: r["footprintMB"] as? Double ?? 0, availableMB: r["availableMB"] as? Double ?? 0, tier: r["tier"] as? String ?? "normal")
+        }
+        let tools = (res["toolRanking"] as? [[String: Any]] ?? []).compactMap { r -> ToolLatencyStat? in
+            guard let name = r["toolName"] as? String else { return nil }
+            return ToolLatencyStat(toolName: name, calls: r["calls"] as? Int ?? 0, avgDurationMs: r["avgDurationMs"] as? Int ?? 0, maxDurationMs: r["maxDurationMs"] as? Int ?? 0, failureRate: r["failureRate"] as? Double ?? 0)
+        }
+        let errs = (res["errors"] as? [[String: Any]] ?? []).compactMap { r -> DiagnosticErrorItem? in
+            guard let id = r["id"] as? String else { return nil }
+            return DiagnosticErrorItem(id: id, source: r["source"] as? String ?? "kernel", message: r["message"] as? String ?? "", detail: r["detail"] as? String ?? "")
+        }
+        return (engs, mems, tools, errs)
+    }
+
+    public func recordDiagnosticsMemorySample(footprintMB: Double, availableMB: Double, tier: String) async {
+        _ = try? await channel?.request("diagnostics.memory.sample", params: ["footprintMB": footprintMB, "availableMB": availableMB, "tier": tier], timeoutSeconds: 5)
+    }
+
+    public func exportDiagnosticsSupportBundle() async -> (filename: String, content: String)? {
+        guard let res = try? await channel?.request("diagnostics.exportSupport", params: [:], timeoutSeconds: 15),
+              let fname = res["filename"] as? String,
+              let content = res["content"] as? String else { return nil }
+        return (fname, content)
+    }
+
+    public func scaffoldLocalPlugin(name: String, description: String, version: String, tools: [String], outputDir: String) async -> String {
+        guard let res = try? await channel?.request(
+            "plugindev.scaffold",
+            params: ["name": name, "description": description, "version": version, "tools": tools, "outputDir": outputDir],
+            timeoutSeconds: 10
+        ) else { return "模板生成失败" }
+        return "已生成 \(res["name"] as? String ?? name)@\(res["version"] as? String ?? version) -> \(outputDir)"
+    }
+
+    public func smokeTestLocalPlugin(pluginDir: String) async -> String {
+        guard let res = try? await channel?.request("plugindev.smoketest", params: ["pluginDir": pluginDir], timeoutSeconds: 15) else {
+            return "冒烟测试调用失败"
+        }
+        let passed = res["passed"] as? Bool ?? false
+        let tools = (res["registeredTools"] as? [String] ?? []).joined(separator: ", ")
+        return passed ? "PASS · 已注册工具：\(tools)" : "FAIL · 请检查 package.json 与 index.mjs"
+    }
+
+    public func packageLocalPluginRelease(pluginDir: String) async -> String {
+        guard let res = try? await channel?.request("plugindev.package", params: ["pluginDir": pluginDir], timeoutSeconds: 15),
+              let integrity = res["integrity"] as? String else { return "打包校验失败" }
+        return "打包通过 · \(res["byteCount"] as? Int ?? 0) B · \(integrity.prefix(28))…"
+    }
+
+    public func createDataBackup(destination: String, passphrase: String?) async -> (filename: String, encrypted: Bool, bundleJSON: String)? {
+        var params: [String: Any] = ["destination": destination]
+        if let passphrase, !passphrase.isEmpty { params["passphrase"] = passphrase }
+        guard let res = try? await channel?.request("backup.create", params: params, timeoutSeconds: 20),
+              let rec = res["record"] as? [String: Any],
+              let fname = rec["filename"] as? String,
+              let json = res["bundleJSON"] as? String else { return nil }
+        return (fname, rec["encrypted"] as? Bool ?? false, json)
+    }
+
+    public func inspectBackupBundle(bundleJSON: String, passphrase: String?) async -> String? {
+        var params: [String: Any] = ["bundleJSON": bundleJSON]
+        if let passphrase, !passphrase.isEmpty { params["passphrase"] = passphrase }
+        guard let res = try? await channel?.request("backup.inspect", params: params, timeoutSeconds: 15),
+              let preview = res["overwritePreview"] as? [String: Any] else { return nil }
+        let s = preview["sessions"] as? Int ?? 0
+        let m = preview["memories"] as? Int ?? 0
+        let k = preview["knowledgeDocs"] as? Int ?? 0
+        return "将覆盖：\(s) 个会话、\(m) 条记忆、\(k) 篇知识库文档（SHA-256 校验通过）"
+    }
+
+    public func applyBackupRestore(bundleJSON: String, passphrase: String?) async -> String {
+        var params: [String: Any] = ["bundleJSON": bundleJSON]
+        if let passphrase, !passphrase.isEmpty { params["passphrase"] = passphrase }
+        guard let res = try? await channel?.request("backup.restore", params: params, timeoutSeconds: 20),
+              res["restored"] as? Bool == true else { return "恢复失败：备份包校验未通过" }
+        let s = res["restoredSessions"] as? Int ?? 0
+        let m = res["restoredMemories"] as? Int ?? 0
+        return "恢复完成：已写入 \(s) 个会话与 \(m) 条记忆"
+    }
+
+    public func listBackupHistory() async -> [BackupHistoryRecord] {
+        guard let res = try? await channel?.request("backup.history", params: [:], timeoutSeconds: 8),
+              let rows = res["history"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let id = r["id"] as? String, let fname = r["filename"] as? String else { return nil }
+            return BackupHistoryRecord(
+                id: id,
+                filename: fname,
+                destination: r["destination"] as? String ?? "local",
+                encrypted: r["encrypted"] as? Bool ?? false,
+                byteCount: r["byteCount"] as? Int ?? 0,
+                sha256: r["sha256"] as? String ?? "",
+                createdAt: Int64(r["createdAt"] as? Int ?? 0)
+            )
+        }
+    }
     @Published public private(set) var embeddedRuntimeLabel: String?
     @Published public private(set) var isDSHRecoveryMode = false
     private var pluginCatalogRequest = UUID()
@@ -1809,9 +2481,33 @@ public final class LocalAgentHost: ObservableObject {
             }
             await refreshPluginState(on: rpc)
             await synchronizeRedteamHost(on: rpc)
-            MemoryGovernor.shared.onPressureTrim = { [weak self] _ in
+            MemoryGovernor.shared.onPressureTrim = { [weak self] tier in
                 Task { @MainActor in
-                    self?.trimMemoryCachesForPressure()
+                    self?.trimMemoryCachesForPressure(tier: tier)
+                }
+            }
+            TriEngineMemoryArbiter.shared.onEvictionActions = { [weak self] actions in
+                guard let self else { return }
+                let tier = MemoryGovernor.shared.tier.rawValue
+                if let rpcChannel = self.channel {
+                    _ = try? await rpcChannel.request(
+                        "runtime.memory.evict",
+                        params: [
+                            "tier": tier,
+                            "preserveSessionIds": Array(self.activeTurnsBySession.keys)
+                        ],
+                        timeoutSeconds: 3
+                    )
+                }
+                if actions.contains(.flushIshCaches) {
+                    _ = self.apkOverlayManager.evictZeroRefOverlays()
+                    await ARM64GuestPTYWebTerminal.shared.closeAll()
+                }
+                if actions.contains(.abortNonPrimaryTurns) {
+                    let primaryId = self.visibleChatSessionId
+                    for sId in Array(self.activeTurnsBySession.keys) where sId != primaryId {
+                        await self.abortActiveTurn(sessionId: sId)
+                    }
                 }
             }
             MemoryGovernor.shared.onCriticalPressure = { [weak self] in
@@ -1839,9 +2535,20 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
-    /// Reclaims SwiftUI render caches, inactive session transcripts, and excess tool/audit records under iOS memory pressure.
-    public func trimMemoryCachesForPressure() {
+    /// Reclaims SwiftUI render caches, inactive session transcripts, excess tool/audit records,
+    /// and notifies the embedded NodeMobile/DSH runtime to checkpoint SQLite and shed idle caches.
+    public func trimMemoryCachesForPressure(tier: MemoryPressureTier = .warning) {
         DSMarkdownText.clearRenderCache()
+        if let rpcChannel = channel {
+            let availableMB = MemoryGovernor.shared.snapshot.availableMB
+            Task {
+                _ = try? await rpcChannel.request(
+                    "runtime.memory_pressure",
+                    params: ["tier": tier.rawValue, "availableMB": availableMB],
+                    timeoutSeconds: 3
+                )
+            }
+        }
         var keepIds = Set(activeTurnsBySession.keys)
         if let visibleChatSessionId { keepIds.insert(visibleChatSessionId) }
         for sessionId in Array(messagesBySession.keys) where !keepIds.contains(sessionId) {
@@ -2669,7 +3376,7 @@ public final class LocalAgentHost: ObservableObject {
                 && value["dshVersion"] as? String == dshVersion
                 && value["nodeVersion"] as? String == node.version
                 && value["ipcProtocolVersion"] as? String == "1.0.0"
-                && value["bootLifecycle"] as? String == "official-runProfile"
+                && value["bootLifecycle"] as? String == "v4-two-stage"
                 && (value["profile"] as? [String: Any])?["name"] as? String == iosProfile.name
         }
     }
@@ -2924,10 +3631,103 @@ public final class LocalAgentHost: ObservableObject {
             )
             return ["resized": true]
         }
+        await rpc.registerHandler(method: "native.web_terminal.ack") { params in
+            guard let sessionID = params["sessionId"] as? String else { throw IPCFrameError.invalidJSON }
+            let bytes = (params["bytes"] as? NSNumber)?.intValue ?? 0
+            await ARM64GuestPTYWebTerminal.shared.acknowledge(sessionID: sessionID, bytes: bytes)
+            return ["acked": true]
+        }
+        await ARM64GuestPTYWebTerminal.shared.setPushHandler { [weak rpc] method, params in
+            guard let rpc else { return }
+            Task {
+                try? await rpc.notify(method, params: params)
+            }
+        }
         await rpc.registerHandler(method: "native.web_terminal.close") { params in
             guard let sessionID = params["sessionId"] as? String else { throw IPCFrameError.invalidJSON }
             await ARM64GuestPTYWebTerminal.shared.close(sessionID: sessionID)
             return ["closed": true]
+        }
+        await rpc.registerHandler(method: "native.guest_subprocess.spawn") { [weak self] params in
+            guard let processId = params["processId"] as? String,
+                  let argv = params["argv"] as? [String], !argv.isEmpty else {
+                throw NSError(domain: "DSBotGuestSubprocess", code: -32602, userInfo: [NSLocalizedDescriptionKey: "Missing processId or argv"])
+            }
+            let cwd = params["cwd"] as? String ?? "/workspace"
+            let streaming = params["streaming"] as? Bool ?? false
+            let env = params["env"] as? [String: String] ?? [:]
+            return try await withCheckedThrowingContinuation { continuation in
+                var stdoutBuf = Data()
+                var stderrBuf = Data()
+                var resumed = false
+                let lock = NSLock()
+                let err = ISHKernelBridge.shared().spawnPipeProcess(
+                    id: processId,
+                    argv: argv,
+                    cwd: cwd,
+                    env: env,
+                    stdoutHandler: { data in
+                        if streaming, let rpcChannel = self?.channel {
+                            Task {
+                                try? await rpcChannel.notify("native.guest_subprocess.chunk", params: [
+                                    "processId": processId,
+                                    "stream": "stdout",
+                                    "dataBase64": data.base64EncodedString()
+                                ])
+                            }
+                        } else {
+                            lock.lock(); stdoutBuf.append(data); lock.unlock()
+                        }
+                    },
+                    stderrHandler: { data in
+                        if streaming, let rpcChannel = self?.channel {
+                            Task {
+                                try? await rpcChannel.notify("native.guest_subprocess.chunk", params: [
+                                    "processId": processId,
+                                    "stream": "stderr",
+                                    "dataBase64": data.base64EncodedString()
+                                ])
+                            }
+                        } else {
+                            lock.lock(); stderrBuf.append(data); lock.unlock()
+                        }
+                    },
+                    exitHandler: { status in
+                        lock.lock()
+                        guard !resumed else { lock.unlock(); return }
+                        resumed = true
+                        let outB64 = streaming ? "" : stdoutBuf.base64EncodedString()
+                        let errB64 = streaming ? "" : stderrBuf.base64EncodedString()
+                        lock.unlock()
+                        continuation.resume(returning: [
+                            "exitCode": Int(status),
+                            "stdout": outB64,
+                            "stderr": errB64
+                        ])
+                    }
+                )
+                if let err {
+                    lock.lock()
+                    if !resumed {
+                        resumed = true
+                        lock.unlock()
+                        continuation.resume(throwing: err)
+                    } else {
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+        await rpc.registerHandler(method: "native.guest_subprocess.kill") { params in
+            guard let processId = params["processId"] as? String else {
+                return ["ok": false]
+            }
+            let closed = ISHKernelBridge.shared().close(id: processId)
+            return ["ok": closed]
+        }
+        await rpc.registerHandler(method: "native.guest_subprocess.window_update") { params in
+            let delta = params["deltaBytes"] as? Int ?? 0
+            return ["ok": delta >= 0, "acceptedDeltaBytes": delta]
         }
         await rpc.registerHandler(method: "native.tool.execute") { [weak self] params in
             guard let self, let name = params["name"] as? String else { throw IPCFrameError.invalidJSON }

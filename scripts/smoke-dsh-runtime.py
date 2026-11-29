@@ -214,7 +214,7 @@ def main():
             peer.start()
             info = peer.request("agent.info")
             if (info.get("engine"), info.get("dshVersion"), info.get("nodeVersion")) != (
-                "node+dsh", "0.2.2-rc.5", "24.22.3",
+                "node+dsh", "0.2.3-alpha.2", "24.22.3",
             ):
                 raise AssertionError(f"Unexpected runtime identity: {info}")
             plugins = set(info.get("plugins", []))
@@ -256,7 +256,7 @@ def main():
             contents = [item["content"] for item in recovered.get("messages", [])]
             if contents != ["Durable DSH turn 0", "Durable DSH turn 1"]:
                 raise AssertionError(f"DSH session did not survive runtime restart: {contents}")
-            print("DSH 0.2.2-rc.5 runtime, IPC, credential bridge, endpoint update, plugin restart, rollback, preparation abort, and SQLite recovery passed")
+            print("DSH 0.2.3-alpha.2 runtime, IPC, credential bridge, endpoint update, plugin restart, rollback, preparation abort, and SQLite recovery passed")
         finally:
             stop_runtime(peer, process)
 

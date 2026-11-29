@@ -55,16 +55,22 @@ function apply(ctx) {
     const { runtime } = iosHost()
     const active = resolveActiveTurn(ctx, runtime, exec?.agent?.session)
     const path = workspacePath(iosHost(), target)
+    const sid = String(exec?.agent?.session?.id ?? active?.botId ?? 'default')
+    const targetPath = typeof target === 'string' && target.startsWith('/') ? target : `/workspace/${path}`
+    const riskTier = classifyRiskTier({ toolName: operation, operation, path: targetPath })
+    if (!runtime.capabilityLeases) {
+      runtime.capabilityLeases = new CapabilityLeaseStore()
+    }
     if (active) {
       if (active.done) throw new Error('The DSH turn is already closed')
       if (active.permissionMode === 'readOnly') {
         throw new Error(`只读保护模式已拦截 ${operation}（files/${path}）`)
       }
-      if (active.permissionMode === 'autoReview') {
+      // L2 high-risk/cross-directory writes are NEVER silently bypassed by autoReview.
+      if (active.permissionMode === 'autoReview' && riskTier !== RISK_TIERS.L2) {
         return next()
       }
     } else {
-      const sid = String(exec?.agent?.session?.id ?? '')
       if (sid.startsWith('ios:')) {
         const rootBotId = sid.slice(4).split(':')[0]
         const botPolicy = runtime.botPolicies?.get(rootBotId)
@@ -73,14 +79,32 @@ function apply(ctx) {
         }
       }
     }
+    const leaseEval = runtime.capabilityLeases.evaluate({
+      sessionId: sid,
+      toolName: operation,
+      targetPath,
+      riskTier,
+    })
+    if (leaseEval.decision === 'auto-allow' || leaseEval.decision === 'allow-by-lease') {
+      return next()
+    }
     const outcome = await ctx.approval.request({
       agent: exec.agent,
       toolName: operation,
       ...(exec.callId ? { callId: exec.callId } : {}),
-      reason: `The DSH ${operation} tool will modify files/${path}.`,
-      displayReason: `允许 DSH ${operation} 修改工作区文件 files/${path}？`,
+      reason: `[${riskTier}] The DSH ${operation} tool will modify files/${path}.`,
+      displayReason: `[${riskTier}] 允许 DSH ${operation} 修改工作区文件 files/${path}？`,
       signal: exec.signal,
     })
+    if (outcome === 'allowed-session' && riskTier === RISK_TIERS.L1) {
+      runtime.capabilityLeases.grant({
+        sessionId: sid,
+        toolPattern: operation,
+        riskTier: RISK_TIERS.L1,
+        allowedPathPrefixes: ['/workspace'],
+      })
+      return next()
+    }
     if (outcome !== 'allowed-once') throw new Error(`The user did not approve DSH ${operation} for files/${path}`)
     return next()
   }
@@ -168,3 +192,115 @@ function apply(ctx) {
 }
 
 export default { name: 'dsbot-ios-approval', inject: ['approval'], apply }
+
+// P1-3: Three-tier risk matrix & session-scoped CapabilityLeaseStore
+export const RISK_TIERS = Object.freeze({
+  L0: 'L0',
+  L1: 'L1',
+  L2: 'L2',
+})
+
+const L0_READONLY_TOOLS = new Set([
+  'read', 'glob', 'grep', 'ls', 'find', 'tool_search', 'jq', 'ripgrep', 'rg', 'sqlite_read',
+])
+
+const L2_SUPPLY_CHAIN_OR_HIGH_RISK = new Set([
+  'capability.provision', 'plugin.install', 'apk.install', 'shell.dangerous', 'curl', 'http.write',
+])
+
+export function classifyRiskTier({
+  toolName = '',
+  operation = '',
+  path = '',
+  workspaceRoot = '/workspace',
+  isSupplyChain = false,
+} = {}) {
+  const name = String(toolName).toLowerCase()
+  const op = String(operation).toLowerCase()
+  if (isSupplyChain || L2_SUPPLY_CHAIN_OR_HIGH_RISK.has(name)) {
+    return RISK_TIERS.L2
+  }
+  if (typeof path === 'string' && path.trim()) {
+    const normalized = path.replace(/\\/g, '/')
+    const root = workspaceRoot.replace(/\/$/, '')
+    const outsideWorkspace =
+      normalized.startsWith('/') && normalized !== root && !normalized.startsWith(root + '/')
+    const hasTraversal = normalized.split('/').includes('..')
+    if (outsideWorkspace || hasTraversal) {
+      return RISK_TIERS.L2
+    }
+  }
+  if (L0_READONLY_TOOLS.has(name) || op === 'read' || op === 'search' || op === 'list') {
+    return RISK_TIERS.L0
+  }
+  return RISK_TIERS.L1
+}
+
+export class CapabilityLeaseStore {
+  constructor() {
+    this.leases = new Map() // sessionId -> Map<leaseId, lease>
+  }
+
+  grant({
+    sessionId,
+    toolPattern,
+    riskTier = RISK_TIERS.L1,
+    allowedPathPrefixes = ['/workspace'],
+    maxCalls = 25,
+    ttlMs = 30 * 60 * 1000,
+    now = Date.now(),
+  }) {
+    if (riskTier === RISK_TIERS.L2) {
+      throw new Error('L2 high-risk/supply-chain operations cannot be granted a silent session lease.')
+    }
+    const leaseId = `lease-${sessionId}-${now}-${Math.random().toString(36).slice(2, 8)}`
+    const lease = {
+      leaseId,
+      sessionId,
+      toolPattern,
+      riskTier,
+      allowedPathPrefixes: Array.isArray(allowedPathPrefixes) ? allowedPathPrefixes : ['/workspace'],
+      maxCalls,
+      usedCalls: 0,
+      expiresAt: now + ttlMs,
+    }
+    if (!this.leases.has(sessionId)) this.leases.set(sessionId, new Map())
+    this.leases.get(sessionId).set(leaseId, lease)
+    return lease
+  }
+
+  evaluate({ sessionId, toolName, targetPath = '', riskTier, now = Date.now() }) {
+    if (riskTier === RISK_TIERS.L0) {
+      return { decision: 'auto-allow', reason: 'L0 read-only/idempotent tool' }
+    }
+    if (riskTier === RISK_TIERS.L2) {
+      return { decision: 'require-explicit-approval', reason: 'L2 high-risk/supply-chain requires explicit user approval' }
+    }
+    const sessionLeases = this.leases.get(sessionId)
+    if (!sessionLeases) {
+      return { decision: 'require-approval', reason: 'No active L1 session lease' }
+    }
+    for (const lease of sessionLeases.values()) {
+      if (now >= lease.expiresAt || lease.usedCalls >= lease.maxCalls) continue
+      const toolMatches =
+        lease.toolPattern === '*'
+        || lease.toolPattern === toolName
+        || toolName.startsWith(lease.toolPattern)
+      if (!toolMatches) continue
+      if (targetPath && lease.allowedPathPrefixes.length > 0) {
+        const pathAllowed = lease.allowedPathPrefixes.some((prefix) => {
+          const clean = prefix.endsWith('/') ? prefix : `${prefix}/`
+          return targetPath === prefix || targetPath.startsWith(clean)
+        })
+        if (!pathAllowed) continue
+      }
+      lease.usedCalls += 1
+      return { decision: 'allow-by-lease', leaseId: lease.leaseId, remainingCalls: lease.maxCalls - lease.usedCalls }
+    }
+    return { decision: 'require-approval', reason: 'No matching valid L1 session lease' }
+  }
+
+  revokeSession(sessionId) {
+    this.leases.delete(sessionId)
+  }
+}

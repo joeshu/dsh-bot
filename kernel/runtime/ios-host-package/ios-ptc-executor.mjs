@@ -7,6 +7,19 @@ export class IOSPtcExecutor extends PtcExecutor {
     super(ctx, config)
     this._transport = undefined
     this._runs = new Set()
+    this._seenCallIds = new Map()
+    this.ptcMode = config?.ptcMode === 'node-vm' ? 'node-vm' : 'pyodide'
+  }
+
+  _disambiguateCallId(sessionId, rawCallId) {
+    const key = `${sessionId}:${rawCallId}`
+    const count = this._seenCallIds.get(key) ?? 0
+    this._seenCallIds.set(key, count + 1)
+    if (this._seenCallIds.size > 512) {
+      const oldest = this._seenCallIds.keys().next().value
+      if (oldest !== undefined) this._seenCallIds.delete(oldest)
+    }
+    return count === 0 ? rawCallId : `${rawCallId}#r${count}`
   }
 
   requirePtcTransport() {
@@ -59,7 +72,9 @@ export class IOSPtcExecutor extends PtcExecutor {
         ? 'PTC Python run approval was cancelled.'
         : 'The user did not approve this PTC Python run.')
       signal.throwIfAborted()
-      return base.execute(args, { ...exec, signal })
+      // Write-time guard against DSH 0.2.3-alpha.2 #14273 (repeated cross-turn PTC subCallId)
+      const safeCallId = this._disambiguateCallId(sessionId, String(exec.callId))
+      return base.execute(args, { ...exec, callId: safeCallId, signal })
     })()
     run.task = task
     runs.add(run)

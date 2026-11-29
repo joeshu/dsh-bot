@@ -1,12 +1,17 @@
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import {
-  DUNDER_MEMBER,
-  PORTABLE_RESERVED_WORDS,
   PtcRuntime,
   RESERVED_BINDING_GLOBALS,
+  RESERVED_BINDING_WORDS,
   RESERVED_ERROR_MEMBERS,
 } from '@deepseek-ai/dsh-ptc-runtime'
+
+// The installed @deepseek-ai/dsh-ptc-runtime 0.2.3-alpha.2 no longer exports
+// DUNDER_MEMBER or RESERVED_BINDING_WORDS: upstream renamed the latter to
+// RESERVED_BINDING_WORDS and dropped the dunder export. DUNDER_MEMBER is the
+// local equivalent — a dunder member name is `__<name>__`.
+const DUNDER_MEMBER = /^__.*__$/
 import { acquireIOSPythonWorker } from './python-worker-gate.mjs'
 
 const PYTHON_RUNTIME_DIRECTORY = fileURLToPath(new URL('../../../python-runtime/', import.meta.url))
@@ -47,7 +52,7 @@ function pythonBindings(bindings) {
   const occupiedGlobals = new Set()
   return bindings.map((namespace) => {
     if (!namespace || typeof namespace.global !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(namespace.global)
-        || PORTABLE_RESERVED_WORDS.has(namespace.global) || RESERVED_BINDING_GLOBALS.has(namespace.global)
+        || RESERVED_BINDING_WORDS.has(namespace.global) || RESERVED_BINDING_GLOBALS.has(namespace.global)
         || !namespace.functions || typeof namespace.functions !== 'object' || Array.isArray(namespace.functions)) {
       throw new TypeError('PTC binding namespace is invalid.')
     }
@@ -60,7 +65,7 @@ function pythonBindings(bindings) {
     if (namespace.errorClass !== undefined) {
       const error = namespace.errorClass
       if (!error || typeof error.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(error.name)
-          || PORTABLE_RESERVED_WORDS.has(error.name) || RESERVED_BINDING_GLOBALS.has(error.name)
+          || RESERVED_BINDING_WORDS.has(error.name) || RESERVED_BINDING_GLOBALS.has(error.name)
           || typeof error.memberNameProperty !== 'string' || !error.memberNameProperty
           || RESERVED_ERROR_MEMBERS.has(error.memberNameProperty) || DUNDER_MEMBER.test(error.memberNameProperty)) {
         throw new TypeError('PTC binding error class is invalid.')

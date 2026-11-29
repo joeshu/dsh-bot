@@ -53,6 +53,7 @@ public struct ScheduleManagerView: View {
 
     public var body: some View {
         List {
+            AutomationAgendaSection(host: host, botId: botId)
             Section {
                 Text("任务只投递到当前 Bot。iOS 挂起或关闭 App 时不保证准点执行；重复任务恢复后最多补投最近一次错过的发生。新建任务请在对话中明确说明时间和提醒内容。")
                     .font(.caption)

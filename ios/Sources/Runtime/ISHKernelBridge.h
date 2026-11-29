@@ -28,6 +28,16 @@ typedef void (^DSBotISHExitHandler)(int32_t status);
     NS_SWIFT_NAME(writeInput(_:sessionID:));
 - (BOOL)resizeSessionID:(NSString *)sessionID rows:(NSUInteger)rows columns:(NSUInteger)columns
     NS_SWIFT_NAME(resize(id:rows:columns:));
+- (BOOL)signalForegroundSessionID:(NSString *)sessionID posixSignal:(int)posixSignal
+    NS_SWIFT_NAME(signalForeground(id:posixSignal:));
+- (nullable NSError *)spawnPipeProcessWithID:(NSString *)processID
+                                        argv:(NSArray<NSString *> *)argv
+                                         cwd:(nullable NSString *)cwd
+                                         env:(NSDictionary<NSString *, NSString *> *)env
+                               stdoutHandler:(DSBotISHOutputHandler)stdoutHandler
+                               stderrHandler:(DSBotISHOutputHandler)stderrHandler
+                                 exitHandler:(DSBotISHExitHandler)exitHandler
+    NS_SWIFT_NAME(spawnPipeProcess(id:argv:cwd:env:stdoutHandler:stderrHandler:exitHandler:));
 - (BOOL)closeSessionID:(NSString *)sessionID NS_SWIFT_NAME(close(id:));
 - (void)closeAllSessions;
 

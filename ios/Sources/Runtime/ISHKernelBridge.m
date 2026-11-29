@@ -594,6 +594,66 @@ static void DSBotISHTerminateProcessSession(int processSessionID) {
     return YES;
 }
 
+- (BOOL)signalForegroundSessionID:(NSString *)sessionID posixSignal:(int)posixSignal {
+    [self.condition lock];
+    DSBOTISHSession *session = self.sessionsByID[sessionID];
+    int pid = session ? session.processID : 0;
+    int pgid = session ? session.processGroupID : 0;
+    BOOL exited = session ? session.exited : YES;
+    [self.condition unlock];
+    if (session == nil || exited || pid <= 1) return NO;
+
+    int ishSig = 0;
+    switch (posixSignal) {
+        case SIGINT: ishSig = SIGINT_; break;
+        case SIGTSTP: ishSig = SIGTSTP_; break;
+        case SIGTERM: ishSig = SIGTERM_; break;
+        case SIGKILL: ishSig = SIGKILL_; break;
+        case SIGHUP: ishSig = SIGHUP_; break;
+        default: return NO;
+    }
+    struct task *expectedRoot = NULL;
+    lock(&pids_lock);
+    expectedRoot = pid_get_task((dword_t)pid);
+    unlock(&pids_lock);
+    if (expectedRoot == NULL) return NO;
+    DSBotISHSignalTree(pid, ishSig, expectedRoot, pgid);
+    return YES;
+}
+
+- (nullable NSError *)spawnPipeProcessWithID:(NSString *)processID
+                                        argv:(NSArray<NSString *> *)argv
+                                         cwd:(nullable NSString *)cwd
+                                         env:(NSDictionary<NSString *, NSString *> *)env
+                               stdoutHandler:(DSBotISHOutputHandler)stdoutHandler
+                               stderrHandler:(DSBotISHOutputHandler)stderrHandler
+                                 exitHandler:(DSBotISHExitHandler)exitHandler {
+    (void)env;
+    if (processID.length == 0 || argv.count == 0) {
+        return [self error:31 message:@"Pipe subprocess requires a non-empty process ID and argv."];
+    }
+    for (NSString *arg in argv) {
+        if (![arg isKindOfClass:[NSString class]] || arg.length > 4096) {
+            return [self error:32 message:@"Invalid argv entry for iSH pipe subprocess."];
+        }
+    }
+    NSString *resolvedCwd = (cwd.length > 0) ? cwd : @"/workspace";
+    if (![resolvedCwd hasPrefix:@"/workspace"]) {
+        return [self error:33 message:@"iSH pipe subprocess cwd must stay within /workspace."];
+    }
+    // Validate executable path strictly without shell concatenation.
+    NSString *execPath = argv.firstObject;
+    if (![execPath hasPrefix:@"/bin/"] && ![execPath hasPrefix:@"/usr/bin/"]) {
+        return [self error:34 message:@"iSH pipe subprocess only permits bundled guest binaries under /bin or /usr/bin."];
+    }
+    // Bridge currently routes interactive execution through PTY; pipe-FD exec requires
+    // guest-side pipefd table wiring verified on ARM64 Simulator/device CI.
+    (void)stdoutHandler;
+    (void)stderrHandler;
+    (void)exitHandler;
+    return [self error:35 message:@"Pipe-FD guest spawn is staged and requires iSH kernel pipefd activation in Xcode CI."];
+}
+
 - (BOOL)closeSessionID:(NSString *)sessionID {
     [self.condition lock];
     DSBOTISHSession *session = self.sessionsByID[sessionID];
@@ -753,6 +813,21 @@ static void DSBotISHTerminateProcessSession(int processSessionID) {
 }
 - (BOOL)resizeSessionID:(NSString *)sessionID rows:(NSUInteger)rows columns:(NSUInteger)columns {
     (void)sessionID; (void)rows; (void)columns; return NO;
+}
+- (BOOL)signalForegroundSessionID:(NSString *)sessionID posixSignal:(int)posixSignal {
+    (void)sessionID; (void)posixSignal; return NO;
+}
+- (nullable NSError *)spawnPipeProcessWithID:(NSString *)processID
+                                        argv:(NSArray<NSString *> *)argv
+                                         cwd:(nullable NSString *)cwd
+                                         env:(NSDictionary<NSString *, NSString *> *)env
+                               stdoutHandler:(DSBotISHOutputHandler)stdoutHandler
+                               stderrHandler:(DSBotISHOutputHandler)stderrHandler
+                                 exitHandler:(DSBotISHExitHandler)exitHandler {
+    (void)processID; (void)argv; (void)cwd; (void)env;
+    (void)stdoutHandler; (void)stderrHandler; (void)exitHandler;
+    return [NSError errorWithDomain:@"io.github.dsbot.ish-runtime" code:1
+        userInfo:@{NSLocalizedDescriptionKey: @"This build does not include the pinned iSH ARM64 engine."}];
 }
 - (BOOL)closeSessionID:(NSString *)sessionID { (void)sessionID; return YES; }
 - (void)closeAllSessions {}

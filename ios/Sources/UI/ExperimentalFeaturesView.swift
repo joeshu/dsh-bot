@@ -999,7 +999,7 @@ struct AutoReviewDetailView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("自动授权审查").font(.headline)
                         HStack(spacing: 6) {
-                            Text("v0.2.2-rc.5").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
+                            Text("v0.2.3-alpha.2").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                             Text("实验性").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                         }
                     }
@@ -1066,7 +1066,7 @@ struct DiagnosticsFeatureDetailView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("会话数据诊断与统计").font(.headline)
                         HStack(spacing: 6) {
-                            Text("v0.2.2-rc.5").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
+                            Text("v0.2.3-alpha.2").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                             Text("实验性").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2).background(SwiftUI.Color(.tertiarySystemFill)).clipShape(Capsule())
                         }
                     }

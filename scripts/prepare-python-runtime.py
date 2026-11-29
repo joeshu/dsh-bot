@@ -3,6 +3,16 @@
 import hashlib
 import json
 from pathlib import Path
+
+def _load_dsh_lock_meta() -> tuple[str, str]:
+    lock_file = Path(__file__).resolve().parents[1] / "kernel" / "dsh.lock.json"
+    if lock_file.exists():
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        return str(data.get("dshVersion", "0.2.3-alpha.2")), str(data.get("nodeMinVersion", "24.22.3"))
+    return "0.2.3-alpha.2", "24.22.3"
+
+DSH_VERSION, DSH_NODE_MIN_VERSION = _load_dsh_lock_meta()
+
 import shutil
 import time
 import urllib.request
@@ -124,7 +134,7 @@ def main():
         "maxOutputCharacters": 32000,
         "ptc": {
             "preset": "ptc-python",
-            "executor": "@deepseek-ai/dsh-tool-executor-ptc@0.2.2-rc.5",
+            "executor": f"@deepseek-ai/dsh-tool-executor-ptc@{DSH_VERSION}",
             "language": "python",
             "programFormat": "function-body",
             "approval": "full-source-per-run",

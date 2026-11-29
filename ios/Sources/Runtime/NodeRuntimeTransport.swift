@@ -57,9 +57,10 @@ public final class NodeRuntimeTransport: IPCByteTransport, @unchecked Sendable {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        let oldSpaceMB = MemoryGovernor.recommendedNodeOldSpaceMB()
+        let budget = MemoryGovernor.recommendedTriEngineBudget()
+        let oldSpaceMB = budget.workerHeapMB
         var args = [
-            "node", "--no-warnings", "--expose-internals", "--max-old-space-size=128", entry.path,
+            "node", "--no-warnings", "--expose-internals", "--max-old-space-size=\(budget.supervisorOldSpaceMB)", entry.path,
             "--ipc-fd=\(nodeFD)",
             "--workspace=\(workspace.path)",
             "--database=\(database.path)",

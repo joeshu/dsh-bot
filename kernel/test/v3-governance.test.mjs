@@ -713,7 +713,7 @@ test('v3 governance: phase 3/4 full closure (SQLite attachment index, GitHub cat
 
   const repoRoot = join(__dirname, '..', '..')
   const transport = readFileSync(join(repoRoot, 'ios/Sources/Runtime/NodeRuntimeTransport.swift'), 'utf8')
-  assert.match(transport, /--max-old-space-size=128/)
+  assert.match(transport, /--max-old-space-size=(?:128|\\\(budget\.supervisorOldSpaceMB\))/)
   const ipc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/IPCChannel.swift'), 'utf8')
   assert.match(ipc, /private var readOffset = 0/)
   const cost = readFileSync(join(repoRoot, 'ios/Sources/Runtime/CostAndBudgetGovernor.swift'), 'utf8')
@@ -721,4 +721,64 @@ test('v3 governance: phase 3/4 full closure (SQLite attachment index, GitHub cat
   assert.match(cost, /estimateTotalCost/)
   const features = readFileSync(join(repoRoot, 'ios/Sources/UI/DSBotFeaturesViews.swift'), 'utf8')
   assert.match(features, /var fenceChar: Character\? = nil/)
+})
+
+
+test('v3 tri-engine optimization: runtime.memory_pressure RPC, TriEngineMemoryBudget, and resilient PTY pump', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../..')
+  const entrySrc = readFileSync(join(repoRoot, 'kernel/runtime/dsh-ios-entry.mjs'), 'utf8')
+  assert.match(entrySrc, /rpc\.handle\('runtime\.memory_pressure'/)
+  assert.match(entrySrc, /checkpointWal\('TRUNCATE'\)/)
+
+  const memGovSrc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/MemoryGovernor.swift'), 'utf8')
+  assert.match(memGovSrc, /struct TriEngineMemoryBudget/)
+  assert.match(memGovSrc, /func recommendedTriEngineBudget/)
+
+  const hostSrc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/LocalAgentHost.swift'), 'utf8')
+  assert.match(hostSrc, /"runtime\.memory_pressure"/)
+
+  const subSrc = readFileSync(join(repoRoot, 'kernel/runtime/ios-host-package/ios-subprocess.mjs'), 'utf8')
+  assert.match(subSrc, /consecutiveTimeouts/)
+  assert.match(subSrc, /idlePolls/)
+})
+
+
+test('P0-P3 roadmap acceptance: rootfs migration, push PTY backpressure, incremental symlink scan, pgid signals, pipe spawn, and PTC #14273 write guard', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../..')
+
+  // P0-2: ISHRootfsStore atomic backup/migrate/reset
+  const rootfsSrc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/ISHRootfsStore.swift'), 'utf8')
+  assert.match(rootfsSrc, /enum RootfsMigrationStrategy/)
+  assert.match(rootfsSrc, /func migrateOrResetRootfs\(strategy:/)
+  assert.match(rootfsSrc, /func pruneOldBackups\(keepLatest:/)
+
+  // P0-3: Dynamic DSH version resolution in runtime JS
+  const entrySrc = readFileSync(join(repoRoot, 'kernel/runtime/dsh-ios-entry.mjs'), 'utf8')
+  assert.match(entrySrc, /const HOST_DSH_VERSION =/)
+  assert.match(entrySrc, /evictedAgents/)
+
+  // P1-1: Push-based Web Terminal streaming + credit backpressure
+  const webTermSrc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/ARM64GuestPTYWebTerminal.swift'), 'utf8')
+  assert.match(webTermSrc, /func setPushHandler/)
+  assert.match(webTermSrc, /func acknowledge\(sessionID:/)
+  assert.match(webTermSrc, /native\.web_terminal\.data/)
+  const subSrc = readFileSync(join(repoRoot, 'kernel/runtime/ios-host-package/ios-subprocess.mjs'), 'utf8')
+  assert.match(subSrc, /native\.web_terminal\.ack/)
+  assert.match(subSrc, /DSBOT_ENABLE_PIPE_SPAWN/)
+
+  // P1-2: Incremental & bounded symlink validation
+  const ishRuntimeSrc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/ISHLinuxPTYRuntime.swift'), 'utf8')
+  assert.match(ishRuntimeSrc, /lastValidatedWorkspaceMTime/)
+  assert.match(ishRuntimeSrc, /maxSymlinkScanEntries/)
+  assert.match(ishRuntimeSrc, /func signalForeground/)
+
+  // P2-1 & P2-2: ISHKernelBridge pipe spawn + pgid signalForeground
+  const bridgeHeader = readFileSync(join(repoRoot, 'ios/Sources/Runtime/ISHKernelBridge.h'), 'utf8')
+  assert.match(bridgeHeader, /signalForegroundSessionID:/)
+  assert.match(bridgeHeader, /spawnPipeProcessWithID:/)
+
+  // P2-3: Write-time #14273 disambiguator + dual-mode ptcMode
+  const ptcSrc = readFileSync(join(repoRoot, 'kernel/runtime/ios-host-package/ios-ptc-executor.mjs'), 'utf8')
+  assert.match(ptcSrc, /_disambiguateCallId\(/)
+  assert.match(ptcSrc, /this\.ptcMode =/)
 })

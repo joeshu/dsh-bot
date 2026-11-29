@@ -894,7 +894,7 @@ public struct DSRuntimeStatusBanner: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.2-rc.5")
+                    Text(host.embeddedRuntimeLabel ?? "Node.js + DSH 0.2.3-alpha.2")
                         .font(.subheadline.weight(.semibold))
                     DSStatusBadge(
                         host.isDSHRecoveryMode ? "恢复模式" : statusBadge,
@@ -1213,3 +1213,285 @@ public final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate {
     }
 }
 #endif
+
+
+// MARK: - DesignSystem 3.0 (iOS 26 Liquid Glass · Concentric Geometry · 5x5 Button States · Accessibility)
+
+public enum DSTheme3 {
+    // 8 pt spatial grid
+    public static let s4: CGFloat = 4
+    public static let s8: CGFloat = 8
+    public static let s12: CGFloat = 12
+    public static let s16: CGFloat = 16
+    public static let s24: CGFloat = 24
+    public static let minTapTarget: CGFloat = 44
+
+    // Adaptive Light / Dark / High-Contrast semantic tokens
+    #if canImport(UIKit)
+    public static let brandAdaptive = Color(UIColor { traits in
+        if traits.accessibilityContrast == .high {
+            return traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.576, green: 0.773, blue: 0.992, alpha: 1.0) // #93C5FD
+                : UIColor(red: 0.118, green: 0.227, blue: 0.541, alpha: 1.0) // #1E3A8A (AAA)
+        }
+        return traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)     // #60A5FA
+            : UIColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)     // #2563EB (DSTheme.brand)
+    })
+
+    public static let activeTeal = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.176, green: 0.831, blue: 0.749, alpha: 1.0)     // #2DD4BF
+            : UIColor(red: 0.051, green: 0.580, blue: 0.533, alpha: 1.0)     // #0D9488
+    })
+
+    public static let warningAmber = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)     // #FBBF24
+            : UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 1.0)     // #D97706
+    })
+
+    public static let dangerCrimson = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1.0)     // #F87171
+            : UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)     // #DC2626
+    })
+    #else
+    public static let brandAdaptive = DSTheme.brand
+    public static let activeTeal = DSTheme.success
+    public static let warningAmber = DSTheme.warning
+    public static let dangerCrimson = DSTheme.danger
+    #endif
+
+    // Strictly opaque high-contrast surfaces for Content Layer (never glass-on-content)
+    public static let contentSurface = DSTheme.surfacePrimary
+    public static let contentSecondary = DSTheme.surfaceSecondary
+
+    /// Concentric corner radius formula: R_inner = max(8, R_outer - padding)
+    public static func concentricRadius(outer: CGFloat, padding: CGFloat) -> CGFloat {
+        max(8, outer - padding)
+    }
+
+    // Dynamic Type semantic typography (scales cleanly from xSmall to AX5)
+    public static let titleFont: Font = .title2.weight(.bold)
+    public static let bodyFont: Font = .body
+    public static let subheadlineFont: Font = .subheadline
+    public static let monoFootnote: Font = .footnote.monospaced()
+
+    /// Risk-tier semantic color + icon + mandatory text prefix (never color-only)
+    public static func riskBadge(for tier: ToolRiskTier) -> (prefix: String, icon: String, color: Color) {
+        switch tier {
+        case .l0ReadOnly:
+            return ("[L0]", "checkmark.shield.fill", activeTeal)
+        case .l1ScopedMutation:
+            return ("[L1]", "lock.shield.fill", brandAdaptive)
+        case .l2HighRiskSupplyChain:
+            return ("[L2]", "exclamationmark.triangle.fill", dangerCrimson)
+        }
+    }
+}
+
+/// Restrained iOS 26 Liquid Glass container grouping sibling glass controls into one optical layer.
+public struct DSGlassContainer<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: () -> Content
+
+    public init(spacing: CGFloat = DSTheme3.s8, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    public var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
+/// Applies Apple iOS 26 `.glassEffect(.regular)` strictly to floating Control Layer elements,
+/// automatically degrading to opaque high-contrast surfaces under Reduce Transparency or Increased Contrast.
+public struct DSLiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    private let shape: S
+
+    public init(shape: S) {
+        self.shape = shape
+    }
+
+    public func body(content: Content) -> some View {
+        if reduceTransparency || contrast == .increased {
+            content
+                .background(DSTheme3.contentSecondary, in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                content
+                    .glassEffect(.regular, in: shape)
+            } else {
+                content
+                    .background(.regularMaterial, in: shape)
+                    .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75))
+            }
+            #else
+            content
+                .background(.regularMaterial, in: shape)
+                .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75))
+            #endif
+        }
+    }
+}
+
+public extension View {
+    func dsLiquidGlass<S: InsettableShape>(in shape: S) -> some View {
+        modifier(DSLiquidGlassModifier(shape: shape))
+    }
+}
+
+/// Five canonical DesignSystem 3.0 button variants.
+public enum DSButtonVariant: Sendable {
+    case prominent
+    case glass
+    case chip
+    case dangerL2
+    case ghost
+}
+
+/// Complete 5-state button (Default / Hover / Pressed 0.96x / Disabled / Loading) with DSHaptics
+/// and minimum 44x44 pt hit area.
+public struct DSActionButton: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    private let title: String
+    private let icon: String?
+    private let variant: DSButtonVariant
+    private let isLoading: Bool
+    private let action: () -> Void
+
+    public init(
+        _ title: String,
+        icon: String? = nil,
+        variant: DSButtonVariant = .prominent,
+        isLoading: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.icon = icon
+        self.variant = variant
+        self.isLoading = isLoading
+        self.action = action
+    }
+
+    public var body: some View {
+        Button {
+            guard !isLoading else { return }
+            switch variant {
+            case .prominent, .dangerL2: DSHaptics.impact(.medium)
+            case .glass, .ghost: DSHaptics.impact(.light)
+            case .chip: DSHaptics.impact(.soft)
+            }
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(foregroundColor)
+                } else if let icon {
+                    Image(systemName: icon)
+                        .font(variant == .chip ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                }
+                Text(title)
+                    .font(variant == .chip ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, variant == .chip ? DSTheme3.s12 : DSTheme3.s16)
+            .frame(minHeight: variant == .chip ? 34 : DSTheme3.minTapTarget)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(DSInteractivePressStyle(
+            variant: variant,
+            isHovered: isHovered,
+            isDisabled: !isEnabled,
+            isLoading: isLoading,
+            reduceMotion: reduceMotion
+        ))
+        .disabled(isLoading || !isEnabled)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isLoading ? "加载中" : "")
+    }
+
+    private var foregroundColor: Color {
+        if !isEnabled { return .secondary }
+        switch variant {
+        case .prominent, .dangerL2: return .white
+        case .glass, .chip, .ghost: return .primary
+        }
+    }
+}
+
+private struct DSInteractivePressStyle: ButtonStyle {
+    let variant: DSButtonVariant
+    let isHovered: Bool
+    let isDisabled: Bool
+    let isLoading: Bool
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && !isDisabled && !isLoading
+        styledBackground(configuration.label, pressed: pressed)
+            .scaleEffect(pressed ? 0.96 : 1.0)
+            .opacity(isDisabled ? 0.55 : (isLoading ? 0.88 : 1.0))
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isHovered && !isDisabled ? DSTheme3.brandAdaptive.opacity(0.65) : .clear,
+                        lineWidth: 2
+                    )
+            )
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82),
+                value: pressed
+            )
+    }
+
+    @ViewBuilder
+    private func styledBackground(_ label: Configuration.Label, pressed: Bool) -> some View {
+        switch variant {
+        case .prominent:
+            label.background(
+                (isDisabled ? Color.secondary.opacity(0.25) : DSTheme3.brandAdaptive.opacity(pressed ? 0.85 : 1.0)),
+                in: Capsule()
+            )
+        case .dangerL2:
+            label.background(
+                (isDisabled ? Color.secondary.opacity(0.25) : DSTheme3.dangerCrimson.opacity(pressed ? 0.85 : 1.0)),
+                in: Capsule()
+            )
+        case .glass:
+            label.dsLiquidGlass(in: Capsule())
+        case .chip:
+            label
+                .dsLiquidGlass(in: Capsule())
+                .overlay(Capsule().strokeBorder(DSTheme3.brandAdaptive.opacity(0.28), lineWidth: 1))
+        case .ghost:
+            label.background(pressed ? Color.primary.opacity(0.08) : Color.clear, in: Capsule())
+        }
+    }
+}

@@ -4,7 +4,7 @@
 
 当前源码已具备 iSH ARM64 bridge、持久 fakefs 安装、仅映射 DSH 项目文件的 `/workspace` 路由和 owner-bound PTY。Run `46198419093` 完成 source/rootfs 验证、Simulator/device ARM64 link 和 12.428 秒 PTY 集成测试，涵盖 symlink 边界、背景任务回收、fakefs 跨 PTY 保留、DSH/Node coexistence、Bot/Web 终端与并发会话 cwd 隔离。已修改 IPA 主构建与 release verifier，使其以 iSH fakefs 和许可证为强制输入；这条集成流水线仍待首次 CI 验证。
 
-参考目标：`Fei2411/DS-Bot`、DSH 原版 Web 和 DSH `0.2.2-rc.5` Host 契约。该清单区分已接通的能力、仅适合前台运行的能力，以及需要真正 iOS 执行后端的桌面功能。
+参考目标：`Fei2411/DS-Bot`、DSH 原版 Web 和 DSH `0.2.3-alpha.2` Host 契约。该清单区分已接通的能力、仅适合前台运行的能力，以及需要真正 iOS 执行后端的桌面功能。
 
 ## 已落地
 
@@ -39,7 +39,7 @@
 
 ## dsh-purge-safe iOS 适配与权限
 
-对照源码目标 `joeshu/dsh-purge-safe`。上游当前声明 `dshTarget: 0.2.2-rc.3`，本机 DSH 是 `0.2.2-rc.5`，所以按 iOS 宿主契约选择性适配，不把桌面补丁能力当成已兼容。
+对照源码目标 `joeshu/dsh-purge-safe`。上游当前声明 `dshTarget: 0.2.2-rc.3`，本机 DSH 是 `0.2.3-alpha.2`，所以按 iOS 宿主契约选择性适配，不把桌面补丁能力当成已兼容。
 
 | 层级 | iOS 行为 | 权限边界 |
 | --- | --- | --- |
@@ -47,7 +47,7 @@
 | Bot 工具 | 标准/创造模式在授权后可读演练台、资产与报告；数据库写入、敏感记录另有独立开关 | “工具”开关授予基础查询；“写入演练台”只授予审核过的写工具；“敏感资料”授予凭据、入口、WebShell、隧道、PoC、攻击文件、探测和清理工具。未列入 iOS 白名单的新工具默认拒绝。 |
 | DSH 审批 | `ask` 对写入和敏感工具逐次请求 iOS 审批；`autoReview` 对敏感工具逐次审批；`readOnly` 禁止所有插件写入 | DSH `tools.guard` 在 waterfall 之后再检查授权，并核对审批是否确实通过；插件即使尝试把 ask/deny 改成 allow，也不能越过 guard。 |
 | Web 演练台 | 保留 RedTeam Dock、SQLite 管理和技能/报告界面；全局宿主开关之外，另有 Web 普通读取、写入、敏感资料/主动探测三个持久化开关 | Web 的直接操作使用独立 Web 授权，不借用 Bot 授权。敏感写入要求同时打开 Web 写入和敏感资料；未知 API 操作默认拒绝，桌面代理连接与插件自更新接口在 iOS 明确不支持。路由过滤私密根及后代会话，拒绝请求引用私密会话，并过滤全量 sessionBindings 响应中的私密 ID。 |
-| `dsh-purge-safe` 根层 | iOS 最终 `runProfile` overlay 固定 `enabled:false`、`toolGateBypass:false`、`subagentControl:false`，自动应用/更新/回退也关闭；保留 sibling RedTeam/store/UI 层 | 不能修改只读 App Bundle；不得关闭 DSH 原生工具审批或子代理授权。 |
+| `dsh-purge-safe` 根层 | iOS 最终 profile overlay（v4 boot）固定 `enabled:false`、`toolGateBypass:false`、`subagentControl:false`，自动应用/更新/回退也关闭；保留 sibling RedTeam/store/UI 层 | 不能修改只读 App Bundle；不得关闭 DSH 原生工具审批或子代理授权。 |
 
 安装时，iOS Plugin Manager 会给 `lib/redteam/ui.js` 加宿主适配：Web API 总开关、逐类授权、私密会话闭包过滤、私密 session 参数拒绝及私密绑定结果过滤。若上游改动导致适配锚点不匹配，会拒绝该版本安装；已有旧插件在启动时适配，失败则关闭 RedTeam Web UI 并显示诊断。UI 源文件会在用户 profile 的插件副本内改写，不改源码仓库，也不改 App Bundle。
 

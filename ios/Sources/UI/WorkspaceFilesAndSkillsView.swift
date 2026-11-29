@@ -41,6 +41,9 @@ public struct WorkspaceFilesView: View {
 
     @State private var entries: [FileEntry] = []
     @State private var searchText = ""
+    @State private var fileTypeFilter = "all"
+    @State private var richPreviewURL: URL?
+    @State private var openTerminalAtDir: String?
     @State private var selectedPreview: (url: URL, name: String, content: String, isEditable: Bool)?
     @State private var editedPreviewContent = ""
     @State private var isEditingPreview = false
@@ -67,6 +70,30 @@ public struct WorkspaceFilesView: View {
 
     public var body: some View {
         List {
+            Section {
+                Picker("文件类型", selection: $fileTypeFilter) {
+                    Text("全部").tag("all")
+                    Text("代码").tag("code")
+                    Text("文档").tag("doc")
+                    Text("图片/PDF").tag("media")
+                }
+                .pickerStyle(.segmented)
+                HStack(spacing: DSTheme3.s8) {
+                    NavigationLink {
+                        TerminalWorkspaceView(host: host, initialDirectory: "/workspace")
+                    } label: {
+                        Label("在 iSH 终端打开", systemImage: "terminal")
+                            .font(.caption.weight(.semibold))
+                    }
+                    Spacer()
+                    NavigationLink {
+                        SessionOrganizerView(host: host)
+                    } label: {
+                        Label("会话导出 (MD/PDF)", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+            }
             Section {
                 Text("此目录供智能体通过 read / write / edit / apply_patch / glob / grep 安全读写（写入与修改均需经过原生审批）。")
                     .font(.caption)
@@ -140,6 +167,30 @@ public struct WorkspaceFilesView: View {
         }
         .searchable(text: $searchText, prompt: "筛选工作区文件名")
         .navigationTitle("工作区文件")
+        .sheet(isPresented: Binding(
+            get: { richPreviewURL != nil },
+            set: { if !$0 { richPreviewURL = nil } }
+        )) {
+            if let url = richPreviewURL {
+                CodeEditorPreviewSheet(
+                    fileURL: url,
+                    fileName: url.lastPathComponent,
+                    onSaved: {},
+                    onOpenInTerminal: { dir in
+                        richPreviewURL = nil
+                        openTerminalAtDir = dir
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { openTerminalAtDir != nil },
+            set: { if !$0 { openTerminalAtDir = nil } }
+        )) {
+            NavigationStack {
+                TerminalWorkspaceView(host: host, initialDirectory: openTerminalAtDir)
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -444,6 +495,8 @@ public struct SkillsManagerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            OfflinePacksAndSkillsSection(host: host)
+
             Section("已安装技能（\(filteredSkills.count)）") {
                 if filteredSkills.isEmpty {
                     DSEmptyStateView(
