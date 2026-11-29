@@ -436,7 +436,7 @@ test('v3 web-workspace: private-session-access collects typertGateway.collectSrc
   assert.match(engineSrc, /parseModelIdentifiers/, 'LocalAgentEngine must parse OpenAI/Anthropic/Ollama model list responses')
   assert.match(engineSrc, /v1\/models/, 'LocalAgentEngine must retry v1/models when baseURL omits /v1')
   const dsSrc = readFileSync(join(__dirname, '..', '..', 'ios/Sources/UI/DesignSystem.swift'), 'utf8')
-  assert.match(dsSrc, /public struct ModelPickerSheet/, 'DesignSystem must provide searchable ModelPickerSheet with favorites and refresh')
+  assert.match(dsSrc, /public struct EndpointModelPickerSheet/, 'DesignSystem must provide searchable EndpointModelPickerSheet with favorites and refresh')
 })
 
 test('v3 custom-endpoint: HTTP /v1 OpenAI-only fallback translates Anthropic /messages to /chat/completions with dual auth and SSE streaming', async () => {
