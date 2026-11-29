@@ -230,7 +230,6 @@ public struct PluginManagerView: View {
         }
     }
 
-    @ViewBuilder
     private struct CuratedAlpineCliPkg: Identifiable {
         let name: String
         let version: String
@@ -298,6 +297,7 @@ public struct PluginManagerView: View {
         }
     }
 
+    @ViewBuilder
     private var installedSection: some View {
         Section("dsh-purge-safe · iOS 适配与授权") {
             if host.redteamStatus.installed {

@@ -984,14 +984,14 @@ public struct ModelSelectionView: View {
                 .controlSize(.small)
             }
             .sheet(isPresented: $showPickerSheet) {
-                ModelPickerSheet(host: host, model: $model, endpointURL: endpointURL)
+                EndpointModelPickerSheet(host: host, model: $model, endpointURL: endpointURL)
             }
         }
     }
 }
 
 /// Searchable full-list model picker with favorite pinning, live refresh, and manual ID entry.
-public struct ModelPickerSheet: View {
+public struct EndpointModelPickerSheet: View {
     @ObservedObject var host: LocalAgentHost
     @Binding var model: String
     var title: String

@@ -746,7 +746,7 @@ public struct ChatView: View {
         case .sessionConfig:
             ChatSessionConfigSheet(host: host, bot: liveBot, selectedModel: $selectedModel)
         case .modelPicker:
-            ModelPickerSheet(
+            EndpointModelPickerSheet(
                 host: host,
                 model: $selectedModel,
                 title: "切换当前对话模型",
