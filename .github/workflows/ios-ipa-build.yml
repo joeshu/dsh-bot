@@ -277,6 +277,7 @@ jobs:
           set -euo pipefail
           npm --prefix kernel/runtime ci --ignore-scripts --omit=optional --no-audit --no-fund
           python3 scripts/prepare-dsh-runtime.py
+          python3 scripts/prepare-node-mobile-ios.py
           python3 scripts/prepare-quickjs.py
           cd ios && xcodegen generate
       - name: Compile-verify Route C (DSBOT_PYTHON_NATIVE_ENABLED=1, arm64)
