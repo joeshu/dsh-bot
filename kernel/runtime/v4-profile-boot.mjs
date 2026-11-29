@@ -36,6 +36,7 @@
  */
 
 import { writeFileSync } from 'node:fs'
+import { installImageGenNotes } from './ios-host-package/image-gen-notes.mjs'
 import { join } from 'node:path'
 import {
   PluginPackages,
@@ -313,6 +314,7 @@ export async function runV4Profile(options) {
         hostCtx.provide('profileContext', profileContext)
         hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, options.environment)
         await hostCtx.plugin(PluginPackages, { resolution })
+        installImageGenNotes(hostCtx)
         provideCmdline(hostCtx, {
           args: options.args,
           exit: (code) => void shutdown.shutdown(code),

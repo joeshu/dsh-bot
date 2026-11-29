@@ -106,6 +106,14 @@ public struct MainTabView: View {
         .onChange(of: host.activeTurnId) { _ in
             dismissedPulseTurnId = nil
         }
+        .onAppear {
+            DSBotIntentBridge.onOpen = { action in
+                handleShortcutAction(action)
+            }
+            if let pending = DSBotIntentBridge.consumePending() {
+                handleShortcutAction(pending)
+            }
+        }
         .sheet(item: $pulseOpenTarget) { target in
             NavigationStack {
                 ChatView(bot: target.bot, host: host, initialAddress: target.address)
@@ -114,6 +122,23 @@ public struct MainTabView: View {
                             Button("完成") { pulseOpenTarget = nil }
                         }
                     }
+            }
+        }
+    }
+
+    private func handleShortcutAction(_ action: DSBotIntentAction) {
+        switch action {
+        case .newConversation:
+            selectedTab = .conversations
+        case .webWorkbench:
+            selectedTab = .workbench
+        case .usage:
+            selectedTab = .settings
+        case .bot(let botId):
+            selectedTab = .conversations
+            if let bot = host.bots.first(where: { $0.id == botId && !$0.isPrivate }),
+               let address = host.resolveAddress(bot.id) {
+                pulseOpenTarget = PulseOpenTarget(bot: bot, address: address)
             }
         }
     }

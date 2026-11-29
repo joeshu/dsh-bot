@@ -2,28 +2,62 @@ import SwiftUI
 #if canImport(PDFKit)
 import PDFKit
 #endif
+#if canImport(QuickLook)
+import QuickLook
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// Batch 2 — Feature 4: Lightweight syntax-highlighted preview & code editor sheet
-/// supporting Markdown, PDF (PDFKit), Image (UIImage), and common languages
-/// (Swift / JS / Python / JSON / Shell), with workspace save, clipboard copy, and system share.
+/// Unified file preview & lightweight code editor sheet (F1 + F4):
+/// - Office documents (Word / Excel / PPT / iWork) & media → native QuickLook (`DSBotQuickLookView`)
+/// - Markdown → rendered preview (`DSBotMarkdownPreviewView`) with toggle to numbered source
+/// - Plain text & code → line-numbered view (`DSBotNumberedTextPreviewView`) with syntax highlight / edit mode
+/// - Images → fit preview with PencilKit markup (`MarkupCanvas`) button for F4 circle-to-edit.
 public struct CodeEditorPreviewSheet: View {
     let fileURL: URL
     let fileName: String
     let onSaved: () -> Void
     let onOpenInTerminal: ((String) -> Void)?
+    #if canImport(UIKit)
+    let onAnnotatedImage: ((UIImage) -> Void)?
+    #endif
     @Environment(\.dismiss) private var dismiss
 
     @State private var textContent = ""
     @State private var isEditing = false
+    @State private var showLineNumbers = true
+    @State private var activeRenderer: DSBotFileRenderer
     @State private var statusBanner: String?
+    #if canImport(PencilKit) && canImport(UIKit)
+    @State private var showMarkupCanvas = false
+    #endif
 
+    private var candidates: [DSBotFileRenderer] {
+        DSBotFileRenderer.candidates(for: fileName)
+    }
     private var ext: String { fileURL.pathExtension.lowercased() }
-    private var isImage: Bool { ["png", "jpg", "jpeg", "heic", "webp", "gif"].contains(ext) }
-    private var isPDF: Bool { ext == "pdf" }
+    private var isImage: Bool { activeRenderer == .image }
+    private var isPDF: Bool { activeRenderer == .pdf }
+    private var isQuickLook: Bool { activeRenderer == .quickLook }
+    private var isEditableText: Bool { activeRenderer == .text || activeRenderer == .markdown }
 
+    #if canImport(UIKit)
+    public init(
+        fileURL: URL,
+        fileName: String,
+        onSaved: @escaping () -> Void,
+        onOpenInTerminal: ((String) -> Void)? = nil,
+        onAnnotatedImage: ((UIImage) -> Void)? = nil
+    ) {
+        self.fileURL = fileURL
+        self.fileName = fileName
+        self.onSaved = onSaved
+        self.onOpenInTerminal = onOpenInTerminal
+        self.onAnnotatedImage = onAnnotatedImage
+        self._activeRenderer = State(initialValue: DSBotFileRenderer.candidates(for: fileName).first ?? .text)
+    }
+    #else
     public init(
         fileURL: URL,
         fileName: String,
@@ -34,41 +68,81 @@ public struct CodeEditorPreviewSheet: View {
         self.fileName = fileName
         self.onSaved = onSaved
         self.onOpenInTerminal = onOpenInTerminal
+        self._activeRenderer = State(initialValue: DSBotFileRenderer.candidates(for: fileName).first ?? .text)
     }
+    #endif
 
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if isImage {
-                    #if canImport(UIKit)
-                    if let uiImage = UIImage(contentsOfFile: fileURL.path) {
-                        ScrollView {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFit()
-                                .padding()
+                if candidates.count > 1 && !isEditing {
+                    Picker("预览模式", selection: $activeRenderer) {
+                        ForEach(candidates, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
                         }
-                    } else {
-                        Text("无法解码图片文件").foregroundStyle(.secondary).padding()
                     }
-                    #endif
-                } else if isPDF {
-                    #if canImport(PDFKit) && canImport(UIKit)
-                    PDFKitPreviewRepresentable(url: fileURL)
-                    #else
-                    Text("PDF 预览仅支持 iOS 设备").foregroundStyle(.secondary).padding()
-                    #endif
-                } else if isEditing {
-                    TextEditor(text: $textContent)
-                        .font(DSTheme3.monoFootnote)
-                        .padding(DSTheme3.s12)
-                } else {
-                    ScrollView {
-                        Text(Self.highlightSyntax(textContent, ext: ext))
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, DSTheme3.s16)
+                    .padding(.vertical, 8)
+                }
+
+                Group {
+                    if isImage {
+                        #if canImport(UIKit)
+                        if let uiImage = UIImage(contentsOfFile: fileURL.path) {
+                            ScrollView {
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .padding()
+                            }
+                        } else {
+                            Text("无法解码图片文件").foregroundStyle(.secondary).padding()
+                        }
+                        #endif
+                    } else if isPDF {
+                        #if canImport(PDFKit) && canImport(UIKit)
+                        PDFKitPreviewRepresentable(url: fileURL)
+                        #else
+                        Text("PDF 预览仅支持 iOS 设备").foregroundStyle(.secondary).padding()
+                        #endif
+                    } else if isQuickLook {
+                        #if canImport(QuickLook) && canImport(UIKit)
+                        if DSBotQuickLookView.canPreview(fileURL) {
+                            DSBotQuickLookView(url: fileURL)
+                                .ignoresSafeArea(edges: .bottom)
+                        } else {
+                            VStack(spacing: 12) {
+                                Image(systemName: "doc.questionmark")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.secondary)
+                                Text("系统快速查看暂不支持此格式，可通过右上角“系统分享”用其他应用打开。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        #else
+                        Text("QuickLook 预览仅支持 iOS 设备").foregroundStyle(.secondary).padding()
+                        #endif
+                    } else if isEditing {
+                        TextEditor(text: $textContent)
                             .font(DSTheme3.monoFootnote)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(DSTheme3.s16)
+                            .padding(DSTheme3.s12)
+                    } else if activeRenderer == .markdown {
+                        DSBotMarkdownPreviewView(markdown: textContent)
+                    } else if showLineNumbers {
+                        DSBotNumberedTextPreviewView(text: textContent, showLineNumbers: true)
+                    } else {
+                        ScrollView {
+                            Text(Self.highlightSyntax(textContent, ext: ext))
+                                .font(DSTheme3.monoFootnote)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(DSTheme3.s16)
+                        }
                     }
                 }
 
@@ -86,7 +160,17 @@ public struct CodeEditorPreviewSheet: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !isImage && !isPDF {
+                    #if canImport(PencilKit) && canImport(UIKit)
+                    if isImage, onAnnotatedImage != nil, UIImage(contentsOfFile: fileURL.path) != nil {
+                        Button {
+                            showMarkupCanvas = true
+                        } label: {
+                            Label("标注", systemImage: "pencil.tip.crop.circle")
+                        }
+                    }
+                    #endif
+
+                    if isEditableText {
                         Button(isEditing ? "保存" : "编辑") {
                             if isEditing {
                                 do {
@@ -105,8 +189,15 @@ public struct CodeEditorPreviewSheet: View {
                     }
 
                     Menu {
+                        if activeRenderer == .text && !isEditing {
+                            Button {
+                                showLineNumbers.toggle()
+                            } label: {
+                                Label(showLineNumbers ? "隐藏行号（高亮视图）" : "显示行号", systemImage: "list.number")
+                            }
+                        }
                         #if canImport(UIKit)
-                        if !isImage && !isPDF {
+                        if isEditableText {
                             Button {
                                 UIPasteboard.general.string = textContent
                                 statusBanner = "已复制到剪贴板"
@@ -132,10 +223,20 @@ public struct CodeEditorPreviewSheet: View {
                 }
             }
             .onAppear {
-                if !isImage && !isPDF {
+                if isEditableText {
                     textContent = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
                 }
             }
+            #if canImport(PencilKit) && canImport(UIKit)
+            .fullScreenCover(isPresented: $showMarkupCanvas) {
+                if let uiImage = UIImage(contentsOfFile: fileURL.path) {
+                    MarkupCanvas(picture: uiImage) { marked in
+                        onAnnotatedImage?(marked)
+                        dismiss()
+                    }
+                }
+            }
+            #endif
         }
     }
 

@@ -115,6 +115,12 @@ public struct ChatView: View {
     @State private var activeSheet: ChatActiveSheet?
     @State private var referencedBot: BotProfile?
     @State private var attachedFiles: [LocalAgentHost.AttachedWorkspaceFile] = []
+    /// F1: File attachment opened for QuickLook / Markdown / numbered text / image preview.
+    @State private var previewAttachment: LocalAgentHost.AttachedWorkspaceFile?
+    #if canImport(PencilKit) && canImport(UIKit)
+    /// F4: Attached image opened directly in PencilKit MarkupCanvas.
+    @State private var markupAttachment: LocalAgentHost.AttachedWorkspaceFile?
+    #endif
     #if canImport(PhotosUI)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     #endif
@@ -601,6 +607,31 @@ public struct ChatView: View {
                 sheetContent(for: sheet)
             }
         }
+        .sheet(item: $previewAttachment) { file in
+            let url = host.workspaceFileURL(relativePath: file.relativePath)
+            #if canImport(UIKit)
+            CodeEditorPreviewSheet(
+                fileURL: url,
+                fileName: file.fileName,
+                onSaved: {},
+                onAnnotatedImage: { marked in
+                    attachMarkedImage(marked, sourceName: file.fileName)
+                }
+            )
+            #else
+            CodeEditorPreviewSheet(fileURL: url, fileName: file.fileName, onSaved: {})
+            #endif
+        }
+        #if canImport(PencilKit) && canImport(UIKit)
+        .fullScreenCover(item: $markupAttachment) { file in
+            let url = host.workspaceFileURL(relativePath: file.relativePath)
+            if let uiImage = UIImage(contentsOfFile: url.path) {
+                MarkupCanvas(picture: uiImage) { marked in
+                    attachMarkedImage(marked, sourceName: file.fileName)
+                }
+            }
+        }
+        #endif
         .confirmationDialog("确定清空「\(liveBot.name) · \(activeThread.title)」的全部聊天记录？其他话题不受影响。", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("清空当前话题", role: .destructive) {
                 guard !isLocked, !host.isSessionStreaming(activeSessionId) else { return }
@@ -1833,23 +1864,101 @@ public struct ChatView: View {
                 .padding(.vertical, 6)
                 .background(DSTheme.brand.opacity(0.09))
             }
+            let queuedRows = host.queuedSubmissions(for: activeSessionId)
+            if !queuedRows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                            .font(.caption)
+                            .foregroundColor(DSTheme.brand)
+                        Text("待发送队列（\(queuedRows.count)）· 当前回合结束后自动发出")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    ForEach(queuedRows) { row in
+                        HStack(spacing: 8) {
+                            Text(row.preview)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if !row.attachments.isEmpty {
+                                Text("📎\(row.attachments.count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("插话") {
+                                Task { await host.steerQueuedSubmission(sessionId: activeSessionId, id: row.id) }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                            Button {
+                                if let withdrawn = host.cancelQueuedSubmission(sessionId: activeSessionId, id: row.id) {
+                                    if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        input = withdrawn.rawInputText
+                                    } else {
+                                        input = withdrawn.rawInputText + "\n" + input
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("取消排队并退回输入框")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(DSTheme.surfacePrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(DSTheme.brand.opacity(0.06))
+            }
             if !attachedFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(attachedFiles) { file in
                             HStack(spacing: 6) {
-                                Image(systemName: Self.attachmentIcon(for: file.fileName))
-                                    .font(.caption)
-                                    .foregroundColor(DSTheme.brand)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(file.fileName)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(file.byteCount), countStyle: .file))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
+                                Button {
+                                    previewAttachment = file
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: Self.attachmentIcon(for: file.fileName))
+                                            .font(.caption)
+                                            .foregroundColor(DSTheme.brand)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(file.fileName)
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Text(ByteCountFormatter.string(fromByteCount: Int64(file.byteCount), countStyle: .file))
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
+                                .buttonStyle(.plain)
+                                .help("点击预览文件")
+
+                                #if canImport(PencilKit) && canImport(UIKit)
+                                if DSBotFileRenderer.isPicture(file.fileName) {
+                                    Button {
+                                        markupAttachment = file
+                                    } label: {
+                                        Image(systemName: "pencil.tip.crop.circle")
+                                            .font(.caption)
+                                            .foregroundColor(DSTheme.brand)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("圈图标注")
+                                }
+                                #endif
+
                                 Button {
                                     attachedFiles.removeAll { $0.id == file.id }
                                 } label: {
@@ -1973,18 +2082,46 @@ public struct ChatView: View {
                 .disabled(host.isSessionStreaming(activeSessionId))
 
                 if host.isSessionStreaming(activeSessionId) {
-                    let steerText = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !steerText.isEmpty {
+                    let busyText = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !busyText.isEmpty || !attachedFiles.isEmpty {
                         Button {
-                            let toSend = steerText
+                            let rawText = busyText
+                            let attachmentPrefix = attachedFiles.map { $0.promptPrefix() }.joined()
+                            let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"]
+                            let imagePaths = attachedFiles
+                                .filter { imageExts.contains(URL(fileURLWithPath: $0.relativePath).pathExtension.lowercased()) }
+                                .map { $0.relativePath }
+                            let names = attachedFiles.map { $0.fileName }
+                            let payload = attachmentPrefix + rawText
                             input = ""
-                            Task { await host.steerActiveTurn(sessionId: activeSessionId, text: toSend, model: selectedModel) }
+                            attachedFiles.removeAll()
+                            host.enqueueMessage(
+                                sessionId: activeSessionId,
+                                text: payload,
+                                rawInputText: rawText,
+                                model: selectedModel,
+                                imagePaths: imagePaths,
+                                attachments: names
+                            )
                         } label: {
-                            Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
+                            Image(systemName: "clock.arrow.circlepath")
                                 .font(.title2)
-                                .foregroundColor(.orange)
+                                .foregroundColor(DSTheme.brand)
                         }
-                        .help("插话引导（Steer）")
+                        .help("排队发送（当前回合结束后自动发出）")
+
+                        if !busyText.isEmpty {
+                            Button {
+                                let toSend = busyText
+                                input = ""
+                                Task { await host.steerActiveTurn(sessionId: activeSessionId, text: toSend, model: selectedModel) }
+                            } label: {
+                                Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
+                                    .font(.title2)
+                                    .foregroundColor(.orange)
+                            }
+                            .help("插话引导（Steer）")
+                        }
                     }
                     Button {
                         Task { await host.abortActiveTurn(sessionId: activeSessionId) }
@@ -2166,6 +2303,23 @@ public struct ChatView: View {
             }
         }
     }
+
+    #if canImport(UIKit)
+    private func attachMarkedImage(_ marked: UIImage, sourceName: String) {
+        let stem = (sourceName as NSString).deletingPathExtension
+        do {
+            let imported = try host.importMarkedImage(marked, preferredStem: stem.isEmpty ? "marked" : stem)
+            attachedFiles.append(imported)
+            if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                input = "请把红圈标注的位置修改为："
+            }
+            actionStatus = "已附加圈图标注图片：files/\(imported.relativePath)"
+            DSHaptics.notify(.success)
+        } catch {
+            actionStatus = "保存标注图片失败：\(error.localizedDescription)"
+        }
+    }
+    #endif
 
     private static func attachmentIcon(for fileName: String) -> String {
         let ext = (fileName as NSString).pathExtension.lowercased()

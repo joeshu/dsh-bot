@@ -110,6 +110,19 @@ public struct SettingsAndExploreTabView: View {
 
                 Section("智能体全局能力与策略") {
                     NavigationLink {
+                        ImageGenSettingsView()
+                    } label: {
+                        settingsRow(
+                            icon: "wand.and.stars",
+                            color: .purple,
+                            title: "智能体生图（ImageGen）",
+                            subtitle: "默认：\(ImageGenStore.shared.defaultProvider.title) · 多提供方与 ComfyUI",
+                            badge: nil,
+                            badgeColor: DSTheme.brand
+                        )
+                    }
+
+                    NavigationLink {
                         SubagentSettingsView(host: host)
                     } label: {
                         capabilityRow(

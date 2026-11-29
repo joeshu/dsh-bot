@@ -28,6 +28,7 @@ FILES = {
     "ios-openai-compat-adapter.mjs": SOURCE / "ios-openai-compat-adapter.mjs",
     "sqlite-session-persistence.mjs": SOURCE / "sqlite-session-persistence.mjs",
     "ios-host-package/virtual-terminal-policy.mjs": SOURCE / "ios-host-package" / "virtual-terminal-policy.mjs",
+    "ios-host-package/image-gen-notes.mjs": SOURCE / "ios-host-package" / "image-gen-notes.mjs",
     "ipc-protocol.mjs": ROOT / "kernel" / "runtime" / "ipc-protocol.mjs",
     "session-tool-registry.mjs": SOURCE / "session-tool-registry.mjs",
     "lazy-hydrator.mjs": SOURCE / "lazy-hydrator.mjs",

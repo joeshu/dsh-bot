@@ -92,6 +92,8 @@ public final class LocalAgentHost: ObservableObject {
     public let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     public let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     @Published public var bots: [BotProfile] = []
+    /// F2: In-memory per-session queued submissions (private sessions never written to disk).
+    @Published public var queuedSubmissionsBySession: [String: [QueueRow]] = [:]
     @Published public private(set) var messagesBySession: [String: [ChatMessageItem]] = [:]
     @Published public private(set) var webStandaloneSessions: [WebSessionSummary] = []
     @Published private var persistedSessionIDs: Set<String> = []
@@ -1404,6 +1406,93 @@ public final class LocalAgentHost: ObservableObject {
         persistWorkspace()
         schedulePrivateSessionAccessSync()
     }
+
+    /// F2: Returns queued submissions waiting for the next turn in this session.
+    public func queuedSubmissions(for sessionId: String) -> [QueueRow] {
+        let key = resolveAddress(sessionId)?.canonicalSessionId ?? sessionId
+        return queuedSubmissionsBySession[key] ?? []
+    }
+
+    /// F2: Appends a message to the session's next-turn queue (strictly in-memory; private sessions never persisted).
+    @discardableResult
+    public func enqueueMessage(
+        sessionId: String,
+        text: String,
+        rawInputText: String,
+        model: String,
+        imagePaths: [String] = [],
+        attachments: [String] = []
+    ) -> QueueRow? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let address = resolveAddress(sessionId)
+        let key = address?.canonicalSessionId ?? sessionId
+        let isPrivate = address.flatMap { bot(for: $0)?.isPrivate } ?? false
+        let row = QueueRow(
+            text: trimmed,
+            rawInputText: rawInputText,
+            model: model,
+            imagePaths: imagePaths,
+            attachments: attachments,
+            isPrivate: isPrivate
+        )
+        queuedSubmissionsBySession[key, default: []].append(row)
+        DSHaptics.impact(.light)
+        return row
+    }
+
+    /// F2: Cancels a queued submission and returns it so the composer can restore its text.
+    @discardableResult
+    public func cancelQueuedSubmission(sessionId: String, id: String) -> QueueRow? {
+        let key = resolveAddress(sessionId)?.canonicalSessionId ?? sessionId
+        guard var list = queuedSubmissionsBySession[key],
+              let idx = list.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = list.remove(at: idx)
+        if list.isEmpty {
+            queuedSubmissionsBySession.removeValue(forKey: key)
+        } else {
+            queuedSubmissionsBySession[key] = list
+        }
+        return removed
+    }
+
+    /// F2: Promotes a queued submission into immediate Steer guidance for the running turn.
+    public func steerQueuedSubmission(sessionId: String, id: String) async {
+        guard let row = cancelQueuedSubmission(sessionId: sessionId, id: id) else { return }
+        await steerActiveTurn(sessionId: sessionId, text: row.text, model: row.model)
+    }
+
+    /// F2: Clears any pending queued submissions for a session.
+    public func clearQueue(for sessionId: String) {
+        let key = resolveAddress(sessionId)?.canonicalSessionId ?? sessionId
+        queuedSubmissionsBySession.removeValue(forKey: key)
+    }
+
+    /// F1/F4: Resolves an attached workspace file's local URL under `workspace/files/`.
+    public func workspaceFileURL(relativePath: String) -> URL {
+        workspace.appendingPathComponent("files", isDirectory: true)
+            .appendingPathComponent(relativePath, isDirectory: false)
+    }
+
+    #if canImport(UIKit)
+    /// F4: Saves a PencilKit-annotated `UIImage` as PNG into `workspace/files/` and returns an attachment handle.
+    public func importMarkedImage(_ image: UIImage, preferredStem: String = "marked") throws -> AttachedWorkspaceFile {
+        guard let pngData = image.pngData() else {
+            throw NSError(domain: "DSBotMarkup", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法编码标注后的 PNG 图片"])
+        }
+        let filesDir = workspace.appendingPathComponent("files", isDirectory: true)
+        try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+        let preferredName = "\(preferredStem)_markup.png"
+        let (targetName, dest) = Self.uniqueDestination(in: filesDir, preferredName: preferredName)
+        try pngData.write(to: dest, options: .atomic)
+        return AttachedWorkspaceFile(
+            relativePath: targetName,
+            fileName: targetName,
+            byteCount: pngData.count,
+            inlineText: nil
+        )
+    }
+    #endif
 
     public func steerActiveTurn(sessionId: String, text: String, model: String) async {
         guard let address = resolveAddress(sessionId) else {
@@ -4003,6 +4092,12 @@ public final class LocalAgentHost: ObservableObject {
         persistDebounceWorkItem?.cancel()
         persistDebounceWorkItem = nil
         let botsSnapshot = bots
+        // F3: Sync non-private bots into lightweight ShortcutTargets index (private bots strictly excluded).
+        let publicShortcutBots = botsSnapshot
+            .filter { !$0.isPrivate }
+            .map { ShortcutTargets.Bot(id: $0.id, name: $0.name, role: $0.roleLabel) }
+        ShortcutTargets.write(bots: publicShortcutBots)
+        DSBotShortcuts.updateAppShortcutParameters()
         var sig = legacyMessagesBySession.count
         for (k, msgs) in legacyMessagesBySession {
             sig = sig &* 31 &+ k.hashValue &+ msgs.count &+ (msgs.last?.id.hashValue ?? 0)
@@ -4289,6 +4384,35 @@ public final class LocalAgentHost: ObservableObject {
         pendingApprovals.removeAll { $0.turnId == turnId }
         pendingDSHQuestions.removeAll { $0.turnId == turnId }
         syncActiveStreamMirrors()
+
+        // F2: Automatically dispatch the next queued message when a turn completes normally (not aborted).
+        // Check engine readiness BEFORE dequeuing (review G4): if the engine is not ready, leave the
+        // item queued for the next finishTurn instead of silently dropping it.
+        if lastCancelledSessionId != targetSessionId,
+           self.state == .ready,
+           var queue = queuedSubmissionsBySession[targetSessionId],
+           !queue.isEmpty {
+            let nextItem = queue.removeFirst()
+            if queue.isEmpty {
+                queuedSubmissionsBySession.removeValue(forKey: targetSessionId)
+            } else {
+                queuedSubmissionsBySession[targetSessionId] = queue
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.state == .ready else {
+                    // Engine went down between dequeue and dispatch: put the item back at the head.
+                    self.queuedSubmissionsBySession[targetSessionId, default: []].insert(nextItem, at: 0)
+                    return
+                }
+                await self.sendMessage(
+                    sessionId: targetSessionId,
+                    text: nextItem.text,
+                    model: nextItem.model,
+                    imagePaths: nextItem.imagePaths
+                )
+            }
+        }
     }
 
     private func registerUINotifications(on rpc: IPCChannel) async {
