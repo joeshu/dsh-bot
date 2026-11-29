@@ -84,3 +84,110 @@ export function isMutatingVirtualTerminalCommand(line) {
     return false
   })
 }
+
+const DESTRUCTIVE_RM_TARGETS = new Set(['/', '~', '..', '.', '*', '/*', '~/*', '../*', './*'])
+const PIPE_TO_SHELL_PATTERN = /\b(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh|ash|dash|python3?|node)\b/i
+const RAW_DISK_WRITE_PATTERN = /\bdd\b[^;]*\bof=\/dev\/(?!null\b)/i
+
+/**
+ * Lightweight pre-execution safety net for virtual terminal commands (inspired by
+ * cc-safety-net guardrails). Blocks irreversible destructive patterns before
+ * approval or execution while leaving ordinary workspace commands untouched.
+ */
+export function assessVirtualTerminalSafety(line) {
+  const raw = String(line ?? '').trim()
+  if (!raw) return { blocked: false }
+  if (PIPE_TO_SHELL_PATTERN.test(raw)) {
+    return {
+      blocked: true,
+      ruleId: 'remote-pipe-shell',
+      severity: 'high',
+      reason: '安全网已拦截：禁止将远程下载内容直接通过管道交给解释器执行（curl/wget | sh）。',
+    }
+  }
+  if (RAW_DISK_WRITE_PATTERN.test(raw)) {
+    return {
+      blocked: true,
+      ruleId: 'raw-device-write',
+      severity: 'high',
+      reason: '安全网已拦截：禁止使用 dd 直接写入系统设备节点。',
+    }
+  }
+  for (const segment of splitTerminalSegments(raw)) {
+    const tokens = tokenizeShellWords(segment)
+    if (tokens.length === 0) continue
+    const cmd = tokens[0].toLowerCase()
+    const args = tokens.slice(1)
+    if (cmd === 'mkfs' || cmd.startsWith('mkfs.') || cmd === 'fdisk' || cmd === 'wipefs') {
+      return {
+        blocked: true,
+        ruleId: 'filesystem-format',
+        severity: 'high',
+        reason: `安全网已拦截：禁止执行磁盘格式化或分区命令（${tokens[0]}）。`,
+      }
+    }
+    if (cmd === 'rm') {
+      const flags = args.filter((a) => a.startsWith('-')).join('')
+      const recursive = /-[a-zA-Z]*[rR]/.test(flags) || args.includes('--recursive')
+      const forced = /-[a-zA-Z]*f/.test(flags) || args.includes('--force')
+      const targets = args.filter((a) => !a.startsWith('-'))
+      if (recursive && targets.some((t) => DESTRUCTIVE_RM_TARGETS.has(t) || t.startsWith('../'))) {
+        return {
+          blocked: true,
+          ruleId: 'rm-destructive-target',
+          severity: 'high',
+          reason: `安全网已拦截：禁止对根目录、父目录或通配路径执行递归删除（${segment}）。`,
+        }
+      }
+      if (recursive && forced && targets.length === 0) {
+        return {
+          blocked: true,
+          ruleId: 'rm-recursive-force-empty',
+          severity: 'high',
+          reason: '安全网已拦截：rm -rf 缺少明确目标路径。',
+        }
+      }
+    }
+    if (cmd === 'chmod') {
+      const hasRecursive = args.some((a) => a === '-R' || a === '--recursive')
+      const has777 = args.some((a) => a === '777' || a === '0777' || a === 'a+rwx')
+      if (hasRecursive && has777) {
+        return {
+          blocked: true,
+          ruleId: 'chmod-recursive-777',
+          severity: 'high',
+          reason: '安全网已拦截：禁止递归授予 777 全开放权限。',
+        }
+      }
+    }
+    if (cmd === 'git') {
+      const sub = String(args[0] ?? '').toLowerCase()
+      const rest = args.slice(1)
+      if (sub === 'reset' && rest.includes('--hard')) {
+        return {
+          blocked: true,
+          ruleId: 'git-reset-hard',
+          severity: 'high',
+          reason: '安全网已拦截：git reset --hard 会不可逆丢弃未提交改动。',
+        }
+      }
+      if (sub === 'clean' && rest.some((a) => /^-[a-zA-Z]*f/.test(a) || a === '--force')) {
+        return {
+          blocked: true,
+          ruleId: 'git-clean-force',
+          severity: 'high',
+          reason: '安全网已拦截：git clean -f 会不可逆删除未跟踪文件。',
+        }
+      }
+      if (sub === 'push' && rest.some((a) => a === '-f' || a === '--force' || a === '--force-with-lease')) {
+        return {
+          blocked: true,
+          ruleId: 'git-push-force',
+          severity: 'high',
+          reason: '安全网已拦截：禁止强制推送（git push --force）覆盖远端历史。',
+        }
+      }
+    }
+  }
+  return { blocked: false }
+}

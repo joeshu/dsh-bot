@@ -150,6 +150,85 @@ function createProcessShutdown(dispose, forceExit = (code) => {
   }
 }
 
+// Ported and adapted from Fish Pocket (https://github.com/imsai-sh/fish-pocket @ ce561af)
+// Copyright (c) 2026 imsai-sh — MIT License (see upstream fish-pocket/LICENSE;
+// additional terms apply to commercial use / public redistribution).
+// Source: fish-pocket/engine/plugins/ios-host/startup.mjs
+// License note: Fish Pocket README declares MIT License with 3 additional clauses for commercial
+// use / public redistribution (verify upstream LICENSE before public redistribution).
+/**
+ * Resolve the npm package name for a Cordis loader entry, returning undefined
+ * for built-in/file-URL/relative entries.
+ */
+export function entryPackageName(name) {
+  if (typeof name !== 'string' || name === '' || name.startsWith('.') || name.startsWith('/')) return undefined
+  if (/^[a-z][a-z0-9+.-]*:/i.test(name)) return undefined
+  const parts = name.split('/')
+  return name.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+}
+
+/**
+ * Default classifier distinguishing third-party user plugins from built-in DSH
+ * and DS-Bot iOS packages.
+ */
+export function isThirdPartyPluginPackage(pkgName) {
+  if (typeof pkgName !== 'string' || !pkgName) return false
+  if (pkgName.startsWith('@deepseek-ai/') || pkgName.startsWith('@dsbot/')) return false
+  // DS-Bot built-in profile packages (Fish Pocket pins.json marks ds-bot and
+  // dsh-image-gen builtin: true; dsh-purge-safe is DS-Bot's own purge plugin).
+  if (pkgName === 'ds-bot' || pkgName === 'dsh-image-gen' || pkgName === 'dsh-purge-safe') return false
+  return true
+}
+
+/**
+ * Return the list of third-party plugins that startup is exclusively waiting on.
+ * Returns [] if any built-in/core entry is still initializing.
+ */
+export function waitingOnThirdPartyPlugins(entries, isThirdParty = isThirdPartyPluginPackage) {
+  const waiting = new Set()
+  for (const entry of entries ?? []) {
+    if (!(entry?._initTask || entry?.fiber?.inertia)) continue
+    const pkg = entryPackageName(entry?.options?.name)
+    if (pkg === undefined || !isThirdParty(pkg)) return []
+    waiting.add(pkg)
+  }
+  return [...waiting]
+}
+
+/**
+ * Poll Cordis loader during boot and invoke `onWaiting(plugins)` once when only
+ * third-party plugins remain in flight. Always returns an idempotent disposer.
+ */
+export function watchThirdPartyPluginStartup(ctx, { onWaiting, intervalMs = 150, isThirdParty = isThirdPartyPluginPackage } = {}) {
+  if (typeof onWaiting !== 'function') return () => {}
+  let loader
+  try {
+    loader = ctx?.get?.('loader')
+  } catch {}
+  if (typeof loader?.entries !== 'function') return () => {}
+  let stopped = false
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    clearInterval(timer)
+  }
+  const timer = setInterval(() => {
+    try {
+      const waiting = waitingOnThirdPartyPlugins(loader.entries(), isThirdParty)
+      if (waiting.length > 0) {
+        stop()
+        onWaiting(waiting)
+      } else if (typeof loader.getTasks === 'function' && loader.getTasks().length === 0) {
+        stop()
+      }
+    } catch {
+      stop()
+    }
+  }, intervalMs)
+  timer.unref?.()
+  return stop
+}
+
 /** Render a profile name as an RFC 9110 `User-Agent` product version. */
 function userAgentProfile(name) {
   return encodeURIComponent(name).replace(/[()]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)
@@ -226,17 +305,28 @@ export async function runV4Profile(options) {
       overlayPaths: Array.isArray(options.patchFiles) ? [...options.patchFiles] : [],
       telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED,
     }
-    const ctx = await boot(NAME, rootConfig, readProfilePatches(NAME, profileContext, profile), async (hostCtx) => {
-      app.current = hostCtx
-      hostCtx.provide('profileContext', profileContext)
-      hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, options.environment)
-      await hostCtx.plugin(PluginPackages, { resolution })
-      provideCmdline(hostCtx, {
-        args: options.args,
-        exit: (code) => void shutdown.shutdown(code),
-        ready: appReady.service,
+    let stopStartupWatch = () => {}
+    let ctx
+    try {
+      ctx = await boot(NAME, rootConfig, readProfilePatches(NAME, profileContext, profile), async (hostCtx) => {
+        app.current = hostCtx
+        hostCtx.provide('profileContext', profileContext)
+        hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, options.environment)
+        await hostCtx.plugin(PluginPackages, { resolution })
+        provideCmdline(hostCtx, {
+          args: options.args,
+          exit: (code) => void shutdown.shutdown(code),
+          ready: appReady.service,
+        })
+        if (typeof options.onThirdPartyPluginsWaiting === 'function') {
+          stopStartupWatch = watchThirdPartyPluginStartup(hostCtx, {
+            onWaiting: options.onThirdPartyPluginsWaiting,
+          })
+        }
       })
-    })
+    } finally {
+      stopStartupWatch()
+    }
     app.current = ctx
     if (!signalShutdown.signal.aborted && ctx.fiber.state === 2 && ctx.get('loader') !== undefined) appReady.commit()
     return {

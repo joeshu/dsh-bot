@@ -876,7 +876,11 @@ public struct DSRuntimeStatusBanner: View {
 
     private var statusDescription: String {
         switch host.state {
-        case .idle, .starting: return "正在启动本机 DSH 运行时…"
+        case .idle, .starting:
+            if !host.startupWaitingPlugins.isEmpty {
+                return "正在启动本机 DSH 运行时…（正在等插件：\(host.startupWaitingPlugins.joined(separator: "、"))）"
+            }
+            return "正在启动本机 DSH 运行时…"
         case .ready: return "v\(host.appVersion) · SQLite WAL 已就绪"
         case .failed(let message): return message
         }

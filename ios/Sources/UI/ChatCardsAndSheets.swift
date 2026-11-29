@@ -118,6 +118,7 @@ public struct DSHToolActivityCard: View {
     let activity: DSHToolActivity
     let onViewFull: () -> Void
     @State private var copiedResult = false
+    @State private var expandedFullOutput = false
 
     public init(activity: DSHToolActivity, onViewFull: @escaping () -> Void) {
         self.activity = activity
@@ -242,13 +243,29 @@ public struct DSHToolActivityCard: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        Text(activity.result)
+                        let cut = OutputCut(activity.result)
+                        Text(expandedFullOutput ? cut.full : cut.folded)
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                             .background(.secondary.opacity(0.08))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
+                        if cut.folds {
+                            Button {
+                                expandedFullOutput.toggle()
+                            } label: {
+                                Label(
+                                    expandedFullOutput
+                                        ? "收起输出预览"
+                                        : "展开更多输出（共 \(cut.lines) 行\(cut.clipped ? "，上限 5 万字" : "")）",
+                                    systemImage: expandedFullOutput ? "chevron.up" : "chevron.down"
+                                )
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DSTheme.brand)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
                 .padding(.top, 4)

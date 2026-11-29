@@ -42,7 +42,7 @@ import { DiagnosticsTelemetryStore } from './diagnostics-telemetry-store.mjs'
 import { scaffoldPluginTemplate, smokeTestLocalPlugin, preparePluginReleasePackage } from './plugin-dev-kit.mjs'
 import { BackupRestoreManager } from './backup-restore-manager.mjs'
 import { installCustomEndpointCompatFetch } from './ios-openai-compat-adapter.mjs'
-import { parseEchoRedirection, splitTerminalSegments, tokenizeShellWords } from './ios-host-package/virtual-terminal-policy.mjs'
+import { assessVirtualTerminalSafety, parseEchoRedirection, splitTerminalSegments, tokenizeShellWords } from './ios-host-package/virtual-terminal-policy.mjs'
 
 const IPC_FD = Number(process.argv.find((arg) => arg.startsWith('--ipc-fd='))?.slice('--ipc-fd='.length))
 const WORKSPACE = process.argv.find((arg) => arg.startsWith('--workspace='))?.slice('--workspace='.length)
@@ -1300,6 +1300,11 @@ async function boot() {
     resolvedProfile: { profile, installAnchor: INSTALL_ANCHOR },
     patchFiles: [compatibilityPatch, userConfigPatch],
     args: [],
+    onThirdPartyPluginsWaiting: (plugins) => {
+      try {
+        rpc.notify('runtime.startup.pluginsWaiting', { plugins })
+      } catch {}
+    },
   })
   ctx = application.ctx
   ctx.on('tools/pre-execute', async (execution, next) => {
@@ -4747,6 +4752,10 @@ runtime.executeVirtualTerminal = async (args, exec) => {
   }
   if (!exec?.callId) {
     throw new Error('terminal_exec requires a tool-call ID so the command approval can be audited.')
+  }
+  const safety = assessVirtualTerminalSafety(command)
+  if (safety.blocked) {
+    throw new Error(`[safety-net:${safety.ruleId}] ${safety.reason}`)
   }
   const active = runtime.activeTurns.get(sessionId)
   if (active?.done) throw new Error('The Bot turn is already closed.')

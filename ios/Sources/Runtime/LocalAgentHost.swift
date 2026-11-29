@@ -236,6 +236,7 @@ public final class LocalAgentHost: ObservableObject {
     @Published public private(set) var pluginSourceName: String?
     @Published public private(set) var pluginStatus: String?
     @Published public private(set) var pluginInstallStage: String = ""
+    @Published public private(set) var startupWaitingPlugins: [String] = []
     @Published public private(set) var isLoadingPlugins = false
     @Published public private(set) var pluginCatalogTotal = 0
     public lazy var apkOverlayManager: ApkOverlayManager = {
@@ -1211,16 +1212,23 @@ public final class LocalAgentHost: ObservableObject {
 
     public func draftInput(for sessionId: String) -> String {
         if let cached = draftInputsBySession[sessionId] { return cached }
-        return UserDefaults.standard.string(forKey: "dsbot.draft.\(sessionId)") ?? ""
+        let stored = DraftStore.shared.readString(sessionId)
+        if !stored.isEmpty { draftInputsBySession[sessionId] = stored }
+        return stored
     }
 
     public func setDraftInput(_ text: String, for sessionId: String, isPrivate: Bool) {
         if text.isEmpty {
             draftInputsBySession.removeValue(forKey: sessionId)
-            if !isPrivate { UserDefaults.standard.removeObject(forKey: "dsbot.draft.\(sessionId)") }
+            if !isPrivate {
+                UserDefaults.standard.removeObject(forKey: "dsbot.draft.\(sessionId)")
+                DraftStore.shared.writeString("", for: sessionId)
+            }
         } else {
             draftInputsBySession[sessionId] = text
-            if !isPrivate { UserDefaults.standard.set(text, forKey: "dsbot.draft.\(sessionId)") }
+            if !isPrivate {
+                DraftStore.shared.writeString(text, for: sessionId)
+            }
         }
     }
 
@@ -2530,6 +2538,7 @@ public final class LocalAgentHost: ObservableObject {
                 }
             }
             SafeModeBootGuard.shared.markBootReady()
+            startupWaitingPlugins = []
             state = .ready
         } catch {
             resolveRuntimeReadiness(.remoteError(code: -32000, message: error.localizedDescription))
@@ -2574,6 +2583,7 @@ public final class LocalAgentHost: ObservableObject {
     }
 
     public func suspendForBackground() async {
+        DraftStore.shared.flush()
         await flushWorkspacePersistence()
         guard let channel else { return }
         let suspendedSnapshots = activeTurnsBySession.map { ($0.key, $0.value.turnId) }
@@ -4315,6 +4325,12 @@ public final class LocalAgentHost: ObservableObject {
                 if method == "plugins.progress" {
                     if let detail = params["detail"] as? String, !detail.isEmpty {
                         self.pluginInstallStage = detail
+                    }
+                    continue
+                }
+                if method == "runtime.startup.pluginsWaiting" {
+                    if let plugins = params["plugins"] as? [String], !plugins.isEmpty {
+                        self.startupWaitingPlugins = plugins
                     }
                     continue
                 }
