@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import { acquireIOSPythonWorker } from './python-worker-gate.mjs'
+import { iosHost } from './index.mjs'
 
 const MAX_CODE_CHARACTERS = 16_000
 const MAX_CODE_BYTES = 64_000
@@ -35,6 +36,34 @@ export async function executeIOSPython({ code, botId, turnId, signal }) {
   if (executions.has(key)) {
     releaseWorkerSlot()
     throw new Error('This Bot turn already has an active Python execution.')
+  }
+
+  // Route C (Native Embedded CPython via BeeWare Python.xcframework):
+  // On iOS host, invoke the native CPython bridge over IPC first (no WASM/JIT
+  // needed). Fall back to the Pyodide worker only on non-iOS/desktop environments.
+  if (process.env.DS_BOT_IOS_HOST === '1') {
+    let rpc
+    try { rpc = iosHost()?.rpc } catch {}
+    if (rpc && typeof rpc.request === 'function') {
+      const job = {
+        stop() {
+          void rpc.request('native.python.cancel', { botId, turnId }, 5_000).catch(() => {})
+        },
+      }
+      executions.set(key, job)
+      try {
+        const res = await rpc.request('native.python.execute', {
+          code,
+          botId,
+          turnId,
+          timeoutMs: EXECUTION_TIMEOUT_MS,
+        }, EXECUTION_TIMEOUT_MS + 10_000, signal)
+        return { output: String(res?.output ?? '').slice(0, MAX_OUTPUT_CHARACTERS) }
+      } finally {
+        releaseWorkerSlot()
+        if (executions.get(key) === job) executions.delete(key)
+      }
+    }
   }
 
   return new Promise((resolve, reject) => {

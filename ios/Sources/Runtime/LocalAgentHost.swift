@@ -3572,6 +3572,35 @@ public final class LocalAgentHost: ObservableObject {
             let timeoutMs = Int32(params["timeoutMs"] as? Int ?? 2_000)
             return await self.workspaceCapabilities.evaluateQuickJSSandbox(script, timeoutMilliseconds: timeoutMs)
         }
+        await rpc.registerHandler(method: "native.python.execute") { [weak self] params in
+            guard let self else { throw IPCFrameError.channelClosed }
+            let admitted = await MainActor.run { MemoryGovernor.shared.canAdmitHeavyWork() }
+            guard admitted else {
+                throw IPCFrameError.remoteError(
+                    code: -32000,
+                    message: "当前设备可用内存偏低（MemoryGovernor 处于紧张/临界档位），已暂缓启动原生 Python 解释器以防闪退。"
+                )
+            }
+            let code = params["code"] as? String ?? ""
+            let botId = params["botId"] as? String ?? "main"
+            let turnId = params["turnId"] as? String ?? UUID().uuidString
+            let timeoutMs = params["timeoutMs"] as? Int ?? 45_000
+            let ws = await MainActor.run { self.workspace }
+            let output = try await EmbeddedPythonRunner.shared.execute(
+                code: code,
+                sessionID: botId,
+                turnID: turnId,
+                timeoutMilliseconds: timeoutMs,
+                workspace: ws
+            )
+            return ["output": output]
+        }
+        await rpc.registerHandler(method: "native.python.cancel") { params in
+            let botId = params["botId"] as? String ?? ""
+            let turnId = params["turnId"] as? String ?? ""
+            await EmbeddedPythonRunner.shared.cancel(sessionID: botId, turnID: turnId)
+            return ["cancelled": true]
+        }
         await rpc.registerHandler(method: "browser.action") { [weak self] params in
             guard let self else { throw IPCFrameError.channelClosed }
             let action = params["action"] as? String ?? ""
@@ -3785,7 +3814,17 @@ public final class LocalAgentHost: ObservableObject {
                     guard admitted else {
                         throw IPCFrameError.remoteError(
                             code: -32000,
-                            message: "当前设备可用内存偏低（MemoryGovernor 处于紧张/临界档位），已暂缓启动离线 Python WASM 工作线程以防闪退。请关闭后台重型应用后重试。"
+                            message: "当前设备可用内存偏低（MemoryGovernor 处于紧张/临界档位），已暂缓启动本机 Python 解释器以防闪退。请关闭后台重型应用后重试。"
+                        )
+                    }
+                    if EmbeddedPythonRunner.isAvailable {
+                        let ws = await MainActor.run { self.workspace }
+                        return try await EmbeddedPythonRunner.shared.execute(
+                            code: code,
+                            sessionID: botId,
+                            turnID: turnId,
+                            timeoutMilliseconds: 45_000,
+                            workspace: ws
                         )
                     }
                     let result = try await rpc.request("python.execute", params: [
@@ -3817,6 +3856,9 @@ public final class LocalAgentHost: ObservableObject {
                 botId: params["botId"] as? String ?? "main",
                 turnId: params["turnId"] as? String ?? "",
                 pythonCanceller: { botId, turnId in
+                    if EmbeddedPythonRunner.isAvailable {
+                        await EmbeddedPythonRunner.shared.cancel(sessionID: botId, turnID: turnId)
+                    }
                     _ = try? await rpc.request("python.cancel", params: ["botId": botId, "turnId": turnId], timeoutSeconds: 5)
                 },
                 terminalCanceller: { botId, turnId in

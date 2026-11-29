@@ -91,6 +91,26 @@ targets:
             /usr/bin/ditto "$source_ish_licenses/LICENSE.md" "$app_ish_rootfs/iSH-LICENSE.md"
             /usr/bin/ditto "$source_ish_licenses/LICENSE.IOS" "$app_ish_rootfs/iSH-LICENSE.IOS"
           fi
+      - name: Embed optional native Python.xcframework stdlib
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [[ "${DSBOT_PYTHON_NATIVE_ENABLED:-0}" != "1" ]]; then
+            exit 0
+          fi
+          case "$PLATFORM_NAME" in
+            iphoneos) py_slice="ios-arm64" ;;
+            iphonesimulator) py_slice="ios-arm64_x86_64-simulator" ;;
+            *) echo "Unsupported Python SDK: $PLATFORM_NAME" >&2; exit 1 ;;
+          esac
+          py_fw="${DSBOT_PYTHON_XCFRAMEWORK_DIR:-$SRCROOT/Vendor/Python.xcframework}/$py_slice/Python.framework"
+          test -d "$py_fw"
+          app_fw="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/Python.framework"
+          mkdir -p "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+          /usr/bin/ditto "$py_fw" "$app_fw"
+          if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$app_fw"
+          fi
     settings:
       base:
         PRODUCT_NAME: DSBotStandalone
@@ -103,17 +123,23 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ONLY_ACTIVE_ARCH: NO
         SWIFT_OBJC_BRIDGING_HEADER: Sources/JavaScript/JavaScriptInterpreter.h
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/QuickJS $(DSBOT_ISH_INCLUDE_DIR) $(DSBOT_ISH_INTERNAL_INCLUDE_DIR)"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/QuickJS $(DSBOT_ISH_INCLUDE_DIR) $(DSBOT_ISH_INTERNAL_INCLUDE_DIR) $(DSBOT_PYTHON_INCLUDE_DIR)"
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(DSBOT_PYTHON_FRAMEWORK_DIR)"
         LIBRARY_SEARCH_PATHS: "$(inherited) $(DSBOT_ISH_LIBRARY_DIR)"
-        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) DSBOT_ISH_RUNTIME_ENABLED=$(DSBOT_ISH_RUNTIME_ENABLED)"
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(DSBOT_ISH_SWIFT_CONDITIONS)"
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) DSBOT_ISH_RUNTIME_ENABLED=$(DSBOT_ISH_RUNTIME_ENABLED) DSBOT_PYTHON_NATIVE_ENABLED=$(DSBOT_PYTHON_NATIVE_ENABLED)"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(DSBOT_ISH_SWIFT_CONDITIONS) $(DSBOT_PYTHON_SWIFT_CONDITIONS)"
         DSBOT_ISH_RUNTIME_ENABLED: "0"
         DSBOT_ISH_INCLUDE_DIR: ""
         DSBOT_ISH_INTERNAL_INCLUDE_DIR: ""
         DSBOT_ISH_LIBRARY_DIR: ""
         DSBOT_ISH_SWIFT_CONDITIONS: ""
         DSBOT_ISH_LINK_FLAGS: ""
-        OTHER_LDFLAGS: "$(inherited) -lz -lsqlite3 $(DSBOT_ISH_LINK_FLAGS)"
+        DSBOT_PYTHON_NATIVE_ENABLED: "0"
+        DSBOT_PYTHON_INCLUDE_DIR: ""
+        DSBOT_PYTHON_FRAMEWORK_DIR: ""
+        DSBOT_PYTHON_SWIFT_CONDITIONS: ""
+        DSBOT_PYTHON_LINK_FLAGS: ""
+        OTHER_LDFLAGS: "$(inherited) -lz -lsqlite3 $(DSBOT_ISH_LINK_FLAGS) $(DSBOT_PYTHON_LINK_FLAGS)"
         CLANG_C_LANGUAGE_STANDARD: gnu17
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
     dependencies:

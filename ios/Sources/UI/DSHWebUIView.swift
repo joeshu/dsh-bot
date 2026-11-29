@@ -355,8 +355,10 @@ public struct DSHWebUIView: View {
             Task {
                 defer { isRecovering = false }
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                reloadToken = UUID()
-                await loadWebUIInfo()
+                // Fetch fresh tokenized URL & cookies FIRST; loadWebUIInfo() bumps
+                // reloadToken after authCookies/launchURL are updated so updateUIView
+                // never fires an intermediate reload with stale cookies.
+                await loadWebUIInfo(forceReload: true)
             }
         } else {
             launchURL = nil
@@ -368,7 +370,7 @@ public struct DSHWebUIView: View {
     /// Exchanges the one-shot `?token=` URL via URLSession (without following the 303 redirect),
     /// parses the signed HttpOnly session cookies, and returns them together with the clean loopback root URL
     /// so `LoopbackWebView` can commit them directly into its live `WKWebView` cookie store before loading.
-    private static func exchangeTokenCookie(from authURL: URL, cleanBaseURL: URL) async -> (url: URL, cookies: [HTTPCookie]) {
+    private static func exchangeTokenCookie(from authURL: URL, cleanBaseURL: URL) async -> (url: URL, cookies: [HTTPCookie], statusCode: Int) {
         final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
             func urlSession(
                 _ session: URLSession,
@@ -391,9 +393,11 @@ public struct DSHWebUIView: View {
             var req = URLRequest(url: authURL)
             req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             let (_, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse,
-                  (200...399).contains(http.statusCode) else {
-                return (authURL, [])
+            guard let http = response as? HTTPURLResponse else {
+                return (authURL, [], 0)
+            }
+            guard (200...399).contains(http.statusCode) else {
+                return (authURL, [], http.statusCode)
             }
             var stringHeaders: [String: String] = [:]
             for (k, v) in http.allHeaderFields {
@@ -403,15 +407,15 @@ public struct DSHWebUIView: View {
             }
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: cleanBaseURL)
             guard !cookies.isEmpty else {
-                return (http.statusCode == 200 ? cleanBaseURL : authURL, [])
+                return (http.statusCode == 200 ? cleanBaseURL : authURL, [], http.statusCode)
             }
-            return (cleanBaseURL, cookies)
+            return (cleanBaseURL, cookies, http.statusCode)
         } catch {
-            return (authURL, [])
+            return (authURL, [], -1)
         }
     }
 
-    private func loadWebUIInfo(preserveIfSamePort: Bool = false) async {
+    private func loadWebUIInfo(preserveIfSamePort: Bool = false, forceReload: Bool = false) async {
         let generation = host.runtimeGeneration
         if !preserveIfSamePort {
             errorMessage = nil
@@ -444,11 +448,15 @@ public struct DSHWebUIView: View {
                 ?? parsed
             let exchanged = await Self.exchangeTokenCookie(from: parsed, cleanBaseURL: cleanBaseURL)
             guard !Task.isCancelled, generation == host.runtimeGeneration else { return }
+            let authenticated = (info["authenticated"] as? Bool) ?? (parsed.query?.contains("token=") == true)
             errorMessage = nil
             allowedPort = port
             authCookies = exchanged.cookies
-            webDiag = "P:\(port) C:\(exchanged.cookies.count) \(exchanged.url.query == nil ? "clean" : "tok")"
+            webDiag = "P:\(port) A:\(authenticated ? 1 : 0) S:\(exchanged.statusCode) C:\(exchanged.cookies.count) \(exchanged.url.query == nil ? "clean" : "tok")"
             launchURL = exchanged.url
+            if forceReload {
+                reloadToken = UUID()
+            }
         } catch {
             guard !Task.isCancelled, generation == host.runtimeGeneration else { return }
             launchURL = nil
@@ -551,6 +559,52 @@ private struct LoopbackWebView: UIViewRepresentable {
     })();
     """
 
+    /// Coalesces and adaptively throttles `dsh-purge-safe` `/rewind` polling
+    /// (`setInterval(tick, 1200)` vs 1.2s+ RTT) so overlapping fetches cannot saturate
+    /// the local NodeMobile HTTP server or trigger `ERR_ABORTED` cascades.
+    private static let rewindThrottleScript = """
+    (function() {
+      if (window.__dsbotRewindThrottleInstalled || typeof window.fetch !== 'function') return;
+      window.__dsbotRewindThrottleInstalled = true;
+      var origFetch = window.fetch.bind(window);
+      var inFlight = null;
+      var nextAllowedAt = 0;
+      var lastRttMs = 1200;
+      function makeOkResponse() {
+        return new Response('{"ok":true,"throttled":true}', {
+          status: 200,
+          headers: { 'content-type': 'application/json; charset=utf-8' }
+        });
+      }
+      window.fetch = function(input, init) {
+        var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+        if (!url.includes('/dsh-purge-safe/rewind')) {
+          return origFetch(input, init);
+        }
+        var now = Date.now();
+        if (document.hidden || now < nextAllowedAt) {
+          return Promise.resolve(makeOkResponse());
+        }
+        if (inFlight) {
+          return inFlight.then(function(r) { return r.clone(); });
+        }
+        var started = now;
+        inFlight = origFetch(input, init).then(function(resp) {
+          lastRttMs = Math.max(200, Date.now() - started);
+          var cooldown = Math.max(4000, Math.min(15000, lastRttMs * 3));
+          nextAllowedAt = Date.now() + cooldown;
+          inFlight = null;
+          return resp;
+        }, function(err) {
+          nextAllowedAt = Date.now() + 8000;
+          inFlight = null;
+          throw err;
+        });
+        return inFlight.then(function(r) { return r.clone(); });
+      };
+    })();
+    """
+
     /// Syncs visualViewport (iOS keyboard), reports Web UI theme color to SwiftUI chrome,
     /// clamps accidental horizontal overflow, and injects the sidebar "返回 DS Bot ⇄" pill.
     private static let mobileBridgeAndEnhancementScript = """
@@ -650,6 +704,52 @@ private struct LoopbackWebView: UIViewRepresentable {
         } catch (_) {}
       }
 
+      // 5. Fallback launcher for dsh-purge-safe dock when upstream mount selectors
+      //    fail to render dshp-tab-btn / dshp-hero-chip-btn (dock sits at 0x0).
+      function ensurePurgeSafeDockLauncher() {
+        try {
+          var dock = document.querySelector('#dshp-dock, .dshp-dock');
+          if (!dock) return;
+          var nativeTriggers = document.querySelectorAll('.dshp-tab-btn, .dshp-hero-chip-btn, #dshp-tab-btn, #dshp-hero-chip-btn');
+          var hasVisibleTrigger = Array.from(nativeTriggers).some(function(el) {
+            var r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          });
+          var existing = document.getElementById('dsbot-purge-dock-btn');
+          if (hasVisibleTrigger) {
+            if (existing) existing.remove();
+            return;
+          }
+          if (existing) return;
+          var btn = document.createElement('button');
+          btn.id = 'dsbot-purge-dock-btn';
+          btn.type = 'button';
+          btn.textContent = '🛡️ Purge-Safe';
+          btn.style.cssText = 'position:fixed;right:14px;bottom:84px;z-index:2147483000;padding:7px 12px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(15,23,42,0.88);color:#fff;font-size:12px;font-weight:600;backdrop-filter:blur(10px);box-shadow:0 4px 14px rgba(0,0,0,0.22);cursor:pointer;';
+          btn.addEventListener('click', function(ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            var isOpen = dock.getAttribute('data-dsbot-open') === '1';
+            if (isOpen) {
+              dock.removeAttribute('data-dsbot-open');
+              dock.style.display = 'none';
+            } else {
+              dock.setAttribute('data-dsbot-open', '1');
+              dock.style.display = 'flex';
+              dock.style.visibility = 'visible';
+              dock.style.opacity = '1';
+              dock.style.width = 'min(94vw, 560px)';
+              dock.style.height = 'min(76vh, 640px)';
+              dock.style.position = 'fixed';
+              dock.style.right = '12px';
+              dock.style.bottom = '126px';
+              dock.style.zIndex = '2147482999';
+            }
+          });
+          document.body.appendChild(btn);
+        } catch (_) {}
+      }
+
       var scheduled = false;
       function schedulePass() {
         if (scheduled) return;
@@ -658,6 +758,7 @@ private struct LoopbackWebView: UIViewRepresentable {
           scheduled = false;
           syncThemeToNative();
           ensureSidebarReturnPill();
+          ensurePurgeSafeDockLauncher();
           auditOverflow();
         }, 220);
       }
@@ -679,6 +780,11 @@ private struct LoopbackWebView: UIViewRepresentable {
                 forMainFrameOnly: true
             ))
         }
+        controller.addUserScript(WKUserScript(
+            source: Self.rewindThrottleScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
         controller.addUserScript(WKUserScript(
             source: Self.mobileStyleInjectScript,
             injectionTime: .atDocumentStart,

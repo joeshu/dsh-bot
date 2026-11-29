@@ -25,9 +25,45 @@ function renderJob(value) {
   return [{ type: 'text', text: `已启动离线 Python 计算任务 ${value.jobId}（${value.status}）。用 job_output 读取结果，用 job_list 查看任务，用 job_kill 取消。` }]
 }
 
-function createPythonJob(job, code) {
+function createPythonJob(job, code, ownerSessionId = 'main') {
   const releaseSlot = claimIOSPythonWorker()
   if (!releaseSlot) throw new Error('本机 Python 正忙；请先等待或取消其他 Python 任务，再重试。')
+
+  // Route C: on iOS host, run background Python jobs through native embedded
+  // CPython (`native.python.execute`) instead of Pyodide WASM worker.
+  if (process.env.DS_BOT_IOS_HOST === '1') {
+    let rpc
+    try { rpc = iosHost()?.rpc } catch {}
+    if (rpc && typeof rpc.request === 'function') {
+      const jobTurnId = `pyjob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      const ac = new AbortController()
+      let released = false
+      const release = () => { if (!released) { released = true; releaseSlot() } }
+      job.updateProgress('本机原生 CPython 正在后台计算')
+      const done = rpc.request('native.python.execute', {
+        code,
+        botId: ownerSessionId,
+        turnId: jobTurnId,
+        timeoutMs: MAX_EXECUTION_MS,
+      }, MAX_EXECUTION_MS + 10_000, ac.signal).then((res) => {
+        const text = String(res?.output ?? '')
+        if (text) job.append(text, { channel: 'stdout' })
+        return { status: 'completed', detail: 'Native CPython execution completed.' }
+      }).catch((error) => {
+        if (ac.signal.aborted) return { status: 'killed', detail: 'Python job cancelled.' }
+        const msg = error?.message ?? String(error)
+        job.append(msg, { channel: 'stderr' })
+        return { status: 'failed', detail: msg }
+      }).finally(release)
+      return {
+        cancel() {
+          ac.abort()
+          void rpc.request('native.python.cancel', { botId: ownerSessionId, turnId: jobTurnId }, 5_000).catch(() => {})
+        },
+        done,
+      }
+    }
+  }
 
   let worker
   try {
@@ -153,7 +189,7 @@ export function mountIOSPythonJobTool(ctx) {
         owner: session.id,
         outputLimitBytes: MAX_OUTPUT_BYTES,
         ...(exec.callId ? { toolCall: { callId: exec.callId, rootCallId: exec.rootCallId ?? exec.callId } } : {}),
-        run: (job) => createPythonJob(job, args.code),
+        run: (job) => createPythonJob(job, args.code, session.id),
       })
       return { jobId, kind: 'python', label, status: 'running' }
     },

@@ -27,6 +27,10 @@ on:
         description: Publish the assembled NodeMobile 24.22.3 XCFramework to Release nodemobile-v24.22.3 so future builds never recompile
         type: boolean
         default: true
+      verify_native_python:
+        description: Download BeeWare Python.xcframework and compile-verify Route C (DSBOT_PYTHON_NATIVE_ENABLED=1)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -245,3 +249,45 @@ jobs:
           name: ios-test-results
           path: ${{ runner.temp }}/DSBotTests.xcresult
           if-no-files-found: ignore
+
+  verify-native-python-route-c:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_native_python
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install XcodeGen 2.46.0
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          curl --fail --location --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
+          echo '4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  xcodegen.zip' | shasum -a 256 -c
+          unzip -q xcodegen.zip
+          XCODEGEN="$(find "${RUNNER_TEMP}" -type f -path '*/bin/xcodegen' -print -quit)"
+          dirname "$XCODEGEN" >> "$GITHUB_PATH"
+      - name: Fetch and verify BeeWare Python.xcframework
+        run: python3 scripts/prepare-python-xcframework.py
+      - name: Prepare DSH runtime and generate Xcode project
+        run: |
+          set -euo pipefail
+          npm --prefix kernel/runtime ci --ignore-scripts --omit=optional --no-audit --no-fund
+          python3 scripts/prepare-dsh-runtime.py
+          cd ios && xcodegen generate
+      - name: Compile-verify Route C (DSBOT_PYTHON_NATIVE_ENABLED=1, arm64)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -project DSBotStandalone.xcodeproj -scheme DSBotStandalone \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            DSBOT_PYTHON_NATIVE_ENABLED=1 \
+            DSBOT_PYTHON_SWIFT_CONDITIONS=DSBOT_PYTHON_NATIVE_ENABLED \
+            DSBOT_PYTHON_FRAMEWORK_DIR='$(SRCROOT)/Vendor/Python.xcframework/ios-arm64' \
+            DSBOT_PYTHON_INCLUDE_DIR='$(SRCROOT)/Vendor/Python.xcframework/ios-arm64/Python.framework/Headers' \
+            DSBOT_PYTHON_LINK_FLAGS='-framework Python -lbz2' \
+            build

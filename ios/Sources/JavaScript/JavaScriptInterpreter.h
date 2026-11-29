@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <NodeMobile/NodeMobile.h>
 #include "../Runtime/ISHRawDeflate.h"
+#include "../Runtime/EmbeddedPythonBridge.h"
 #ifdef __OBJC__
 #import "../Runtime/ISHKernelBridge.h"
 #endif

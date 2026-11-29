@@ -1733,12 +1733,25 @@ async function boot() {
 
 const webUiInfo = () => {
   const port = ctx?.webServer?.port
-  if (!Number.isInteger(port) || port <= 0) return { ready: false, url: '', port: 0 }
+  if (!Number.isInteger(port) || port <= 0) return { ready: false, url: '', port: 0, authenticated: false }
   const baseUrl = `http://127.0.0.1:${port}/`
-  const authUrl = typeof ctx?.connection?.authenticatedUrl === 'function'
-    ? ctx.connection.authenticatedUrl(baseUrl)
-    : baseUrl
-  return { ready: true, url: authUrl, baseUrl, port }
+  // DSH 0.2.3-alpha.2 (@deepseek-ai/dsh-host-authentication-token) publishes the
+  // launch-tokenized browser entry URL via the synchronous `webserver/entry-url`
+  // Cordis event rather than `ctx.connection.authenticatedUrl`.
+  let authUrl = baseUrl
+  if (typeof ctx?.emit === 'function') {
+    const entries = []
+    try {
+      ctx.emit('webserver/entry-url', baseUrl, entries)
+    } catch {}
+    const preferred = entries.find((e) => typeof e?.url === 'string' && e.url.includes('token='))
+      ?? entries.find((e) => typeof e?.url === 'string' && e.url.length > 0)
+    if (preferred?.url) authUrl = preferred.url
+  }
+  if (authUrl === baseUrl && typeof ctx?.connection?.authenticatedUrl === 'function') {
+    authUrl = ctx.connection.authenticatedUrl(baseUrl)
+  }
+  return { ready: true, url: authUrl, baseUrl, port, authenticated: authUrl !== baseUrl }
 }
 
 const HOST_DSH_VERSION = (() => {

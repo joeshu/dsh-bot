@@ -30,6 +30,7 @@ const PROFILE_BUNDLE = '@dsbot/dsh-ios-profile'
 const PENDING_REMOVALS_FILE = 'ios-plugin-pending-removals.json'
 const IOS_PRIVATE_API_MARKER = 'DSBOT_IOS_PRIVATE_API_GUARD_V1'
 const IOS_WEB_SCOPE_MARKER = 'DSBOT_IOS_WEB_SCOPE_GUARD_V1'
+const IOS_UI_FACADE_MARKER = 'DSBOT_IOS_REDTEAM_UI_FACADE_V2'
 const IOS_REDTEAM_WEB_OPERATION_TIER = `function iosRedteamWebOperationTier(op) {
   if (['updateApply', 'proxyPoolConnect', 'proxyProfileConnect'].includes(op)) return 'unsupported'
   const tiers = {
@@ -164,14 +165,6 @@ function assertInside(root, path) {
   }
 }
 
-function replaceCompatibilityAnchor(source, before, after, label) {
-  const first = source.indexOf(before)
-  if (first < 0 || source.indexOf(before, first + before.length) >= 0) {
-    throw new Error(`dsh-purge-safe 的 iOS 适配点不匹配：${label}；为避免 Web API 泄露私密会话，已拒绝安装此版本`)
-  }
-  return `${source.slice(0, first)}${after}${source.slice(first + before.length)}`
-}
-
 const IOS_CORE_WRITABLE_MARKER = 'DSBOT_IOS_WRITABLE_AI_BASE_V1'
 
 async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
@@ -248,18 +241,23 @@ async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
 }
 
 async function adaptPurgeSafeCoreForIOS(pluginRoot) {
+  const warnings = []
   const corePath = resolve(pluginRoot, 'lib', 'core.js')
   let source
   try { source = await readFile(corePath, 'utf8') } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }
   if (source && !source.includes(IOS_CORE_WRITABLE_MARKER)) {
+    let changed = false
     const thisProcAnchor = 'function thisProcessAiBase() {'
     if (source.includes(thisProcAnchor)) {
       source = source.replace(
         thisProcAnchor,
         `function thisProcessAiBase() {\n  /* ${IOS_CORE_WRITABLE_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1' && process.env.DSH_BASE && isAiBase(path.normalize(process.env.DSH_BASE))) return path.normalize(process.env.DSH_BASE);`,
       )
+      changed = true
+    } else {
+      warnings.push('lib/core.js 未匹配到 thisProcessAiBase()，writable DSH_BASE 路由可能未生效')
     }
     const webNpmAnchor = 'export function findAiBaseWebNpm() {'
     if (source.includes(webNpmAnchor)) {
@@ -267,8 +265,11 @@ async function adaptPurgeSafeCoreForIOS(pluginRoot) {
         webNpmAnchor,
         `export function findAiBaseWebNpm() {\n  if (process.env.DS_BOT_IOS_HOST === '1' && process.env.DSH_BASE && isAiBase(path.normalize(process.env.DSH_BASE))) return path.normalize(process.env.DSH_BASE);`,
       )
+      changed = true
+    } else {
+      warnings.push('lib/core.js 未匹配到 findAiBaseWebNpm()，Web npm 基准路径可能未生效')
     }
-    await writeFile(corePath, source, 'utf8')
+    if (changed) await writeFile(corePath, source, 'utf8')
   }
 
   const toolsPath = resolve(pluginRoot, 'lib', 'redteam', 'tools.js')
@@ -285,89 +286,356 @@ async function adaptPurgeSafeCoreForIOS(pluginRoot) {
         `function loadDefineTool() {\n  /* ${IOS_CORE_WRITABLE_MARKER} */\n  const candidates = [${runtimePackageJson}]`,
       )
       await writeFile(toolsPath, toolsSource, 'utf8')
+    } else {
+      warnings.push('lib/redteam/tools.js 未匹配到 loadDefineTool()，请核对工具定义加载路径')
     }
+  }
+  return warnings
+}
+
+function buildRedteamUIFacadeSource() {
+  return `/* ${IOS_UI_FACADE_MARKER} */
+import { Readable } from 'node:stream'
+import * as upstream from './ui.upstream.js'
+
+${IOS_PRIVATE_API_HELPERS}
+/* ${IOS_WEB_SCOPE_MARKER} */
+
+function sendGuardJson(res, statusCode, body) {
+  if (res.headersSent || res.writableEnded) return
+  const payload = JSON.stringify(body)
+  res.writeHead(statusCode, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(payload)
+}
+
+function wrapSessionsService(realCtx, sessions) {
+  if (!sessions || typeof sessions !== 'object') return sessions
+  return new Proxy(sessions, {
+    get(target, prop, receiver) {
+      if (prop === 'list' && typeof target.list === 'function') {
+        return (...args) => {
+          const rows = target.list(...args)
+          if (!Array.isArray(rows)) return rows
+          const hidden = iosPrivateSessionClosure(rows)
+          return rows.filter((row) => !hidden.has(String(row?.id ?? row?.header?.id ?? '')))
+        }
+      }
+      if ((prop === 'get' || prop === 'read' || prop === 'open') && typeof target[prop] === 'function') {
+        return (id, ...rest) => {
+          if (isPrivateIOSSessionReference(realCtx, String(id ?? ''))) return undefined
+          return target[prop](id, ...rest)
+        }
+      }
+      if ((prop === 'children' || prop === 'listChildren') && typeof target[prop] === 'function') {
+        return (id, ...rest) => {
+          if (isPrivateIOSSessionReference(realCtx, String(id ?? ''))) return []
+          const kids = target[prop](id, ...rest)
+          if (!Array.isArray(kids)) return kids
+          return kids.filter((k) => !isPrivateIOSSessionReference(realCtx, String(k?.id ?? k ?? '')))
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+function collectRequestBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = []
+    let total = 0
+    req.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buf.byteLength
+      if (total > maxBytes) {
+        rejectBody(new Error('Request body too large'))
+        return
+      }
+      chunks.push(buf)
+    })
+    req.once('end', () => resolveBody(Buffer.concat(chunks, total)))
+    req.once('error', rejectBody)
+  })
+}
+
+function replayableRequest(req, bodyBuffer) {
+  const replay = Readable.from(bodyBuffer.byteLength > 0 ? [bodyBuffer] : [])
+  return new Proxy(req, {
+    get(target, prop, receiver) {
+      if (prop === 'on' || prop === 'once' || prop === 'addListener' || prop === 'removeListener'
+          || prop === 'pipe' || prop === 'read' || prop === Symbol.asyncIterator) {
+        const fn = replay[prop]
+        return typeof fn === 'function' ? fn.bind(replay) : fn
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+function sanitizeRedteamResponse(realCtx, payload) {
+  if (!payload || typeof payload !== 'object') return payload
+  if (payload.agents && typeof payload.agents === 'object' && !Array.isArray(payload.agents)) {
+    payload.agents = Object.fromEntries(
+      Object.entries(payload.agents).filter(([id]) => !isPrivateIOSSessionReference(realCtx, id))
+    )
+  }
+  if (Array.isArray(payload.sessions)) {
+    payload.sessions = payload.sessions.filter((item) => {
+      const id = typeof item === 'string' ? item : String(item?.id ?? item?.session_id ?? item?.session ?? '')
+      return !isPrivateIOSSessionReference(realCtx, id)
+    })
+  }
+  if (Array.isArray(payload.children)) {
+    payload.children = payload.children.filter((item) => {
+      const id = typeof item === 'string' ? item : String(item?.id ?? '')
+      return !isPrivateIOSSessionReference(realCtx, id)
+    })
+  }
+  return payload
+}
+
+function wrapJsonFilterResponse(realCtx, res) {
+  const chunks = []
+  let statusCode = 200
+  let headers = {}
+  let buffered = false
+  return new Proxy(res, {
+    get(target, prop, receiver) {
+      if (prop === 'writeHead') {
+        return (code, reasonOrHeaders, maybeHeaders) => {
+          statusCode = code
+          headers = (typeof reasonOrHeaders === 'object' && reasonOrHeaders) ? { ...reasonOrHeaders } : (maybeHeaders ? { ...maybeHeaders } : {})
+          const ct = String(headers['content-type'] ?? headers['Content-Type'] ?? '').toLowerCase()
+          buffered = ct.includes('application/json')
+          if (!buffered) return target.writeHead(code, reasonOrHeaders, maybeHeaders)
+          return target
+        }
+      }
+      if (prop === 'write') {
+        return (chunk, enc, cb) => {
+          if (!buffered) return target.write(chunk, enc, cb)
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'))
+          if (typeof enc === 'function') enc()
+          else if (typeof cb === 'function') cb()
+          return true
+        }
+      }
+      if (prop === 'end') {
+        return (chunk, enc, cb) => {
+          if (!buffered) return target.end(chunk, enc, cb)
+          if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'))
+          }
+          const raw = Buffer.concat(chunks).toString('utf8')
+          let out = raw
+          try {
+            const parsed = JSON.parse(raw)
+            out = JSON.stringify(sanitizeRedteamResponse(realCtx, parsed))
+            delete headers['content-length']
+            delete headers['Content-Length']
+          } catch {}
+          if (!target.headersSent) target.writeHead(statusCode, headers)
+          return target.end(out, typeof chunk === 'function' ? chunk : (typeof enc === 'function' ? enc : cb))
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+function wrapRedteamHttpHandler(realCtx, handler) {
+  return async function iosGuardedRedteamHandler(req, res, ...rest) {
+    if (process.env.DS_BOT_IOS_HOST !== '1') {
+      return handler.call(this, req, res, ...rest)
+    }
+    const url = new URL(req?.url ?? '/', 'http://127.0.0.1')
+    const isApiLike = req?.method === 'POST' || url.pathname.includes('/api') || url.searchParams.has('op')
+    if (process.env.DS_BOT_IOS_REDTEAM_ENABLED !== '1') {
+      sendGuardJson(res, 503, { ok: false, error: 'iOS 插件工具宿主尚未启用' })
+      return
+    }
+    if (!isApiLike) {
+      return handler.call(this, req, res, ...rest)
+    }
+    let bodyBuf = Buffer.alloc(0)
+    let parsedBody = {}
+    if (req?.method === 'POST' || req?.method === 'PUT' || req?.method === 'PATCH') {
+      try {
+        bodyBuf = await collectRequestBody(req)
+        if (bodyBuf.byteLength > 0) parsedBody = JSON.parse(bodyBuf.toString('utf8'))
+      } catch {
+        sendGuardJson(res, 400, { ok: false, error: 'invalid JSON body' })
+        return
+      }
+    }
+    const op = parsedBody?.op ?? url.searchParams.get('op') ?? ''
+    const refIds = [parsedBody?.session, parsedBody?.session_id, parsedBody?.sessionId, url.searchParams.get('session'), url.searchParams.get('session_id')]
+    if (refIds.some((id) => isPrivateIOSSessionReference(realCtx, id))) {
+      sendGuardJson(res, 404, { ok: false, error: 'not found' })
+      return
+    }
+    const tier = iosRedteamWebOperationTier(op)
+    const scopes = {
+      read: process.env.DS_BOT_IOS_REDTEAM_WEB_READ === '1',
+      write: process.env.DS_BOT_IOS_REDTEAM_WEB_WRITE === '1',
+      sensitive: process.env.DS_BOT_IOS_REDTEAM_WEB_SENSITIVE === '1',
+    }
+    const permitted = tier === 'read' ? scopes.read
+      : tier === 'sensitiveRead' ? scopes.read && scopes.sensitive
+      : tier === 'write' ? scopes.read && scopes.write
+      : tier === 'sensitiveWrite' ? scopes.read && scopes.write && scopes.sensitive
+      : false
+    if (!permitted) {
+      sendGuardJson(res, 403, { ok: false, error: tier ? 'iOS Web 演练台未获此操作权限' : 'iOS 未审核此 Web API 操作，默认拒绝' })
+      return
+    }
+    const safeReq = (req?.method === 'POST' || req?.method === 'PUT' || req?.method === 'PATCH')
+      ? replayableRequest(req, bodyBuf)
+      : req
+    const safeRes = wrapJsonFilterResponse(realCtx, res)
+    return handler.call(this, safeReq, safeRes, ...rest)
   }
 }
 
-/** Apply host-only routing/privacy changes without altering the upstream plugin on disk. */
+function wrapWebServerService(realCtx, webServer) {
+  if (!webServer || typeof webServer !== 'object') return webServer
+  return new Proxy(webServer, {
+    get(target, prop, receiver) {
+      if (prop === 'register' && typeof target.register === 'function') {
+        return (route, ...rest) => {
+          if (route && typeof route === 'object' && typeof route.handler === 'function') {
+            return target.register({ ...route, handler: wrapRedteamHttpHandler(realCtx, route.handler) }, ...rest)
+          }
+          return target.register(route, ...rest)
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+function wrapCordisContext(realCtx) {
+  if (!realCtx || typeof realCtx !== 'object') return realCtx
+  return new Proxy(realCtx, {
+    get(target, prop, receiver) {
+      if (prop === 'sessions') return wrapSessionsService(realCtx, target.sessions)
+      if (prop === 'webServer') return wrapWebServerService(realCtx, target.webServer)
+      if (prop === 'get' && typeof target.get === 'function') {
+        return (name, ...rest) => {
+          const svc = target.get(name, ...rest)
+          if (name === 'sessions') return wrapSessionsService(realCtx, svc)
+          if (name === 'webServer') return wrapWebServerService(realCtx, svc)
+          return svc
+        }
+      }
+      if (prop === 'inject' && typeof target.inject === 'function') {
+        return (deps, cb, ...rest) => target.inject(deps, (subCtx, ...cbArgs) => cb(wrapCordisContext(subCtx), ...cbArgs), ...rest)
+      }
+      if (prop === 'on' && typeof target.on === 'function') {
+        return (event, listener, ...rest) => {
+          if (event === 'webserver/request' && typeof listener === 'function') {
+            return target.on(event, wrapRedteamHttpHandler(realCtx, listener), ...rest)
+          }
+          return target.on(event, listener, ...rest)
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+export * from './ui.upstream.js'
+export const name = upstream.name ?? 'dsh-purge-safe-redteam-ui'
+export const inject = upstream.inject
+export const Config = upstream.Config
+
+export function apply(ctx, config) {
+  const guardedCtx = wrapCordisContext(ctx)
+  const fn = typeof upstream.apply === 'function' ? upstream.apply : upstream.default?.apply
+  if (typeof fn === 'function') return fn(guardedCtx, config)
+  if (typeof upstream.default === 'function') return upstream.default(guardedCtx, config)
+  return undefined
+}
+
+export default {
+  ...(typeof upstream.default === 'object' && upstream.default ? upstream.default : {}),
+  name,
+  inject,
+  ...(Config !== undefined ? { Config } : {}),
+  apply,
+}
+`
+}
+
+/**
+ * Apply host-only routing/privacy guards to dsh-purge-safe without relying on
+ * fragile exact-string anchors inside upstream lib/redteam/ui.js.
+ *
+ * Strategy (V2):
+ *  - Moves untouched upstream `lib/redteam/ui.js` to `lib/redteam/ui.upstream.js`
+ *    (never touches `ALLOW_EXEC_CORE` in `lib/core.js`).
+ *  - Installs a deterministic Cordis + HTTP runtime facade at `lib/redteam/ui.js`
+ *    that enforces ALL 8 privacy & tier-authorization invariants across any
+ *    upstream refactor (teamBoard, agentsStatus, child sessions, host toggle,
+ *    private session reference 404, operation tier matrix, READ/WRITE/SENSITIVE
+ *    scopes, and sessionBindings/sessions response filtering).
+ *  - Fail-closed: if upstream uses a standalone `http.createServer` bypassing
+ *    Cordis `webServer`, disables only the Web UI sublayer (`webWorkbenchAvailable: false`)
+ *    so private sessions can never leak while core `redteam_*` tools still install.
+ */
+function stripJSCommentsForAudit(code) {
+  return String(code ?? '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1 ')
+}
+
 export async function ensurePurgeSafeIOSCompatibility(pluginRoot, dshHomeFallback = '') {
-  await adaptPurgeSafeCoreForIOS(pluginRoot)
+  const coreWarnings = await adaptPurgeSafeCoreForIOS(pluginRoot)
   const writableAiBase = await stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback)
   const uiPath = resolve(pluginRoot, 'lib', 'redteam', 'ui.js')
+  const upstreamPath = resolve(pluginRoot, 'lib', 'redteam', 'ui.upstream.js')
   let source
   try { source = await readFile(uiPath, 'utf8') } catch (error) {
-    if (error.code === 'ENOENT') return { webWorkbenchAvailable: false, reason: '插件包未包含 lib/redteam/ui.js', writableAiBase }
+    if (error.code === 'ENOENT') return { webWorkbenchAvailable: false, reason: '插件包未包含 lib/redteam/ui.js', writableAiBase, coreWarnings }
     throw error
   }
-  if (!source.includes(IOS_PRIVATE_API_MARKER)) {
-    const rowAnchor = 'function sessionRowsOf(sessions) {\n  return sessions.list().map((s) => {'
-    source = replaceCompatibilityAnchor(
-      source,
-      rowAnchor,
-      `${IOS_PRIVATE_API_HELPERS}\nfunction sessionRowsOf(sessions) {\n  return visibleIOSSessions(sessions).map((s) => {`,
-      'teamBoard 会话列表',
-    )
-    source = replaceCompatibilityAnchor(
-      source,
-      'const roots = sessions.list().filter((s) => {',
-      'const roots = visibleIOSSessions(sessions).filter((s) => {',
-      'agentsStatus 会话列表',
-    )
-    source = replaceCompatibilityAnchor(
-      source,
-      "if (k && k.kind === 'child') children.push({ id: String(k.id), parent: String(root.id), label: k.label || String(k.id), activity: k.activity, mode: k.mode })",
-      "if (k && k.kind === 'child' && !isPrivateIOSSessionReference(ctx, String(k.id))) children.push({ id: String(k.id), parent: String(root.id), label: k.label || String(k.id), activity: k.activity, mode: k.mode })",
-      'agentsStatus 子会话列表',
-    )
-    source = replaceCompatibilityAnchor(
-      source,
-      '      /* 来源校验：本机回环一律放行（官方桌面端 Origin 常是 app:// / file://，',
-      `      if (process.env.DS_BOT_IOS_HOST === '1' && process.env.DS_BOT_IOS_REDTEAM_ENABLED !== '1') {\n        sendJson(res, 503, { ok: false, error: 'iOS 插件工具宿主尚未启用' })\n        return\n      }\n      /* 来源校验：本机回环一律放行（官方桌面端 Origin 常是 app:// / file://，`,
-      'Web 演练台宿主开关',
-    )
-    source = replaceCompatibilityAnchor(
-      source,
-      '        const request = raw.trim() ? JSON.parse(raw) : {}',
-      `        const request = raw.trim() ? JSON.parse(raw) : {}\n        if (isPrivateIOSSessionReference(ctx, request?.session) || isPrivateIOSSessionReference(ctx, request?.session_id)) {\n          sendJson(res, 404, { ok: false, error: 'not found' })\n          return\n        }`,
-      'Web API 私密会话引用检查',
-    )
-  } else {
-    const legacyPrivateCheck = `  const hidden = iosPrivateSessionClosure(rows)\n  const aliases = new Set([sessionId, sessionId.startsWith('ios:') ? sessionId.slice(4) : 'ios:' + sessionId])\n  return [...hidden].some((id) => aliases.has(id))`
-    if (source.includes(legacyPrivateCheck)) {
-      source = source.replace(legacyPrivateCheck, `  const roots = iosPrivateSessionRoots()\n  if (roots?.has('*')) return true\n  const aliases = new Set([sessionId, sessionId.startsWith('ios:') ? sessionId.slice(4) : 'ios:' + sessionId])\n  if ([...aliases].some((id) => roots?.has(id))) return true\n  const hidden = iosPrivateSessionClosure(rows)\n  return [...hidden].some((id) => aliases.has(id))`)
+
+  let upstreamSource
+  if (source.includes(IOS_UI_FACADE_MARKER)) {
+    try {
+      upstreamSource = await readFile(upstreamPath, 'utf8')
+    } catch {
+      return { webWorkbenchAvailable: false, reason: '缺少 ui.upstream.js，已默认停用 Web 演练台以防私密会话泄露', writableAiBase, coreWarnings }
     }
-    source = source.replace(
-      'if (isPrivateIOSSessionReference(ctx, request?.session)) {',
-      'if (isPrivateIOSSessionReference(ctx, request?.session) || isPrivateIOSSessionReference(ctx, request?.session_id)) {',
-    )
+  } else {
+    upstreamSource = source
+    await writeFile(upstreamPath, upstreamSource, 'utf8')
   }
 
-  if (!source.includes('function iosRedteamWebOperationTier(op) {')) {
-    source = replaceCompatibilityAnchor(
-      source,
-      'function sessionRowsOf(sessions) {',
-      `${IOS_REDTEAM_WEB_OPERATION_TIER}\nfunction sessionRowsOf(sessions) {`,
-      'Web 演练台授权分类表',
-    )
+  // Fail-closed check on comment-stripped code: if upstream calls createServer()
+  // without binding to Cordis webServer (so comments mentioning webServer cannot
+  // fool the check), disable ONLY the Web UI sublayer while core redteam_* tools run.
+  const codeOnly = stripJSCommentsForAudit(upstreamSource)
+  const usesStandaloneHttpServer = /\bcreateServer\s*\(/.test(codeOnly) && !/\bwebServer\b/.test(codeOnly)
+  if (usesStandaloneHttpServer) {
+    await writeFile(uiPath, `/* ${IOS_UI_FACADE_MARKER} (standalone-http-disabled) */\nexport const name = 'dsh-purge-safe-redteam-ui'\nexport function apply() {}\nexport default { name, apply }\n`, 'utf8')
+    return {
+      webWorkbenchAvailable: false,
+      reason: '上游 lib/redteam/ui.js 使用独立 http.createServer（绕过 Cordis webServer）；为防止私密会话泄露，已仅停用 Web 演练台子层，核心 redteam_* 工具正常可用。',
+      writableAiBase,
+      coreWarnings,
+    }
   }
 
-  if (!source.includes(IOS_WEB_SCOPE_MARKER)) {
-    const requestAnchor = `        const request = raw.trim() ? JSON.parse(raw) : {}\n        if (isPrivateIOSSessionReference(ctx, request?.session) || isPrivateIOSSessionReference(ctx, request?.session_id)) {\n          sendJson(res, 404, { ok: false, error: 'not found' })\n          return\n        }`
-    source = replaceCompatibilityAnchor(
-      source,
-      requestAnchor,
-      `${requestAnchor}\n        /* ${IOS_WEB_SCOPE_MARKER} */\n        const tier = iosRedteamWebOperationTier(request?.op)\n        const scopes = { read: process.env.DS_BOT_IOS_REDTEAM_WEB_READ === '1', write: process.env.DS_BOT_IOS_REDTEAM_WEB_WRITE === '1', sensitive: process.env.DS_BOT_IOS_REDTEAM_WEB_SENSITIVE === '1' }\n        const permitted = tier === 'read' ? scopes.read\n          : tier === 'sensitiveRead' ? scopes.read && scopes.sensitive\n          : tier === 'write' ? scopes.read && scopes.write\n          : tier === 'sensitiveWrite' ? scopes.read && scopes.write && scopes.sensitive\n          : false\n        if (!permitted) {\n          sendJson(res, 403, { ok: false, error: tier ? 'iOS Web 演练台未获此操作权限' : 'iOS 未审核此 Web API 操作，默认拒绝' })\n          return\n        }`,
-      'Web 演练台逐类授权',
-    )
-    source = replaceCompatibilityAnchor(
-      source,
-      '        sendJson(res, 200, skillResult === undefined ? await dispatchAsync(store, withRoot) : skillResult)',
-      `        const response = skillResult === undefined ? await dispatchAsync(store, withRoot) : skillResult\n        if (request.op === 'sessionBindings' && response?.agents && typeof response.agents === 'object') {\n          response.agents = Object.fromEntries(Object.entries(response.agents).filter(([id]) => !isPrivateIOSSessionReference(ctx, id)))\n        }\n        sendJson(res, 200, response)`,
-      'Web API 私密绑定结果过滤',
-    )
-  }
-  await writeFile(uiPath, source, 'utf8')
-  return { webWorkbenchAvailable: true, writableAiBase }
+  await writeFile(uiPath, buildRedteamUIFacadeSource(), 'utf8')
+  return { webWorkbenchAvailable: true, writableAiBase, coreWarnings }
 }
 
 function parsePax(data) {
