@@ -1,26 +1,27 @@
 // Ported and adapted from Fish Pocket (https://github.com/imsai-sh/fish-pocket)
 // Original file: fish-pocket/app/DshIOS/Models/ImageGen.swift
 // Copyright (c) 2026 imsai-sh — MIT License
-// Adapted for DS-Bot: converted from iOS 17 `@Observable` to iOS 16.4-compatible `ObservableObject`,
-// stores all API keys exclusively via DS-Bot `KeychainBridge` (never plaintext), implements HTTP generation/editing
-// for keyed cloud providers — Google via its native protocol switch (`googleNative`: Imagen `:predict` /
-// Gemini `generateContent`, ported back from Fish Pocket's `ImageGenSettings.googleNative`) — plus a local
-// ComfyUI connectivity test only (ComfyUI generation is NOT implemented yet: no workflow JSON import,
-// no `/prompt` submit; see `generateImage`'s `.comfyui` error). Subscription providers model an
-// explicit on-device sign-in boundary.
+// Adapted for DS-Bot (Plugin Route — dsh-image-gen@0.11.4):
+// - Converted from iOS 17 `@Observable` to iOS 16.4-compatible `ObservableObject` / `@Published`.
+// - Calls the embedded `dsh-image-gen` (Apache 2.0, v0.11.4) plugin HTTP routes via local DSH Web origin:
+//   `/plugins/dsh-image-gen/test`, `subscription-status`, `subscription-login`, `studio` (120s timeout),
+//   authenticated via `LocalAgentHost.shared.rpc()?.request("web.ui.info")` loopback cookie exchange.
+// - ComfyUI workflow execution and subscription loopback OAuth (ChatGPT 1455, Grok 56121, Google 51121)
+//   are handled entirely by the `dsh-image-gen` plugin — no duplicate Swift ComfyUI/OAuth reimplementation.
 
 import Foundation
 import Combine
 
-/// Supported image-generation providers (ported from Fish Pocket's `ImageGenProvider`).
+/// Supported image-generation providers served by the `dsh-image-gen` plugin
+/// (ported from Fish Pocket's `ImageGenProvider`).
 public enum ImageGenProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case google
     case openai
     case openaiCompat = "openai-compat"
     case seedream
     case dashscope
-    case zhipu
-    case google
     case xai
+    case zhipu
     case comfyui
     case chatgptSub = "chatgpt-sub"
     case grokSub = "grok-sub"
@@ -44,13 +45,13 @@ public enum ImageGenProvider: String, CaseIterable, Identifiable, Codable, Senda
 
     public var title: String {
         switch self {
+        case .google: return "Google Gemini"
         case .openai: return "OpenAI"
         case .openaiCompat: return "OpenAI 兼容（中转站）"
         case .seedream: return "即梦 Seedream"
         case .dashscope: return "通义 DashScope"
-        case .zhipu: return "智谱 GLM"
-        case .google: return "Google Gemini"
         case .xai: return "Grok Imagine"
+        case .zhipu: return "智谱 GLM"
         case .comfyui: return "本地 ComfyUI"
         case .chatgptSub: return "ChatGPT 订阅"
         case .grokSub: return "Grok 订阅"
@@ -58,32 +59,42 @@ public enum ImageGenProvider: String, CaseIterable, Identifiable, Codable, Senda
         }
     }
 
-    public static let keyed: [ImageGenProvider] = [.openai, .openaiCompat, .seedream, .dashscope, .zhipu, .google, .xai]
+    public static let keyed: [ImageGenProvider] = [.google, .openai, .openaiCompat, .seedream, .dashscope, .xai, .zhipu]
     public static let subscriptions: [ImageGenProvider] = [.chatgptSub, .grokSub, .googleSub]
 
-    /// Keychain account reference for API key storage (never stored in UserDefaults or code).
+    /// Fixed loopback callback ports documented by `dsh-image-gen` v0.11.4 & Fish Pocket AGENTS.md.
+    public var subscriptionLoopbackPort: Int? {
+        switch self {
+        case .chatgptSub: return 1455
+        case .grokSub: return 56121
+        case .googleSub: return 51121
+        default: return nil
+        }
+    }
+
+    /// Keychain account reference for API key storage (`CLOUD_CREDENTIAL_REFS` in `dsh-image-gen`).
     public var credentialAccount: String? {
         switch self {
+        case .google: return "imagegen:GEMINI_API_KEY"
         case .openai: return "imagegen:OPENAI_API_KEY"
         case .openaiCompat: return "imagegen:OPENAI_COMPAT_API_KEY"
         case .seedream: return "imagegen:ARK_API_KEY"
         case .dashscope: return "imagegen:DASHSCOPE_API_KEY"
-        case .zhipu: return "imagegen:ZHIPUAI_API_KEY"
-        case .google: return "imagegen:GEMINI_API_KEY"
         case .xai: return "imagegen:XAI_API_KEY"
+        case .zhipu: return "imagegen:ZHIPUAI_API_KEY"
         default: return nil
         }
     }
 
     public var defaultBaseURL: String {
         switch self {
+        case .google: return "https://generativelanguage.googleapis.com/v1beta"
         case .openai: return "https://api.openai.com/v1"
         case .openaiCompat: return ""
         case .seedream: return "https://ark.cn-beijing.volces.com/api/v3"
-        case .dashscope: return "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        case .zhipu: return "https://open.bigmodel.cn/api/paas/v4"
-        case .google: return "https://generativelanguage.googleapis.com/v1beta"
+        case .dashscope: return "https://dashscope.aliyuncs.com/api/v1"
         case .xai: return "https://api.x.ai/v1"
+        case .zhipu: return "https://open.bigmodel.cn/api/paas/v4"
         case .comfyui: return "http://127.0.0.1:8188"
         case .chatgptSub: return "https://chatgpt.com"
         case .grokSub: return "https://grok.com"
@@ -93,46 +104,128 @@ public enum ImageGenProvider: String, CaseIterable, Identifiable, Codable, Senda
 
     public var defaultModel: String {
         switch self {
+        case .google: return "gemini-3.1-flash-image-preview"
         case .openai: return "gpt-image-1"
-        case .openaiCompat: return "gpt-image-1"
+        case .openaiCompat: return ""
         case .seedream: return "doubao-seedream-3-0-t2i-250415"
         case .dashscope: return "wanx2.1-t2i-turbo"
-        case .zhipu: return "cogview-4"
-        case .google: return "imagen-3.0-generate-002"
         case .xai: return "grok-2-image"
+        case .zhipu: return "cogview-4"
         case .comfyui: return "default-workflow"
-        case .chatgptSub, .grokSub, .googleSub: return "subscription-default"
+        case .chatgptSub: return "gpt-image-2.6-flare"
+        case .grokSub: return "grok-imagine-image-2.0"
+        case .googleSub: return "gemini-3.1-flash-image"
         }
     }
 
     public var consoleURL: URL? {
         switch self {
+        case .google: return URL(string: "https://aistudio.google.com/apikey")
         case .openai: return URL(string: "https://platform.openai.com/api-keys")
         case .seedream: return URL(string: "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey")
         case .dashscope: return URL(string: "https://bailian.console.aliyun.com/")
-        case .zhipu: return URL(string: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys")
-        case .google: return URL(string: "https://aistudio.google.com/apikey")
         case .xai: return URL(string: "https://console.x.ai/team/default/api-keys")
-        case .chatgptSub: return URL(string: "https://chatgpt.com")
-        case .grokSub: return URL(string: "https://grok.com")
-        case .googleSub: return URL(string: "https://gemini.google.com")
+        case .zhipu: return URL(string: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys")
         default: return nil
         }
     }
 
-    /// Whether this provider supports direct image-edit requests (used by F4 MarkupCanvas).
-    public var supportsImageEdit: Bool {
+    /// Settings field names matching `dsh-image-gen`'s `image-gen` settings namespace.
+    public var modelField: String? {
         switch self {
-        case .openai, .openaiCompat: return true
-        default: return false
+        case .google: return "googleModel"
+        case .openai: return "openaiModel"
+        case .openaiCompat: return "openaiCompatModel"
+        case .seedream: return "seedreamModel"
+        case .dashscope: return "dashscopeModel"
+        case .xai: return "xaiModel"
+        case .zhipu: return "zhipuModel"
+        default: return nil
+        }
+    }
+
+    public var urlField: String? {
+        switch self {
+        case .google: return "googleEndpoint"
+        case .openai: return "openaiBaseURL"
+        case .openaiCompat: return "openaiCompatBaseURL"
+        case .seedream: return "seedreamBaseURL"
+        case .dashscope: return "dashscopeEndpoint"
+        case .xai: return "xaiBaseURL"
+        case .zhipu: return "zhipuBaseURL"
+        case .comfyui: return "comfyuiBaseURL"
+        default: return nil
         }
     }
 }
 
-public enum ImageGenSubscriptionState: Equatable, Sendable {
-    case notSignedIn
-    case awaitingOnDeviceWebLogin(loginURL: URL)
-    case signedIn(label: String)
+/// One ComfyUI workflow: an API Format JSON with `{{prompt}}` (or legacy `%prompt%`) in some node's inputs
+/// (ported from `fish-pocket/app/ImageGen.swift:256-292`).
+public struct ImageGenWorkflow: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var json: String
+    public var presetPrompt: String
+
+    public init(id: UUID = UUID(), name: String, json: String, presetPrompt: String = "") {
+        self.id = id
+        self.name = name
+        self.json = json
+        self.presetPrompt = presetPrompt
+    }
+
+    public static let maxBytes = 5 * 1024 * 1024
+
+    /// Pre-save check matching `dsh-image-gen`'s `validateComfyUIWorkflowJson`:
+    /// at most 5 MB, non-empty JSON object, and `{{prompt}}` (or `%prompt%`) in some node's inputs.
+    public static func problem(_ json: String) -> String? {
+        if json.utf8.count > maxBytes {
+            return "工作流文件不能超过 5 MB。"
+        }
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              !object.isEmpty else {
+            return "工作流不是有效的 ComfyUI API Format JSON。"
+        }
+        func mentionsPrompt(_ value: Any) -> Bool {
+            if let text = value as? String {
+                return text.contains("{{prompt}}") || text.contains("%prompt%")
+            }
+            if let list = value as? [Any] { return list.contains(where: mentionsPrompt) }
+            if let map = value as? [String: Any] { return map.values.contains(where: mentionsPrompt) }
+            return false
+        }
+        let prompted = object.values.contains { node in
+            ((node as? [String: Any])?["inputs"]).map(mentionsPrompt) ?? false
+        }
+        return prompted ? nil : "工作流的文本输入里没有 {{prompt}}，请在提示词输入里写上它再导出。"
+    }
+}
+
+/// A subscription account's state as reported by `/plugins/dsh-image-gen/subscription-status`
+/// (ported from `fish-pocket/app/ImageGen.swift:295-299`).
+public struct ImageGenAccount: Equatable, Sendable {
+    public enum State: Equatable, Sendable {
+        case signedIn
+        case signedOut
+        case unknown
+    }
+
+    public var state: State
+    public var email: String?
+
+    public init(state: State = .unknown, email: String? = nil) {
+        self.state = state
+        self.email = email
+    }
+}
+
+/// Result of `/plugins/dsh-image-gen/test` (test connection or fetch models)
+/// (ported from `fish-pocket/app/ImageGen.swift:302-306`).
+public enum ImageGenProbe: Equatable, Sendable {
+    case ok
+    case models([String])
+    case failed(String)
 }
 
 public struct ImageGenProviderConfig: Codable, Equatable, Sendable {
@@ -145,89 +238,108 @@ public struct ImageGenProviderConfig: Codable, Equatable, Sendable {
     }
 }
 
-public enum ImageGenError: LocalizedError {
-    case missingAPIKey(ImageGenProvider)
-    case invalidEndpoint(String)
-    case subscriptionRequiresDeviceLogin(ImageGenProvider, URL?)
-    case editUnsupported(ImageGenProvider)
-    case httpFailure(Int, String)
-    case emptyImageResponse
+public enum ImageGenPluginError: LocalizedError {
+    case runtimeNotReady
+    case webWorkbenchUnavailable
+    case routeFailed(String)
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey(let p):
-            return "\(p.title) 尚未配置 API Key（请前往 设置 → 智能体生图 填写，密钥存于系统 Keychain）。"
-        case .invalidEndpoint(let url):
-            return "生图服务地址无效：\(url)"
-        case .subscriptionRequiresDeviceLogin(let p, _):
-            return "\(p.title) 需要在真机上通过系统网页登录本人账号完成会话授权（不存储或编造任何账号凭证）。"
-        case .editUnsupported(let p):
-            return "\(p.title) 暂未接入原生改图接口；已标注图片将随对话附件发送给多模态模型，或切换为 OpenAI / OpenAI 兼容端点执行改图。"
-        case .httpFailure(let code, let body):
-            return "生图请求失败（HTTP \(code)）：\(String(body.prefix(180)))"
-        case .emptyImageResponse:
-            return "生图接口返回成功但未解析到图片数据。"
+        case .runtimeNotReady:
+            return "DSH 运行时尚未就绪，请稍候重试。"
+        case .webWorkbenchUnavailable:
+            return "DSH 本地 Web 服务未启动，无法访问 dsh-image-gen 插件路由。"
+        case .routeFailed(let message):
+            return message
         }
     }
 }
 
-/// Manages DS-Bot image generation provider configuration, Keychain API keys, and HTTP generation/editing.
+/// App-side bridge to the embedded `dsh-image-gen@0.11.4` plugin
+/// (ported from Fish Pocket's `ImageGenModel` in `fish-pocket/app/ImageGen.swift:309-435`).
 @MainActor
 public final class ImageGenStore: ObservableObject {
     public static let shared = ImageGenStore()
+    public static let namespace = "image-gen"
+    public static let routesPrefix = "plugins/dsh-image-gen"
 
     @Published public var defaultProvider: ImageGenProvider {
-        didSet { persistConfig() }
+        didSet { persistLocalMirror() }
     }
     @Published public var configs: [ImageGenProvider: ImageGenProviderConfig] {
-        didSet { persistConfig() }
+        didSet { persistLocalMirror() }
+    }
+    @Published public var googleNative: Bool {
+        didSet { persistLocalMirror() }
+    }
+    @Published public var comfyuiWorkflows: [ImageGenWorkflow] {
+        didSet { persistLocalMirror() }
+    }
+    @Published public var comfyuiActiveWorkflow: String {
+        didSet { persistLocalMirror() }
+    }
+    @Published public var comfyuiTimeoutSeconds: Int {
+        didSet { persistLocalMirror() }
     }
     @Published public var hasStoredKey: [ImageGenProvider: Bool] = [:]
-    @Published public var subscriptionStates: [ImageGenProvider: ImageGenSubscriptionState] = [:]
-    @Published public var lastStatusMessage: String?
-
-    /// Fish Pocket's `googleNative` protocol switch, ported back (review G1): true (default) routes
-    /// Google through Google's own native APIs (Imagen `:predict` / Gemini `generateContent`);
-    /// false routes it through the OpenAI-compatible `/images/generations` path, which requires
-    /// the user to enter a relay address (Google has no such endpoint on its own base URL).
-    @Published public var googleNative: Bool {
-        didSet { defaults.set(googleNative, forKey: googleNativeKey) }
-    }
+    @Published public var accounts: [ImageGenProvider: ImageGenAccount] = [:]
+    @Published public var pendingSignIns: [ImageGenProvider: Date] = [:]
+    @Published public var studioModels: [ImageGenProvider: String] = [:]
 
     private let defaults: UserDefaults
     private let keychain: KeychainBridge
-    private let configKey = "dsbot.imagegen.config.v1"
-    private let googleNativeKey = "dsbot.imagegen.googleNative.v1"
+    private let configKey = "dsbot.imagegen.plugin.mirror.v1"
 
-    private struct StoredEnvelope: Codable {
+    private var cachedOrigin: URL?
+    private var cachedCookieHeader: String?
+    private var cachedRuntimeGeneration: Int = -1
+
+    private struct StoredMirror: Codable {
         var defaultProvider: ImageGenProvider
         var configs: [String: ImageGenProviderConfig]
+        var googleNative: Bool?
+        var comfyuiWorkflows: [ImageGenWorkflow]?
+        var comfyuiActiveWorkflow: String?
+        var comfyuiTimeoutSeconds: Int?
     }
 
     public init(defaults: UserDefaults = .standard, keychain: KeychainBridge = KeychainBridge()) {
         self.defaults = defaults
         self.keychain = keychain
-        self.googleNative = defaults.object(forKey: googleNativeKey) as? Bool ?? true
 
         var initialConfigs: [ImageGenProvider: ImageGenProviderConfig] = [:]
         for p in ImageGenProvider.allCases {
             initialConfigs[p] = ImageGenProviderConfig(baseURL: p.defaultBaseURL, model: p.defaultModel)
         }
         var initialDefault: ImageGenProvider = .openai
+        var initialGoogleNative = true
+        var initialWorkflows: [ImageGenWorkflow] = []
+        var initialActive = ""
+        var initialTimeout = 300
 
         if let data = defaults.data(forKey: configKey),
-           let env = try? JSONDecoder().decode(StoredEnvelope.self, from: data) {
+           let env = try? JSONDecoder().decode(StoredMirror.self, from: data) {
             initialDefault = env.defaultProvider
             for (raw, cfg) in env.configs {
                 if let p = ImageGenProvider(rawValue: raw) {
                     initialConfigs[p] = cfg
                 }
             }
+            if let gn = env.googleNative { initialGoogleNative = gn }
+            if let wfs = env.comfyuiWorkflows { initialWorkflows = wfs }
+            if let act = env.comfyuiActiveWorkflow { initialActive = act }
+            if let sec = env.comfyuiTimeoutSeconds { initialTimeout = min(3600, max(1, sec)) }
         }
+
         self.defaultProvider = initialDefault
         self.configs = initialConfigs
+        self.googleNative = initialGoogleNative
+        self.comfyuiWorkflows = initialWorkflows
+        self.comfyuiActiveWorkflow = initialActive.isEmpty ? (initialWorkflows.first?.name ?? "") : initialActive
+        self.comfyuiTimeoutSeconds = initialTimeout
+
         for sub in ImageGenProvider.subscriptions {
-            self.subscriptionStates[sub] = .notSignedIn
+            self.accounts[sub] = ImageGenAccount(state: .unknown)
         }
     }
 
@@ -241,6 +353,39 @@ public final class ImageGenStore: ObservableObject {
             model: model.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
+
+    public var activeComfyUIWorkflow: ImageGenWorkflow? {
+        comfyuiWorkflows.first(where: { $0.name == comfyuiActiveWorkflow }) ?? comfyuiWorkflows.first
+    }
+
+    public func saveComfyUISettings(
+        baseURL: String,
+        workflows: [ImageGenWorkflow],
+        activeName: String,
+        timeoutSeconds: Int
+    ) -> String? {
+        let cleaned = workflows.map {
+            ImageGenWorkflow(
+                id: $0.id,
+                name: $0.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                json: $0.json,
+                presetPrompt: $0.presetPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        if cleaned.contains(where: { $0.name.isEmpty }) { return "工作流名称不能为空。" }
+        if Set(cleaned.map(\.name)).count != cleaned.count { return "工作流名称不能重复。" }
+        if let problem = cleaned.lazy.compactMap({ ImageGenWorkflow.problem($0.json) }).first { return problem }
+        guard (1...3600).contains(timeoutSeconds) else { return "超时要在 1 到 3600 秒之间。" }
+
+        let resolvedActive = cleaned.first(where: { $0.name == activeName })?.name ?? cleaned.first?.name ?? ""
+        updateConfig(for: .comfyui, baseURL: baseURL, model: resolvedActive.isEmpty ? "default-workflow" : resolvedActive)
+        comfyuiWorkflows = cleaned
+        comfyuiActiveWorkflow = resolvedActive
+        comfyuiTimeoutSeconds = timeoutSeconds
+        return nil
+    }
+
+    // MARK: - Keychain API Keys
 
     public func refreshKeyStates() async {
         for provider in ImageGenProvider.keyed {
@@ -266,256 +411,207 @@ public final class ImageGenStore: ObservableObject {
         }
     }
 
-    public func loadAPIKey(for provider: ImageGenProvider) async throws -> String {
-        guard let account = provider.credentialAccount else {
-            throw ImageGenError.missingAPIKey(provider)
+    // MARK: - Plugin HTTP Routes (`/plugins/dsh-image-gen/<path>`)
+
+    /// Resolves local DSH Web origin & exchanges the loopback token cookie via `web.ui.info`
+    /// (same verified protocol as `DSHWebUIView.swift:423-452`).
+    private func resolvePluginSession() async throws -> (origin: URL, cookieHeader: String?) {
+        let host = LocalAgentHost.shared
+        let gen = host.runtimeGeneration
+        if let origin = cachedOrigin, cachedRuntimeGeneration == gen {
+            return (origin, cachedCookieHeader)
         }
-        let res = try await keychain.getSecret(account: account, requireBiometrics: false)
-        guard let key = res["value"] as? String, !key.isEmpty else {
-            throw ImageGenError.missingAPIKey(provider)
+        guard let rpc = host.rpc() else {
+            throw ImageGenPluginError.runtimeNotReady
         }
-        return key
+        let info = try await rpc.request("web.ui.info", timeoutSeconds: 15)
+        guard info["ready"] as? Bool == true,
+              let raw = info["url"] as? String,
+              let entryURL = URL(string: raw),
+              let port = info["port"] as? Int, port > 0,
+              entryURL.scheme == "http",
+              entryURL.host == "127.0.0.1" else {
+            throw ImageGenPluginError.webWorkbenchUnavailable
+        }
+        let cleanBase = (info["baseUrl"] as? String).flatMap(URL.init(string:))
+            ?? URL(string: "http://127.0.0.1:\(port)/")!
+
+        // Exchange entry token URL for loopback HttpOnly session cookie
+        var cookieHeader: String?
+        let config = URLSessionConfiguration.ephemeral
+        let storage = HTTPCookieStorage()
+        config.httpCookieStorage = storage
+        let session = URLSession(configuration: config)
+        var exchangeReq = URLRequest(url: entryURL)
+        exchangeReq.timeoutInterval = 15
+        _ = try? await session.data(for: exchangeReq)
+        if let cookies = storage.cookies(for: cleanBase), !cookies.isEmpty {
+            cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        }
+        cachedOrigin = cleanBase
+        cachedCookieHeader = cookieHeader
+        cachedRuntimeGeneration = gen
+        return (cleanBase, cookieHeader)
     }
 
-    /// Initiates interactive on-device login handoff for subscription providers (never fabricates tokens).
-    public func beginSubscriptionSignIn(for provider: ImageGenProvider) -> URL? {
-        guard provider.kind == .subscription, let url = provider.consoleURL else { return nil }
-        subscriptionStates[provider] = .awaitingOnDeviceWebLogin(loginURL: url)
+    /// Calls `client.origin + "/plugins/dsh-image-gen/<path>"` with 120s timeout
+    /// (ported from `fish-pocket/app/ImageGen.swift:328-339`).
+    public func route(
+        _ path: String,
+        method: String = "POST",
+        body: [String: Any]? = nil
+    ) async throws -> ([String: Any], Int) {
+        let (origin, cookieHeader) = try await resolvePluginSession()
+        let url = origin.appendingPathComponent("\(Self.routesPrefix)/\(path)")
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let cookieHeader, !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 {
+            cachedOrigin = nil
+            cachedCookieHeader = nil
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return (json, status)
+    }
+
+    /// 测试连接 (`POST /plugins/dsh-image-gen/test`).
+    public func test(_ provider: ImageGenProvider, channel: String? = nil) async -> ImageGenProbe {
+        var body: [String: Any] = ["provider": provider.rawValue]
+        if let channel { body["channel"] = channel }
+        do {
+            let (value, status) = try await route("test", body: body)
+            guard (200..<300).contains(status) else { return .failed("HTTP \(status)") }
+            return (value["ok"] as? Bool) == true ? .ok : .failed(Self.reason(value))
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// 拉取模型 (`POST /plugins/dsh-image-gen/test` with `action: "models"`).
+    public func models(_ provider: ImageGenProvider, channel: String? = nil) async -> ImageGenProbe {
+        var body: [String: Any] = ["provider": provider.rawValue, "action": "models"]
+        if let channel { body["channel"] = channel }
+        do {
+            let (value, status) = try await route("test", body: body)
+            guard (200..<300).contains(status) else { return .failed("HTTP \(status)") }
+            guard (value["ok"] as? Bool) == true else { return .failed(Self.reason(value)) }
+            let list = (value["models"] as? [String]) ?? []
+            return .models(list)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private static func reason(_ value: [String: Any]) -> String {
+        switch value["reason"] as? String {
+        case "missing-key": return "还没有填写 API Key"
+        case "unauthorized": return "Key 无效或没有权限"
+        default:
+            let message = value["message"] as? String ?? ""
+            if message == "Base URL is not configured" {
+                return "没有读到已保存的接口地址，请保存后再试。"
+            }
+            return message.isEmpty ? "连接失败" : "连接失败：\(message)"
+        }
+    }
+
+    /// Queries `/plugins/dsh-image-gen/subscription-status` for all subscription accounts.
+    public func refreshAccounts() async {
+        guard let (value, status) = try? await route("subscription-status"),
+              (200..<300).contains(status),
+              let statuses = value["statuses"] as? [String: Any] else { return }
+        var next: [ImageGenProvider: ImageGenAccount] = [:]
+        for provider in ImageGenProvider.subscriptions {
+            let row = statuses[provider.rawValue] as? [String: Any]
+            switch row?["state"] as? String {
+            case "logged-in":
+                next[provider] = ImageGenAccount(state: .signedIn, email: row?["email"] as? String)
+            case "logged-out":
+                next[provider] = ImageGenAccount(state: .signedOut)
+            default:
+                next[provider] = ImageGenAccount(state: .unknown)
+            }
+        }
+        accounts = next
+        for (provider, started) in pendingSignIns where next[provider]?.state == .signedIn || Date().timeIntervalSince(started) > 630 {
+            pendingSignIns[provider] = nil
+        }
+    }
+
+    /// Starts subscription OAuth sign-in via `/plugins/dsh-image-gen/subscription-login`.
+    /// The plugin opens its fixed loopback listener (ChatGPT 1455 / Grok 56121 / Google 51121) and returns the authorize URL.
+    public func signIn(_ provider: ImageGenProvider) async throws -> URL {
+        let (value, status) = try await route("subscription-login", body: ["provider": provider.rawValue])
+        guard (200..<300).contains(status),
+              (value["ok"] as? Bool) == true,
+              let urlStr = value["url"] as? String,
+              let url = URL(string: urlStr) else {
+            let errObj = value["error"] as? [String: Any]
+            let message = (value["error"] as? String) ?? (errObj?["message"] as? String) ?? "HTTP \(status)"
+            throw ImageGenPluginError.routeFailed(message)
+        }
+        pendingSignIns[provider] = Date()
         return url
     }
 
-    /// Tests connectivity to a local ComfyUI server (`/system_stats`).
-    public func testComfyUIConnection() async -> Result<String, Error> {
-        let base = config(for: .comfyui).baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/system_stats") else {
-            return .failure(ImageGenError.invalidEndpoint(base))
+    public func signOut(_ provider: ImageGenProvider) async throws {
+        let (_, status) = try await route("subscription-login", body: ["provider": provider.rawValue, "action": "logout"])
+        guard (200..<300).contains(status) else {
+            throw ImageGenPluginError.routeFailed("退出登录失败（HTTP \(status)）")
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 8
-        do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                return .success("已连接本地 ComfyUI（HTTP \(http.statusCode)）")
-            }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            return .failure(ImageGenError.httpFailure(code, "ComfyUI 未就绪"))
-        } catch {
-            return .failure(error)
+        pendingSignIns[provider] = nil
+        await refreshAccounts()
+    }
+
+    /// Polls every 2 seconds while a sign-in Safari sheet is open (ported from `fish-pocket/app/ImageGen.swift:419-424`).
+    public func followSignIns() async {
+        while !pendingSignIns.isEmpty, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await refreshAccounts()
         }
     }
 
-    /// Generates an image using OpenAI-compatible `/images/generations` (covers OpenAI, OpenAI-compat, Seedream, DashScope compat, Zhipu GLM).
-    /// Google is the exception: with `googleNative` on it goes through Google's native APIs (see
-    /// `generateGoogleNativeImage`); with it off the user must supply an OpenAI-compatible relay address.
-    public func generateImage(
-        prompt: String,
-        provider: ImageGenProvider? = nil,
-        size: String = "1024x1024"
-    ) async throws -> Data {
-        let target = provider ?? defaultProvider
-        if target.kind == .subscription {
-            throw ImageGenError.subscriptionRequiresDeviceLogin(target, target.consoleURL)
-        }
-        if target == .comfyui {
-            throw ImageGenError.invalidEndpoint("ComfyUI 生图尚未实现：本轮仅支持地址保存与 /system_stats 连通性测试，工作流 JSON 导入与 /prompt 提交下一轮再做。")
-        }
-        let apiKey = try await loadAPIKey(for: target)
-        let cfg = config(for: target)
-        let base = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if target == .google && googleNative {
-            return try await generateGoogleNativeImage(
-                prompt: prompt,
-                model: cfg.model.isEmpty ? target.defaultModel : cfg.model,
-                baseURL: base,
-                apiKey: apiKey,
-                size: size
-            )
-        }
-        if target == .google && base == ImageGenProvider.google.defaultBaseURL {
-            throw ImageGenError.invalidEndpoint("Google 原生协议已关闭：请把 Google 地址改为 OpenAI 兼容反代地址，或在 设置 → 智能体生图 重新打开“使用 Google 原生协议”。")
-        }
-        guard !base.isEmpty, let endpoint = URL(string: "\(base)/images/generations") else {
-            throw ImageGenError.invalidEndpoint(cfg.baseURL)
-        }
-
-        var req = URLRequest(url: endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 90
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let body: [String: Any] = [
-            "model": cfg.model.isEmpty ? target.defaultModel : cfg.model,
-            "prompt": prompt,
-            "size": size,
-            "response_format": "b64_json",
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        guard (200...299).contains(code) else {
-            throw ImageGenError.httpFailure(code, String(data: data, encoding: .utf8) ?? "")
-        }
-        return try await decodeImagePayload(from: data)
-    }
-
-    /// Google native image generation (Fish Pocket's `googleNative` protocol switch, ported back —
-    /// the first port dropped it and sent Google down the OpenAI-compatible path, which Google
-    /// does not offer, so every Google request 404'd). Imagen models use `:predict` (response:
-    /// `predictions[].bytesBase64Encoded`); Gemini image models use `generateContent` with
-    /// `responseModalities: [TEXT, IMAGE]` (response: `candidates[].content.parts[].inlineData.data`).
-    /// Both authenticate with `x-goog-api-key`, never Bearer.
-    private func generateGoogleNativeImage(prompt: String, model: String, baseURL: String, apiKey: String, size: String) async throws -> Data {
-        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !base.isEmpty else { throw ImageGenError.invalidEndpoint(baseURL) }
-        if model.hasPrefix("imagen-") {
-            guard let endpoint = URL(string: "\(base)/models/\(model):predict") else {
-                throw ImageGenError.invalidEndpoint(baseURL)
-            }
-            var req = URLRequest(url: endpoint)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 90
-            req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let body: [String: Any] = [
-                "instances": [["prompt": prompt]],
-                "parameters": ["sampleCount": 1, "aspectRatio": aspectRatio(for: size)],
-            ]
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            guard (200...299).contains(code) else {
-                throw ImageGenError.httpFailure(code, String(data: data, encoding: .utf8) ?? "")
-            }
-            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let predictions = obj["predictions"] as? [[String: Any]],
-                  let first = predictions.first,
-                  let b64 = first["bytesBase64Encoded"] as? String,
-                  let decoded = Data(base64Encoded: b64) else {
-                throw ImageGenError.emptyImageResponse
-            }
-            return decoded
-        }
-        guard let endpoint = URL(string: "\(base)/models/\(model):generateContent") else {
-            throw ImageGenError.invalidEndpoint(baseURL)
-        }
-        var req = URLRequest(url: endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 90
-        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "contents": [["parts": [["text": prompt]]]],
-            "generationConfig": ["responseModalities": ["TEXT", "IMAGE"]],
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        guard (200...299).contains(code) else {
-            throw ImageGenError.httpFailure(code, String(data: data, encoding: .utf8) ?? "")
-        }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = obj["candidates"] as? [[String: Any]] else {
-            throw ImageGenError.emptyImageResponse
-        }
-        for candidate in candidates {
-            guard let content = candidate["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]] else { continue }
-            for part in parts {
-                if let inline = part["inlineData"] as? [String: Any],
-                   let b64 = inline["data"] as? String,
-                   let decoded = Data(base64Encoded: b64) {
-                    return decoded
-                }
+    /// Queries `GET /plugins/dsh-image-gen/studio` for each provider's active model.
+    public func refreshStudio() async {
+        guard let (value, status) = try? await route("studio", method: "GET"),
+              (200..<300).contains(status),
+              let providers = value["providers"] as? [[String: Any]] else { return }
+        var models: [ImageGenProvider: String] = [:]
+        for row in providers {
+            if let raw = row["provider"] as? String,
+               let provider = ImageGenProvider(rawValue: raw),
+               let model = row["model"] as? String, !model.isEmpty {
+                models[provider] = model
             }
         }
-        throw ImageGenError.emptyImageResponse
+        studioModels = models
     }
 
-    private func aspectRatio(for size: String) -> String {
-        switch size {
-        case "1024x1024", "1536x1536": return "1:1"
-        case "1024x1792", "768x1408", "768x1366": return "9:16"
-        case "1792x1024", "1408x768": return "16:9"
-        case "1024x1536", "1024x1408": return "3:4"
-        case "1536x1024", "1408x1024": return "4:3"
-        default: return "1:1"
-        }
+    public func subscriptionModel(_ provider: ImageGenProvider) -> String? {
+        studioModels[provider] ?? provider.defaultModel
     }
 
-    /// Edits an annotated image (F4 → F5) via OpenAI / OpenAI-compatible `/images/edits` multipart endpoint.
-    public func editImage(
-        pngData: Data,
-        prompt: String,
-        provider: ImageGenProvider? = nil
-    ) async throws -> Data {
-        let target = provider ?? defaultProvider
-        if target.kind == .subscription {
-            throw ImageGenError.subscriptionRequiresDeviceLogin(target, target.consoleURL)
-        }
-        guard target.supportsImageEdit else {
-            throw ImageGenError.editUnsupported(target)
-        }
-        let apiKey = try await loadAPIKey(for: target)
-        let cfg = config(for: target)
-        let base = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !base.isEmpty, let endpoint = URL(string: "\(base)/images/edits") else {
-            throw ImageGenError.invalidEndpoint(cfg.baseURL)
-        }
-
-        let boundary = "DSBotBoundary-\(UUID().uuidString)"
-        var req = URLRequest(url: endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 120
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
-        var payload = Data()
-        func appendField(_ name: String, _ value: String) {
-            payload.append(Data("--\(boundary)\r\n".utf8))
-            payload.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
-            payload.append(Data("\(value)\r\n".utf8))
-        }
-        appendField("model", cfg.model.isEmpty ? target.defaultModel : cfg.model)
-        appendField("prompt", prompt)
-        payload.append(Data("--\(boundary)\r\n".utf8))
-        payload.append(Data("Content-Disposition: form-data; name=\"image\"; filename=\"marked.png\"\r\n".utf8))
-        payload.append(Data("Content-Type: image/png\r\n\r\n".utf8))
-        payload.append(pngData)
-        payload.append(Data("\r\n--\(boundary)--\r\n".utf8))
-        req.httpBody = payload
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        guard (200...299).contains(code) else {
-            throw ImageGenError.httpFailure(code, String(data: data, encoding: .utf8) ?? "")
-        }
-        return try await decodeImagePayload(from: data)
-    }
-
-    private func decodeImagePayload(from data: Data) async throws -> Data {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj["data"] as? [[String: Any]],
-              let first = list.first else {
-            throw ImageGenError.emptyImageResponse
-        }
-        if let b64 = first["b64_json"] as? String, let decoded = Data(base64Encoded: b64) {
-            return decoded
-        }
-        if let urlStr = first["url"] as? String, let url = URL(string: urlStr) {
-            let (imgData, _) = try await URLSession.shared.data(from: url)
-            if !imgData.isEmpty { return imgData }
-        }
-        throw ImageGenError.emptyImageResponse
-    }
-
-    private func persistConfig() {
+    private func persistLocalMirror() {
         var rawConfigs: [String: ImageGenProviderConfig] = [:]
-        for (k, v) in configs {
-            rawConfigs[k.rawValue] = v
-        }
-        let env = StoredEnvelope(defaultProvider: defaultProvider, configs: rawConfigs)
+        for (k, v) in configs { rawConfigs[k.rawValue] = v }
+        let env = StoredMirror(
+            defaultProvider: defaultProvider,
+            configs: rawConfigs,
+            googleNative: googleNative,
+            comfyuiWorkflows: comfyuiWorkflows,
+            comfyuiActiveWorkflow: comfyuiActiveWorkflow,
+            comfyuiTimeoutSeconds: comfyuiTimeoutSeconds
+        )
         if let data = try? JSONEncoder().encode(env) {
             defaults.set(data, forKey: configKey)
         }

@@ -15,6 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createGunzip } from 'node:zlib'
 import semver from 'semver'
+import { pinFor, pinRefusal } from './ios-host-package/pins.mjs'
 import {
   createRuntimeResolution,
   loadProfileDirectory,
@@ -1439,6 +1440,8 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
   async function installFromNpm(name, version, sourceId) {
     validatePackageName(name)
     if (semver.valid(version) !== version) throw new Error('只能安装索引固定列出的具体版本')
+    const npmPin = pinFor(`${name}@${version}`)
+    if (npmPin?.refused) throw new Error(pinRefusal(npmPin))
     const sources = await readSources()
     const source = sources.find((item) => item.id === sourceId)
     if (!source || source.enabled !== true) throw new Error('插件索引源尚未启用')
@@ -1600,6 +1603,8 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
   }
 
   async function installFromGithub(rawSpec) {
+    const ghPin = pinFor(rawSpec)
+    if (ghPin?.refused) throw new Error(pinRefusal(ghPin))
     const { owner, repo, ref } = parseGithubSpec(rawSpec)
     let targetRef = ref
     if (!targetRef) {
@@ -1759,6 +1764,8 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
   }
 
   async function installLocalPath(resolved) {
+    const localPin = pinFor(resolved)
+    if (localPin?.refused) throw new Error(pinRefusal(localPin))
     const info = await lstat(resolved)
     if (info.isFile()) {
       const lower = resolved.toLowerCase()

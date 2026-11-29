@@ -11,6 +11,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { runV4Profile } from './v4-profile-boot.mjs'
 import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs'
 import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
+import { enableBuiltins } from './ios-host-package/builtins.mjs'
 import {
   cancelAllIOSPythonExecutions,
   cancelIOSPythonExecution,
@@ -1269,10 +1270,28 @@ async function boot() {
   const safeMode = workerData?.safeMode === true
   const compatibilityPatch = await preparePurgeSafeIOSOverlay(!safeMode)
   const userConfigPatch = prepareUserPluginConfigsOverlay(!safeMode)
-  const manifest = readProfileManifest('dsh', PROFILE_DIR)
+  let manifest = readProfileManifest('dsh', PROFILE_DIR)
   const currentBundles = manifest.dsh?.profile?.bundles ?? []
   const bundles = [PROFILE_BUNDLE, ...currentBundles.filter((name) => name !== PROFILE_BUNDLE)]
   if (bundles.join('\n') !== currentBundles.join('\n')) writeProfileBundles(PROFILE_DIR, manifest, bundles)
+  if (!safeMode) {
+    // Auto-enable pinned builtins (e.g. dsh-image-gen@0.11.4, ds-bot@0.3.8) ONCE on first boot (tracked in builtins.json);
+    // if the user disables a builtin later in Plugin Manager, it stays disabled on all future boots.
+    await enableBuiltins({
+      setBundleEnabled: async (name, enabled) => {
+        if (!enabled) return
+        const resolvedInstalled = existsSync(join(INSTALL_ANCHOR, 'node_modules', name, 'package.json'))
+          || existsSync(join(PROFILE_DIR, 'node_modules', name, 'package.json'))
+        if (!resolvedInstalled) throw new Error(`builtin package ${name} not installed in runtime node_modules`)
+        const latest = readProfileManifest('dsh', PROFILE_DIR)
+        const existing = latest.dsh?.profile?.bundles ?? []
+        if (!existing.includes(name)) {
+          writeProfileBundles(PROFILE_DIR, latest, [...existing, name])
+        }
+      },
+    }, PROFILE_DIR)
+    manifest = readProfileManifest('dsh', PROFILE_DIR)
+  }
   const profile = loadProfileDirectory('dsh', PROFILE_DIR, INSTALL_ANCHOR, { userLayer: !safeMode })
   if (safeMode) profile.layers = profile.layers.filter(({ packageName }) => packageName === PROFILE_BUNDLE)
   else if (profile.skippedBundles.some(({ packageName }) => packageName !== PROFILE_BUNDLE)) {

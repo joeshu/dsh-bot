@@ -269,6 +269,35 @@ public struct ToolsHubTabView: View {
             List {
                 // Hero Section: Embedded DSH Web Workbench + Built-in Agent Browser
                 Section {
+                    NavigationLink {
+                        DSBotTeamHubView()
+                    } label: {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.indigo.gradient)
+                                    .frame(width: 48, height: 48)
+                                Image(systemName: "person.3.sequence.fill")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("团队群聊与审批")
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    DSStatusBadge("ds-bot 0.3.8", color: .indigo)
+                                }
+                                Text("接入 ds-bot 插件后端：Bot 团队对话、群聊房间（group-rows）与三类团队审批")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
+                    }
+
                     Button {
                         showWebWorkbench = true
                     } label: {
