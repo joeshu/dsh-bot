@@ -125,8 +125,8 @@ test('DSBot-Plugin-4: Swift team model, room view, and approvals UI cover /api/b
   assert.ok(approvals.includes('DSBotTeamApprovalsView'));
   assert.ok(standalone.includes('DSBotTeamHubView()'));
 
-  // Version lock 2.6.11 / 65 untouched
+  // Version lock 2.6.12 / 66 untouched
   const projectYml = fs.readFileSync(path.join(repoRoot, 'ios/project.yml'), 'utf8');
-  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.11"'));
-  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "65"'));
+  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.12"'));
+  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "66"'));
 });
