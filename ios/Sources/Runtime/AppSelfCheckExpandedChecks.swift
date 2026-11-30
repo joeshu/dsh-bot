@@ -35,7 +35,7 @@ extension AppSelfCheckStore {
             let attemptTimeout = attempt == 0 ? min(2.5, remainingSec) : remainingSec
             if attempt > 0 { lastDiagPrefetchRetried = true }
             do {
-                expandedDiagCache = try await rpc.request("selfcheck.diagnostics", timeoutSeconds: attemptTimeout)
+                expandedDiagCache = try await rpc.request("selfcheck.diagnostics", timeoutSeconds: UInt64(attemptTimeout))
                 lastDiagPrefetchError = ""
                 return
             } catch {
