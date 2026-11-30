@@ -427,7 +427,7 @@ function apply(context) {
     }),
     defineTool({
       ...common, name: 'terminal_exec',
-      description: 'Run one command in an isolated ARM64 Alpine Linux shell backed by a real guest PTY. Each command requires a separate user approval, including in autoReview mode. The guest has no network access and cannot directly access iOS app files.',
+      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY with a 45-second hard timeout. Each command requires a separate user approval, including in autoReview mode. Host iOS DNS is synced into /etc/resolv.conf and TCP/UDP sockets forward locally through the iPhone network stack (pass explicit short timeouts like wget -T 10; note BusyBox nc -z is unreliable under iSH). Cannot directly access iOS app files outside /workspace.',
       parameters: {
         command: { type: 'string', required: true, description: 'A POSIX shell command, up to 8,000 characters / 32 KiB, with each line at most 3.5 KiB. It runs in a fresh unprivileged ARM64 Linux PTY and requires one-time user approval.' },
       },

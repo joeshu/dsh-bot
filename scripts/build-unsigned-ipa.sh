@@ -32,6 +32,18 @@ python3 "$ROOT/scripts/prepare-dsh-runtime.py"
 python3 "$ROOT/scripts/prepare-python-runtime.py"
 python3 "$ROOT/scripts/prepare-node-mobile-ios.py"
 python3 "$ROOT/scripts/prepare-quickjs.py"
+PYTHON_NATIVE_ENABLED="${DSBOT_PYTHON_NATIVE_ENABLED:-1}"
+PYTHON_BUILD_ARGS=()
+if [[ "$PYTHON_NATIVE_ENABLED" == "1" ]]; then
+  python3 "$ROOT/scripts/prepare-python-xcframework.py"
+  PYTHON_BUILD_ARGS=(
+    DSBOT_PYTHON_NATIVE_ENABLED=1
+    DSBOT_PYTHON_SWIFT_CONDITIONS=DSBOT_PYTHON_NATIVE_ENABLED
+    DSBOT_PYTHON_FRAMEWORK_DIR='$(SRCROOT)/Vendor/Python.xcframework/ios-arm64'
+    DSBOT_PYTHON_INCLUDE_DIR='$(SRCROOT)/Vendor/Python.xcframework/ios-arm64/Python.framework/Headers'
+    "DSBOT_PYTHON_LINK_FLAGS=-framework Python -lbz2"
+  )
+fi
 for required in \
   "$ISH_ROOTFS/alpine-rootfs.zip" \
   "$ISH_ROOTFS/rootfs-manifest.json" \
@@ -66,6 +78,7 @@ xcodebuild archive \
   DSBOT_ISH_LIBRARY_DIR="$ISH_LIBRARY" \
   DSBOT_ISH_LINK_FLAGS="$ISH_LINK_FLAGS" \
   DSBOT_ISH_ROOTFS_DIR="$ISH_ROOTFS" \
+  "${PYTHON_BUILD_ARGS[@]}" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM=""
 

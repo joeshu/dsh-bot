@@ -2061,25 +2061,9 @@ public struct ChatView: View {
                 }
                 .help("模型、安全权限与智能体协作")
 
-                Button {
-                    if !speechInput.isRecording {
-                        speechDraftPrefix = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    let capturedPrefix = speechDraftPrefix
-                    speechInput.toggle { transcript in
-                        let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        input = capturedPrefix.isEmpty ? clean : "\(capturedPrefix) \(clean)"
-                    }
-                    if let err = speechInput.errorMessage {
-                        actionStatus = err
-                    }
-                } label: {
-                    Image(systemName: speechInput.isRecording ? "mic.circle.fill" : "mic.circle")
-                        .font(.title3)
-                        .foregroundColor(speechInput.isRecording ? DSTheme.danger : .secondary)
-                }
-                .disabled(host.isSessionStreaming(activeSessionId))
+                // 2026-11-30 临时移除聊天输入框麦克风按钮（避免未开启语音功能时误触弹出麦克风/语音识别系统权限框）。
+                // SpeechInputController（DeviceCapabilitiesBridge.swift）与 Info.plist 权限描述键均原样保留；
+                // 如需恢复，重新在此处加回调用 SpeechInputController 听写切换的麦克风 Button 代码块即可。
 
                 if host.isSessionStreaming(activeSessionId) {
                     let busyText = input.trimmingCharacters(in: .whitespacesAndNewlines)

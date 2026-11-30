@@ -222,71 +222,58 @@ public final class DSBotTeamStore: ObservableObject {
 
     // MARK: - Loopback Session & `/api/bot` Call
 
-    private func resolveSession() async throws -> (origin: URL, cookieHeader: String?) {
+    private func resolveSession(forceRefresh: Bool = false) async throws -> (origin: URL, cookieHeader: String?) {
         let host = LocalAgentHost.shared
-        let gen = host.runtimeGeneration
-        if let origin = cachedOrigin, cachedRuntimeGeneration == gen {
-            return (origin, cachedCookieHeader)
-        }
-        guard let rpc = host.rpc() else {
+        guard host.rpc() != nil else {
             throw DSBotPluginError.runtimeNotReady
         }
-        let info = try await rpc.request("web.ui.info", timeoutSeconds: 15)
-        guard info["ready"] as? Bool == true,
-              let raw = info["url"] as? String,
-              let entryURL = URL(string: raw),
-              let port = info["port"] as? Int, port > 0,
-              entryURL.scheme == "http",
-              entryURL.host == "127.0.0.1" else {
-            throw DSBotPluginError.pluginUnreachable
-        }
-        let cleanBase = (info["baseUrl"] as? String).flatMap(URL.init(string:))
-            ?? URL(string: "http://127.0.0.1:\(port)/")!
-
-        var cookieHeader: String?
-        let config = URLSessionConfiguration.ephemeral
-        let storage = HTTPCookieStorage()
-        config.httpCookieStorage = storage
-        let session = URLSession(configuration: config)
-        var exchangeReq = URLRequest(url: entryURL)
-        exchangeReq.timeoutInterval = 15
-        _ = try? await session.data(for: exchangeReq)
-        if let cookies = storage.cookies(for: cleanBase), !cookies.isEmpty {
-            cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        }
-        cachedOrigin = cleanBase
-        cachedCookieHeader = cookieHeader
-        cachedRuntimeGeneration = gen
-        return (cleanBase, cookieHeader)
+        let session = try await host.resolveLoopbackWebSession(forceRefresh: forceRefresh)
+        cachedOrigin = session.origin
+        cachedCookieHeader = session.cookieHeader
+        cachedRuntimeGeneration = session.runtimeGeneration
+        return (session.origin, session.cookieHeader)
     }
 
     /// Calls `POST /api/bot` with `{endpoint, payload}` (ported from `fish-pocket/app/BotModel.swift:411-426`).
+    /// Uses `LocalAgentHost.shared.resolveLoopbackWebSession` so early-boot `A:0` timing is retried and
+    /// failed exchanges never cache a `nil` cookie; retries once with a forced session refresh on HTTP 401.
     @discardableResult
     public func call(_ endpoint: String, payload: [String: Any] = [:]) async throws -> Any {
-        let (origin, cookieHeader) = try await resolveSession()
-        let url = origin.appendingPathComponent("api/bot")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 60
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let cookieHeader, !cookieHeader.isEmpty {
-            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        }
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        let bodyData = try JSONSerialization.data(withJSONObject: [
             "endpoint": endpoint,
             "payload": payload,
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401 {
-            cachedOrigin = nil
-            cachedCookieHeader = nil
+        var lastStatus = 0
+        var lastData = Data()
+        for attempt in 0..<2 {
+            let (origin, cookieHeader) = try await resolveSession(forceRefresh: attempt > 0)
+            let url = origin.appendingPathComponent("api/bot")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 60
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let cookieHeader, !cookieHeader.isEmpty {
+                req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            req.httpBody = bodyData
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            lastStatus = status
+            lastData = data
+            if status == 401 {
+                cachedOrigin = nil
+                cachedCookieHeader = nil
+                LocalAgentHost.shared.invalidateLoopbackWebSession()
+                if attempt == 0 { continue }
+                throw DSBotPluginError.pluginError("本机 ds-bot 插件认证未通过（HTTP 401），请稍后重试或重启 DSH 引擎。")
+            }
+            break
         }
-        guard let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let reply = try? JSONSerialization.jsonObject(with: lastData) as? [String: Any],
               let ok = reply["ok"] as? Bool else {
-            if status == 404 { throw DSBotPluginError.pluginUnreachable }
-            throw DSBotPluginError.pluginError("Bot 插件返回无法解析的响应（HTTP \(status)）")
+            if lastStatus == 404 { throw DSBotPluginError.pluginUnreachable }
+            throw DSBotPluginError.pluginError("Bot 插件返回无法解析的响应（HTTP \(lastStatus)）")
         }
         if ok { return reply["value"] ?? [:] }
         let err = reply["error"] as? [String: Any]

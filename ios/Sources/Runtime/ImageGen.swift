@@ -413,45 +413,18 @@ public final class ImageGenStore: ObservableObject {
 
     // MARK: - Plugin HTTP Routes (`/plugins/dsh-image-gen/<path>`)
 
-    /// Resolves local DSH Web origin & exchanges the loopback token cookie via `web.ui.info`
-    /// (same verified protocol as `DSHWebUIView.swift:423-452`).
+    /// Resolves local DSH Web origin & session cookie via the shared `LocalAgentHost` broker
+    /// so ImageGen shares the coalesced session cache and early-boot `A:0` retry logic.
     private func resolvePluginSession() async throws -> (origin: URL, cookieHeader: String?) {
         let host = LocalAgentHost.shared
-        let gen = host.runtimeGeneration
-        if let origin = cachedOrigin, cachedRuntimeGeneration == gen {
-            return (origin, cachedCookieHeader)
-        }
-        guard let rpc = host.rpc() else {
+        guard host.rpc() != nil else {
             throw ImageGenPluginError.runtimeNotReady
         }
-        let info = try await rpc.request("web.ui.info", timeoutSeconds: 15)
-        guard info["ready"] as? Bool == true,
-              let raw = info["url"] as? String,
-              let entryURL = URL(string: raw),
-              let port = info["port"] as? Int, port > 0,
-              entryURL.scheme == "http",
-              entryURL.host == "127.0.0.1" else {
-            throw ImageGenPluginError.webWorkbenchUnavailable
-        }
-        let cleanBase = (info["baseUrl"] as? String).flatMap(URL.init(string:))
-            ?? URL(string: "http://127.0.0.1:\(port)/")!
-
-        // Exchange entry token URL for loopback HttpOnly session cookie
-        var cookieHeader: String?
-        let config = URLSessionConfiguration.ephemeral
-        let storage = HTTPCookieStorage()
-        config.httpCookieStorage = storage
-        let session = URLSession(configuration: config)
-        var exchangeReq = URLRequest(url: entryURL)
-        exchangeReq.timeoutInterval = 15
-        _ = try? await session.data(for: exchangeReq)
-        if let cookies = storage.cookies(for: cleanBase), !cookies.isEmpty {
-            cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        }
-        cachedOrigin = cleanBase
-        cachedCookieHeader = cookieHeader
-        cachedRuntimeGeneration = gen
-        return (cleanBase, cookieHeader)
+        let session = try await host.resolveLoopbackWebSession()
+        cachedOrigin = session.origin
+        cachedCookieHeader = session.cookieHeader
+        cachedRuntimeGeneration = session.runtimeGeneration
+        return (session.origin, session.cookieHeader)
     }
 
     /// Calls `client.origin + "/plugins/dsh-image-gen/<path>"` with 120s timeout

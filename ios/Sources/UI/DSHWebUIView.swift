@@ -401,69 +401,6 @@ public struct DSHWebUIView: View {
         }
     }
 
-    /// Normalizes exchanged cookies for `http://127.0.0.1:<port>/` so `WKHTTPCookieStore` never drops
-    /// a loopback session cookie due to `Secure` flag or domain/path mismatch.
-    private static func normalizedLoopbackCookies(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
-        cookies.compactMap { cookie in
-            var props = cookie.properties ?? [:]
-            props[.domain] = "127.0.0.1"
-            props[.path] = "/"
-            props.removeValue(forKey: .secure)
-            props.removeValue(forKey: .port)
-            return HTTPCookie(properties: props) ?? cookie
-        }
-    }
-
-    /// Exchanges the one-shot `?token=` URL via URLSession (without following the 303 redirect),
-    /// parses the signed HttpOnly session cookies, and returns them together with the clean loopback root URL
-    /// so `LoopbackWebView` can commit them directly into its live `WKWebView` cookie store before loading.
-    private static func exchangeTokenCookie(from authURL: URL, cleanBaseURL: URL) async -> (url: URL, cookies: [HTTPCookie], statusCode: Int) {
-        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
-            func urlSession(
-                _ session: URLSession,
-                task: URLSessionTask,
-                willPerformHTTPRedirection response: HTTPURLResponse,
-                newRequest request: URLRequest,
-                completionHandler: @escaping (URLRequest?) -> Void
-            ) {
-                completionHandler(nil)
-            }
-        }
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        config.timeoutIntervalForRequest = 8
-        let delegate = NoRedirectDelegate()
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        do {
-            var req = URLRequest(url: authURL)
-            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            let (_, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                return (authURL, [], 0)
-            }
-            guard (200...399).contains(http.statusCode) else {
-                return (authURL, [], http.statusCode)
-            }
-            var stringHeaders: [String: String] = [:]
-            for (k, v) in http.allHeaderFields {
-                if let ks = k as? String, let vs = v as? String {
-                    stringHeaders[ks] = vs
-                }
-            }
-            let rawCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: cleanBaseURL)
-            let cookies = normalizedLoopbackCookies(rawCookies)
-            guard !cookies.isEmpty else {
-                // Do not return an already-consumed `authURL` when a 3xx redirect lacked parseable cookies.
-                return (http.statusCode == 200 ? cleanBaseURL : cleanBaseURL, [], http.statusCode)
-            }
-            return (cleanBaseURL, cookies, http.statusCode)
-        } catch {
-            return (authURL, [], -1)
-        }
-    }
-
     private func loadWebUIInfo(
         preserveIfSamePort: Bool = false,
         forceReload: Bool = false,
@@ -480,75 +417,51 @@ public struct DSHWebUIView: View {
             return
         }
         do {
-            let info = try await rpc.request("web.ui.info", timeoutSeconds: 15)
+            let session = try await host.resolveLoopbackWebSession(forceRefresh: forceReload || preferDirectTokenNavigation)
             guard !Task.isCancelled, generation == host.runtimeGeneration else { return }
-            guard info["ready"] as? Bool == true,
-                  let raw = info["url"] as? String,
-                  let parsed = URL(string: raw),
-                  let port = info["port"] as? Int, port > 0,
-                  parsed.scheme == "http", parsed.port == port,
-                  parsed.host == "127.0.0.1" else {
-                launchURL = nil
-                authCookies = []
-                errorMessage = "DSH Web 工作台未启动（当前可能处于恢复模式）。"
-                return
-            }
-            if preserveIfSamePort && allowedPort == port && launchURL != nil {
-                return
-            }
-            let cleanBaseURL = (info["baseUrl"] as? String).flatMap(URL.init(string:))
-                ?? URL(string: "http://127.0.0.1:\(port)/")
-                ?? parsed
-            let authenticated = (info["authenticated"] as? Bool) ?? (parsed.query?.contains("token=") == true)
+            let port = session.port
 
-            if preferDirectTokenNavigation && authenticated {
+            if preferDirectTokenNavigation && session.authenticated {
                 errorMessage = nil
                 allowedPort = port
                 authCookies = []
-                webDiag = "P:\(port) A:1 direct-tok"
-                launchURL = parsed
+                webDiag = "P:\(port) A:1 direct-tok-shared"
+                launchURL = session.entryURL
                 if forceReload {
                     reloadToken = UUID()
                 }
                 return
             }
-
-            let exchanged = await Self.exchangeTokenCookie(from: parsed, cleanBaseURL: cleanBaseURL)
-            guard !Task.isCancelled, generation == host.runtimeGeneration else { return }
-
-            if exchanged.statusCode == 401 || exchanged.statusCode == 403 {
-                launchURL = nil
-                authCookies = []
-                loadProgress = 0
-                webDiag = "P:\(port) A:\(authenticated ? 1 : 0) S:\(exchanged.statusCode) exchange-denied"
-                errorMessage = "本机 Web 工作台凭据换取被拒绝（HTTP \(exchanged.statusCode)），请点击「重试加载」重新获取凭据。"
+            if preserveIfSamePort && allowedPort == port && launchURL != nil && !authCookies.isEmpty {
                 return
             }
 
-            // If exchange returned 3xx without parseable Set-Cookie, fetch a fresh tokenized URL
-            // and let WKWebView perform the token->cookie 303 handshake natively in its Network Process.
-            if (300...399).contains(exchanged.statusCode) && exchanged.cookies.isEmpty && authenticated {
-                if let freshInfo = try? await rpc.request("web.ui.info", timeoutSeconds: 10),
-                   let freshRaw = freshInfo["url"] as? String,
-                   let freshParsed = URL(string: freshRaw),
-                   freshParsed.host == "127.0.0.1", freshParsed.port == port {
-                    errorMessage = nil
-                    allowedPort = port
-                    authCookies = []
-                    webDiag = "P:\(port) A:1 S:\(exchanged.statusCode) C:0 -> direct-tok"
-                    launchURL = freshParsed
-                    if forceReload {
-                        reloadToken = UUID()
-                    }
-                    return
-                }
+            if session.exchangeStatusCode == -1 {
+                host.invalidateLoopbackWebSession()
+                launchURL = nil
+                authCookies = []
+                loadProgress = 0
+                webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:-1 C:0 connect-failed"
+                errorMessage = "本机 Web 端口无法连接（P:\(port) A:\(session.authenticated ? 1 : 0) S:-1），请点击「重试加载」或在设置页重启 DSH 引擎。"
+                return
             }
 
+            if (session.exchangeStatusCode == 401 || session.exchangeStatusCode == 403) && session.cookies.isEmpty {
+                host.invalidateLoopbackWebSession()
+                launchURL = nil
+                authCookies = []
+                loadProgress = 0
+                webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode) exchange-denied"
+                errorMessage = "本机 Web 工作台凭据换取被拒绝（HTTP \(session.exchangeStatusCode)），请点击「重试加载」重新获取凭据或重启 DSH 引擎。"
+                return
+            }
+
+            let cookies = LocalAgentHost.normalizedLoopbackCookies(session.cookies)
             errorMessage = nil
             allowedPort = port
-            authCookies = exchanged.cookies
-            webDiag = "P:\(port) A:\(authenticated ? 1 : 0) S:\(exchanged.statusCode) C:\(exchanged.cookies.count) \(exchanged.url.query == nil ? "clean" : "tok")"
-            launchURL = exchanged.url
+            authCookies = cookies
+            webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode) C:\(cookies.count) shared"
+            launchURL = session.origin
             if forceReload {
                 reloadToken = UUID()
             }

@@ -313,6 +313,184 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
+    /// Shared loopback Web/Plugin authentication session owned by `LocalAgentHost`.
+    /// Consolidates `DSHWebUIView`, `DSBotTeamStore`, `ImageGenStore`, and `AgentBrowserController`
+    /// onto one coalesced session broker, handles early-boot `A:0` (`webserver/entry-url` listener
+    /// attachment timing) with bounded retries, and never caches `nil`-cookie or HTTP 401 failures.
+    public struct LoopbackWebSession: Sendable {
+        public let port: Int
+        public let origin: URL
+        public let entryURL: URL
+        public let cookies: [HTTPCookie]
+        public let cookieHeader: String?
+        public let authenticated: Bool
+        public let exchangeStatusCode: Int
+        public let runtimeGeneration: UUID
+    }
+
+    private var cachedLoopbackSession: LoopbackWebSession?
+    private var inFlightLoopbackSessionTask: Task<LoopbackWebSession, Error>?
+    private var inFlightLoopbackSessionID: UUID?
+
+    public func invalidateLoopbackWebSession() {
+        cachedLoopbackSession = nil
+        inFlightLoopbackSessionTask?.cancel()
+        inFlightLoopbackSessionTask = nil
+        inFlightLoopbackSessionID = nil
+    }
+
+    public static func normalizedLoopbackCookies(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
+        cookies.compactMap { cookie in
+            var props = cookie.properties ?? [:]
+            props[.domain] = "127.0.0.1"
+            props[.path] = "/"
+            props.removeValue(forKey: .secure)
+            props.removeValue(forKey: .port)
+            return HTTPCookie(properties: props) ?? cookie
+        }
+    }
+
+    private static func performLoopbackTokenExchange(from authURL: URL, cleanBaseURL: URL) async -> (url: URL, cookies: [HTTPCookie], statusCode: Int) {
+        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                completionHandler(nil)
+            }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.timeoutIntervalForRequest = 8
+        let delegate = NoRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        do {
+            var req = URLRequest(url: authURL)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let (_, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                return (cleanBaseURL, [], 0)
+            }
+            guard (200...399).contains(http.statusCode) else {
+                return (cleanBaseURL, [], http.statusCode)
+            }
+            var stringHeaders: [String: String] = [:]
+            for (k, v) in http.allHeaderFields {
+                if let ks = k as? String, let vs = v as? String {
+                    stringHeaders[ks] = vs
+                }
+            }
+            let rawCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: cleanBaseURL)
+            let cookies = normalizedLoopbackCookies(rawCookies)
+            return (cleanBaseURL, cookies, http.statusCode)
+        } catch {
+            return (cleanBaseURL, [], -1)
+        }
+    }
+
+    /// Resolves and caches a single loopback Web/Plugin session cookie per `runtimeGeneration`.
+    /// Concurrent callers coalesce onto one in-flight exchange, waiting briefly if early-boot `web.ui.info`
+    /// reports `authenticated == false` (`A:0`) before the auth-token listener attaches.
+    public func resolveLoopbackWebSession(forceRefresh: Bool = false) async throws -> LoopbackWebSession {
+        let gen = runtimeGeneration
+        if !forceRefresh,
+           let cached = cachedLoopbackSession,
+           cached.runtimeGeneration == gen,
+           (!cached.cookies.isEmpty || cached.exchangeStatusCode == 200) {
+            return cached
+        }
+        if forceRefresh {
+            cachedLoopbackSession = nil
+            inFlightLoopbackSessionTask?.cancel()
+            inFlightLoopbackSessionTask = nil
+            inFlightLoopbackSessionID = nil
+        }
+        if let existing = inFlightLoopbackSessionTask {
+            return try await existing.value
+        }
+
+        let taskID = UUID()
+        inFlightLoopbackSessionID = taskID
+        let task = Task<LoopbackWebSession, Error> { @MainActor [weak self] in
+            guard let self else { throw IPCFrameError.channelClosed }
+            defer {
+                if self.inFlightLoopbackSessionID == taskID {
+                    self.inFlightLoopbackSessionTask = nil
+                    self.inFlightLoopbackSessionID = nil
+                }
+            }
+            guard let rpc = self.rpc() else {
+                throw IPCFrameError.remoteError(code: -32000, message: "DSH 运行时尚未就绪，请稍候重试。")
+            }
+
+            var resolvedInfo: [String: Any] = [:]
+            var parsedEntryURL: URL?
+            var resolvedPort = 0
+            var isAuthenticated = false
+
+            // Retry briefly if `web.ui.info` reports A:0 during early boot before `dsh-host-authentication-token`
+            // attaches its `webserver/entry-url` Cordis listener (up to 5 attempts x 300ms = 1.5s).
+            for attempt in 0..<5 {
+                let info = try await rpc.request("web.ui.info", timeoutSeconds: 15)
+                resolvedInfo = info
+                if info["listening"] as? Bool == false {
+                    let closedPort = info["port"] as? Int ?? 0
+                    throw IPCFrameError.remoteError(code: -32000, message: "本机 Web 服务监听已关闭（端口 \(closedPort)），请在设置页重启 DSH 引擎。")
+                }
+                if info["ready"] as? Bool == true,
+                   let raw = info["url"] as? String,
+                   let parsed = URL(string: raw),
+                   let port = info["port"] as? Int, port > 0,
+                   parsed.scheme == "http", parsed.port == port,
+                   parsed.host == "127.0.0.1" {
+                    parsedEntryURL = parsed
+                    resolvedPort = port
+                    isAuthenticated = (info["authenticated"] as? Bool) ?? (parsed.query?.contains("token=") == true)
+                    if isAuthenticated { break }
+                }
+                if attempt < 4 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
+
+            guard let entryURL = parsedEntryURL, resolvedPort > 0 else {
+                throw IPCFrameError.remoteError(code: -32000, message: "DSH Web 工作台未启动（当前可能处于恢复模式）。")
+            }
+
+            let cleanBaseURL = (resolvedInfo["baseUrl"] as? String).flatMap(URL.init(string:))
+                ?? URL(string: "http://127.0.0.1:\(resolvedPort)/")
+                ?? entryURL
+
+            let exchanged = await Self.performLoopbackTokenExchange(from: entryURL, cleanBaseURL: cleanBaseURL)
+            let cookieHeader: String? = exchanged.cookies.isEmpty
+                ? nil
+                : exchanged.cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+
+            let result = LoopbackWebSession(
+                port: resolvedPort,
+                origin: cleanBaseURL,
+                entryURL: entryURL,
+                cookies: exchanged.cookies,
+                cookieHeader: cookieHeader,
+                authenticated: isAuthenticated,
+                exchangeStatusCode: exchanged.statusCode,
+                runtimeGeneration: gen
+            )
+            // Cache ONLY verified sessions (never cache 401 or empty-cookie failures).
+            if (!result.cookies.isEmpty || result.exchangeStatusCode == 200), self.runtimeGeneration == gen {
+                self.cachedLoopbackSession = result
+            }
+            return result
+        }
+        inFlightLoopbackSessionTask = task
+        return try await task.value
+    }
+
     public struct ManualMemoryEvictResult: Sendable, Equatable {
         public let rpcSucceeded: Bool
         public let hibernatedSessions: Int
@@ -3689,6 +3867,7 @@ public final class LocalAgentHost: ObservableObject {
                     AgentBrowserController.shared.allowedSelfInspectionPort = webUIPort
                 }
                 self?.updatePluginRecovery(safeMode, bootError: bootError)
+                self?.invalidateLoopbackWebSession()
                 self?.runtimeGeneration = UUID()
                 self?.resolveRuntimeReadiness()
             }

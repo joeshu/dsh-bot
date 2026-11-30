@@ -12,6 +12,7 @@ import { runV4Profile } from './v4-profile-boot.mjs'
 import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs'
 import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
 import { enableBuiltins } from './ios-host-package/builtins.mjs'
+import { PINS as BUILTIN_PINS } from './ios-host-package/pins.mjs'
 import {
   cancelAllIOSPythonExecutions,
   cancelIOSPythonExecution,
@@ -710,6 +711,9 @@ const REDTEAM_WRITE_TOOL_NAMES = new Set([
   'redteam_session_check', 'redteam_attack_file_add', 'redteam_poc_add', 'redteam_poc_update',
   'redteam_poc_use', 'redteam_batch', 'redteam_pivot_probe', 'redteam_data_proof', 'redteam_cleanup',
 ])
+const REDTEAM_BINDING_TOOL_NAMES = new Set([
+  'redteam_engagement_open', 'redteam_session_bind',
+])
 const REDTEAM_SENSITIVE_TOOL_NAMES = new Set([
   'redteam_agent_slot', 'redteam_template_refresh', 'redteam_host', 'redteam_credential_add',
   'redteam_credential_list', 'redteam_access_add', 'redteam_access_list', 'redteam_sessions',
@@ -760,6 +764,11 @@ function redteamToolDenial(policy, name) {
   if (flags.sensitive && !policy.sensitive) return `本 Bot 未获准访问敏感红队数据：${name}。`
   if (flags.write && (!policy.write || policy.permissionMode === 'readOnly')) {
     if (policy.permissionMode === 'readOnly') return '只读保护模式禁止修改红队演练数据。'
+    // Engagement scoping / session binding entrypoints are required before any of the 23
+    // read-only redteam query tools can run; keep approval gating in `ask` mode intact.
+    if (REDTEAM_BINDING_TOOL_NAMES.has(name) && !flags.sensitive) {
+      return undefined
+    }
     return flags.sensitive
       ? '敏感数据写入需要同时授予演练台写入权限。'
       : `本 Bot 未获准写入红队演练数据：${name}。`
@@ -1757,8 +1766,13 @@ async function boot() {
 
 const webUiInfo = () => {
   const port = ctx?.webServer?.port
-  if (!Number.isInteger(port) || port <= 0) return { ready: false, url: '', port: 0, authenticated: false }
+  if (!Number.isInteger(port) || port <= 0) return { ready: false, listening: false, url: '', port: 0, authenticated: false }
   const baseUrl = `http://127.0.0.1:${port}/`
+  const listener = ctx?.webServer?.server
+  const listening = listener ? listener.listening !== false : true
+  if (!listening) {
+    return { ready: false, listening: false, url: '', baseUrl, port, authenticated: false, reason: 'listener-closed' }
+  }
   // DSH 0.2.3-alpha.2 (@deepseek-ai/dsh-host-authentication-token) publishes the
   // launch-tokenized browser entry URL via the synchronous `webserver/entry-url`
   // Cordis event rather than `ctx.connection.authenticatedUrl`.
@@ -1775,7 +1789,7 @@ const webUiInfo = () => {
   if (authUrl === baseUrl && typeof ctx?.connection?.authenticatedUrl === 'function') {
     authUrl = ctx.connection.authenticatedUrl(baseUrl)
   }
-  return { ready: true, url: authUrl, baseUrl, port, authenticated: authUrl !== baseUrl }
+  return { ready: true, listening: true, url: authUrl, baseUrl, port, authenticated: authUrl !== baseUrl }
 }
 
 const HOST_DSH_VERSION = (() => {
@@ -1806,6 +1820,13 @@ const runtimeInfo = () => ({
   pluginIndexFormat: 1, safeMode: workerData?.safeMode === true,
   bootError: typeof workerData?.lastBootError === 'string' ? workerData.lastBootError : '',
   plugins: runtime.activePlugins,
+  builtinPlugins: Object.entries(BUILTIN_PINS)
+    .filter(([, pin]) => pin?.builtin === true)
+    .map(([name, pin]) => {
+      const layerLoaded = runtime.profile?.layers?.some((layer) => layer.packageName === name) === true
+      const active = (runtime.activePlugins ?? []).includes(name) || layerLoaded
+      return { name, version: String(pin.version ?? ''), enabled: active, builtin: true }
+    }),
   tools: [...NATIVE_TOOL_NAMES, ...DEVELOPER_TOOL_NAMES],
 })
 rpc.handle('agent.info', async () => runtimeInfo())
@@ -3805,6 +3826,8 @@ function redteamStatus() {
   const webLayerActive = runtime.activePluginRows.includes('dsh-purge-safe-redteam-ui')
   const storeReady = Boolean(ctx?.get?.('redteam'))
   const tools = registeredRedteamToolNames()
+  const mainSessionPolicy = { botId: '', enabled: runtime.redteamToolsEnabled, write: false, sensitive: false, permissionMode: 'ask' }
+  const mainSessionBindingTools = [...REDTEAM_BINDING_TOOL_NAMES].filter((name) => tools.includes(name) && redteamToolDenial(mainSessionPolicy, name) === undefined)
   const compatibilityWarning = redteamMountError
     || runtime.redteamCompatibility.reason
     || (!webLayerActive ? 'iOS DSH profile 未激活 dsh-purge-safe/redteam/ui 子层' : '')
@@ -3820,6 +3843,8 @@ function redteamStatus() {
     compatibilityWarning: compatibilityWarning ?? '',
     toolCount: tools.length,
     tools,
+    mainSessionBindingAllowed: mainSessionBindingTools.length === REDTEAM_BINDING_TOOL_NAMES.size && mainSessionBindingTools.includes('redteam_engagement_open'),
+    mainSessionBindingTools,
     skillCount: redteamSkillsCount(),
     mountDurationMs: redteamMountDurationMs,
   }

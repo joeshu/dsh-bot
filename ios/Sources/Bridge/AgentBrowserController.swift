@@ -283,6 +283,16 @@ public final class AgentBrowserController: NSObject, ObservableObject {
             needsHumanTakeover = false
             humanTakeoverReason = ""
             recordLog("Bot 正在打开 \(url.host ?? url.absoluteString)…", actor: .bot)
+            if isAllowedSelfInspectionLoopback(url),
+               let session = try? await LocalAgentHost.shared.resolveLoopbackWebSession(),
+               !session.cookies.isEmpty {
+                let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+                for cookie in session.cookies {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        cookieStore.setCookie(cookie) { cont.resume() }
+                    }
+                }
+            }
             try await navigateAndWait(url: url, timeoutSeconds: 20)
             try? await Task.sleep(nanoseconds: 450_000_000)
             recordLog("Bot 已打开 \(webView.title ?? url.host ?? url.absoluteString)", actor: .bot)

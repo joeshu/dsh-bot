@@ -61,8 +61,9 @@ public actor ARM64GuestPTYCommandRunner {
         command rawCommand: String,
         sessionID: String,
         turnID: String,
-        timeoutSeconds: UInt64 = 90
+        timeoutSeconds: UInt64 = 45
     ) async throws -> ARM64GuestPTYCommandResult {
+        let effectiveTimeoutSeconds = min(max(1, timeoutSeconds), 45)
         let command = try ARM64GuestPTYCommandPolicy.validate(rawCommand)
         guard !sessionID.isEmpty, !turnID.isEmpty else {
             throw ARM64GuestPTYProtocolError.invalidOwner
@@ -105,7 +106,7 @@ public actor ARM64GuestPTYCommandRunner {
                     }
                     group.addTask {
                         do {
-                            try await Task.sleep(nanoseconds: min(max(1, timeoutSeconds), 110) * 1_000_000_000)
+                            try await Task.sleep(nanoseconds: effectiveTimeoutSeconds * 1_000_000_000)
                             return .timeout
                         } catch {
                             return .timeout
@@ -126,7 +127,7 @@ public actor ARM64GuestPTYCommandRunner {
                         throw error
                     case .timeout:
                         await runtime.closePTY(owner: owner)
-                        throw ARM64GuestPTYProtocolError.timeout("command execution")
+                        throw ARM64GuestPTYProtocolError.timeout("command execution after \(effectiveTimeoutSeconds)s (command did not finish in time; if running a network command such as wget/apk, pass an explicit short timeout like wget -T 10 or verify iPhone network connectivity)")
                     }
                 }
             } onCancel: {

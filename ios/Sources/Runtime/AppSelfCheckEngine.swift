@@ -339,16 +339,52 @@ public final class AppSelfCheckStore: ObservableObject {
     private func checkPluginsAndPins(host: LocalAgentHost) async {
         currentStepLabel = "检查插件生态与内置钉版…"
         let start = Date()
-        let plugins = host.installedPlugins
+        // `host.installedPlugins` (`plugins.installed.list`) intentionally excludes embedded runtime
+        // packages (`!embedded.has(item.name)` in `ios-plugin-manager.mjs`), so query `agent.info`
+        // for `builtinPlugins` / `profile.bundles` / `plugins` to inspect pinned builtins accurately.
+        let userPlugins = host.installedPlugins
+        var builtinByName: [String: (version: String, enabled: Bool)] = [:]
+        var activeBundles: Set<String> = []
+        if let rpc = host.rpc(), let info = try? await rpc.request("agent.info", timeoutSeconds: 6) {
+            if let rows = info["builtinPlugins"] as? [[String: Any]] {
+                for row in rows {
+                    if let name = row["name"] as? String {
+                        let ver = row["version"] as? String ?? ""
+                        let en = row["enabled"] as? Bool ?? false
+                        builtinByName[name] = (ver, en)
+                    }
+                }
+            }
+            if let profile = info["profile"] as? [String: Any],
+               let bundles = profile["bundles"] as? [String] {
+                activeBundles.formUnion(bundles)
+            }
+            if let active = info["plugins"] as? [String] {
+                activeBundles.formUnion(active)
+            }
+        }
+
         let expectedBuiltins: [(name: String, pin: String)] = [
             ("ds-bot", "0.3.8"),
             ("dsh-image-gen", "0.11.4"),
         ]
-        var notes: [String] = ["总计 \(plugins.count) 个"]
+        var detectedBuiltins = 0
+        var notes: [String] = []
         var warnings: [String] = []
 
         for item in expectedBuiltins {
-            if let found = plugins.first(where: { $0.name == item.name }) {
+            if let b = builtinByName[item.name] {
+                detectedBuiltins += 1
+                let ver = b.version.isEmpty ? item.pin : b.version
+                notes.append("\(item.name)@\(ver)(\(b.enabled ? "开" : "关"))")
+                if !b.version.isEmpty && b.version != item.pin {
+                    warnings.append("\(item.name) 版本 \(b.version) 与钉版 \(item.pin) 不一致")
+                }
+            } else if activeBundles.contains(item.name) {
+                detectedBuiltins += 1
+                notes.append("\(item.name)@\(item.pin)(开)")
+            } else if let found = userPlugins.first(where: { $0.name == item.name }) {
+                detectedBuiltins += 1
                 notes.append("\(found.name)@\(found.version)(\(found.enabled ? "开" : "关"))")
                 if found.version != item.pin {
                     warnings.append("\(found.name) 版本 \(found.version) 与钉版 \(item.pin) 不一致")
@@ -357,9 +393,10 @@ public final class AppSelfCheckStore: ObservableObject {
                 warnings.append("未检出 \(item.name)@\(item.pin)")
             }
         }
-        if let purge = plugins.first(where: { $0.name.contains("purge-safe") }) {
+        if let purge = userPlugins.first(where: { $0.name.contains("purge-safe") }) {
             notes.append("\(purge.name)@\(purge.version)(\(purge.enabled ? "开" : "关"))")
         }
+        notes.insert("内置 \(detectedBuiltins) 个 · 用户安装 \(userPlugins.count) 个", at: 0)
 
         appendResult(SelfCheckItemResult(
             id: "plugins",
@@ -550,20 +587,26 @@ public final class AppSelfCheckStore: ObservableObject {
         currentStepLabel = "检查红队绑定工具与审批护栏…"
         let start = Date()
         let rtEnabled = host.redteamModeEnabled
-        let rtInstalled = host.redteamStatus.installed
-        var tools: [String] = []
-        if let rpc = host.rpc(), let info = try? await rpc.request("agent.info", timeoutSeconds: 6) {
-            tools = info["tools"] as? [String] ?? []
+        var rtInstalled = host.redteamStatus.installed
+        var redteamTools: [String] = []
+        var bindingTools: [String] = []
+        var bindingAllowed = false
+        // Query `redteam.status` directly (`agent.info.tools` only returns the static core native/dev tools).
+        if let rpc = host.rpc(), let st = try? await rpc.request("redteam.status", timeoutSeconds: 6) {
+            if let inst = st["installed"] as? Bool { rtInstalled = inst }
+            redteamTools = st["tools"] as? [String] ?? []
+            bindingTools = st["mainSessionBindingTools"] as? [String] ?? []
+            bindingAllowed = st["mainSessionBindingAllowed"] as? Bool == true
         }
-        let hasBinding = tools.contains("redteam_engagement_open") || !rtEnabled
-        let status: SelfCheckStatus = (!rtEnabled || hasBinding) ? .pass : .warn
+        let hasBinding = !rtEnabled || (bindingAllowed && bindingTools.contains("redteam_engagement_open"))
+        let status: SelfCheckStatus = hasBinding ? .pass : .warn
         appendResult(SelfCheckItemResult(
             id: "redteam_approval",
             category: "routine",
             title: "红队绑定与审批护栏",
             status: status,
-            evidence: "红队插件=\(rtInstalled ? "已装" : "未装") · 红队模式=\(rtEnabled ? "开" : "关") · 工具数 \(tools.count) · 审批 10 分钟超时看门狗已内置",
-            fixHint: status == .pass ? "" : "主会话未检出 redteam_engagement_open，请确认内核已合入红队绑定放行补丁。",
+            evidence: "红队插件=\(rtInstalled ? "已装" : "未装") · 红队模式=\(rtEnabled ? "开" : "关") · 红队工具数 \(redteamTools.count) · 主会话绑定放行=\(bindingTools.count) 项 · 审批 10 分钟超时看门狗已内置",
+            fixHint: status == .pass ? "" : "主会话未检出 redteam_engagement_open 绑定放行，请确认内核已合入红队绑定放行补丁并启用红队工具挂载。",
             durationMs: elapsedMs(since: start)
         ))
     }
