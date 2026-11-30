@@ -99,16 +99,29 @@ targets:
             exit 0
           fi
           case "$PLATFORM_NAME" in
-            iphoneos) py_slice="ios-arm64" ;;
-            iphonesimulator) py_slice="ios-arm64_x86_64-simulator" ;;
+            iphoneos) py_slice="ios-arm64"; py_lib_arch="lib-arm64" ;;
+            iphonesimulator) py_slice="ios-arm64_x86_64-simulator"; py_lib_arch="lib-arm64" ;;
             *) echo "Unsupported Python SDK: $PLATFORM_NAME" >&2; exit 1 ;;
           esac
-          py_fw="${DSBOT_PYTHON_XCFRAMEWORK_DIR:-$SRCROOT/Vendor/Python.xcframework}/$py_slice/Python.framework"
+          py_xc="${DSBOT_PYTHON_XCFRAMEWORK_DIR:-$SRCROOT/Vendor/Python.xcframework}"
+          py_fw="$py_xc/$py_slice/Python.framework"
+          py_stdlib="$py_xc/lib/python3.15"
+          py_dynload="$py_xc/$py_slice/$py_lib_arch/python3.15/lib-dynload"
           test -d "$py_fw"
+          test -f "$py_stdlib/encodings/__init__.py" || { echo "Missing BeeWare PEP 730 stdlib at $py_stdlib/encodings/__init__.py" >&2; exit 1; }
+          test -d "$py_dynload" || { echo "Missing BeeWare PEP 730 lib-dynload at $py_dynload" >&2; exit 1; }
           app_fw="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/Python.framework"
+          app_stdlib="$app_fw/lib/python3.15"
+          app_dynload="$app_stdlib/lib-dynload"
           mkdir -p "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
           /usr/bin/ditto "$py_fw" "$app_fw"
+          mkdir -p "$app_stdlib" "$app_dynload"
+          /usr/bin/ditto "$py_stdlib" "$app_stdlib"
+          /usr/bin/ditto "$py_dynload" "$app_dynload"
+          test -f "$app_stdlib/encodings/__init__.py"
+          ls "$app_dynload"/*.so >/dev/null 2>&1 || { echo "No .so extension modules copied into $app_dynload" >&2; exit 1; }
           if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
+            find "$app_dynload" -type f -name '*.so' -exec /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none {} +
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$app_fw"
           fi
     settings:

@@ -82,6 +82,50 @@ static int ensure_python_initialized_locked(const char *python_home, char **err_
         return -1;
     }
 
+    // Explicitly configure PEP 730 module_search_paths rather than relying on implicit getpath discovery:
+    //   1) <python_home>/lib/python3.15
+    //   2) <python_home>/lib/python3.15/lib-dynload
+    size_t home_len = strlen(python_home);
+    const char *stdlib_suffix = "/lib/python3.15";
+    const char *dynload_suffix = "/lib/python3.15/lib-dynload";
+    char *stdlib_path = (char *)malloc(home_len + strlen(stdlib_suffix) + 1);
+    char *dynload_path = (char *)malloc(home_len + strlen(dynload_suffix) + 1);
+    if (!stdlib_path || !dynload_path) {
+        free(stdlib_path);
+        free(dynload_path);
+        PyConfig_Clear(&config);
+        *err_out = strdup("Out of memory allocating Python module search paths.");
+        return -1;
+    }
+    memcpy(stdlib_path, python_home, home_len);
+    strcpy(stdlib_path + home_len, stdlib_suffix);
+    memcpy(dynload_path, python_home, home_len);
+    strcpy(dynload_path + home_len, dynload_suffix);
+
+    config.module_search_paths_set = 1;
+    wchar_t *w_stdlib = Py_DecodeLocale(stdlib_path, NULL);
+    wchar_t *w_dynload = Py_DecodeLocale(dynload_path, NULL);
+    free(stdlib_path);
+    free(dynload_path);
+    if (!w_stdlib || !w_dynload) {
+        if (w_stdlib) PyMem_RawFree(w_stdlib);
+        if (w_dynload) PyMem_RawFree(w_dynload);
+        PyConfig_Clear(&config);
+        *err_out = strdup("Failed to decode Python PEP 730 stdlib paths.");
+        return -1;
+    }
+    status = PyWideStringList_Append(&config.module_search_paths, w_stdlib);
+    if (!PyStatus_Exception(status)) {
+        status = PyWideStringList_Append(&config.module_search_paths, w_dynload);
+    }
+    PyMem_RawFree(w_stdlib);
+    PyMem_RawFree(w_dynload);
+    if (PyStatus_Exception(status)) {
+        *err_out = strdup(status.err_msg ? status.err_msg : "PyWideStringList_Append(module_search_paths) failed");
+        PyConfig_Clear(&config);
+        return -1;
+    }
+
     status = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config);
     if (PyStatus_Exception(status)) {

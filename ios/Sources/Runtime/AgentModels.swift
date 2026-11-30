@@ -206,6 +206,11 @@ public struct RedteamPluginStatus: Equatable {
     public var hostEnabled: Bool = false
     public var webWorkbenchSupported: Bool = false
     public var compatibilityWarning: String = ""
+    public var mountError: String = ""
+    public var mountDurationMs: Int = 0
+    public var mountAttempted: Bool = false
+    public var mainSessionBindingAllowed: Bool = false
+    public var mainSessionBindingTools: [String] = []
     public var webReadAllowed: Bool = false
     public var webWriteAllowed: Bool = false
     public var webSensitiveAllowed: Bool = false
@@ -224,10 +229,38 @@ public struct RedteamPluginStatus: Equatable {
         hostEnabled = dict["hostEnabled"] as? Bool ?? false
         webWorkbenchSupported = dict["webWorkbenchSupported"] as? Bool ?? false
         compatibilityWarning = dict["compatibilityWarning"] as? String ?? ""
+        mountError = dict["mountError"] as? String ?? ""
+        mountDurationMs = dict["mountDurationMs"] as? Int ?? 0
+        mountAttempted = dict["mountAttempted"] as? Bool ?? false
+        mainSessionBindingAllowed = dict["mainSessionBindingAllowed"] as? Bool ?? false
+        mainSessionBindingTools = dict["mainSessionBindingTools"] as? [String] ?? []
         let webPermissions = dict["webPermissions"] as? [String: Any] ?? [:]
         webReadAllowed = webPermissions["read"] as? Bool ?? false
         webWriteAllowed = webPermissions["write"] as? Bool ?? false
         webSensitiveAllowed = webPermissions["sensitive"] as? Bool ?? false
+    }
+}
+
+public struct DSHBuiltinPluginItem: Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let version: String
+    public let enabled: Bool
+    public let userDisabled: Bool
+
+    public init(name: String, version: String, enabled: Bool, userDisabled: Bool = false) {
+        self.name = name
+        self.version = version
+        self.enabled = enabled
+        self.userDisabled = userDisabled
+    }
+
+    init?(_ dict: [String: Any]) {
+        guard let name = dict["name"] as? String, !name.isEmpty else { return nil }
+        self.name = name
+        self.version = dict["version"] as? String ?? ""
+        self.enabled = dict["enabled"] as? Bool ?? false
+        self.userDisabled = dict["userDisabled"] as? Bool ?? false
     }
 }
 

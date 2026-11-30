@@ -59,11 +59,24 @@ def verify_pinned_python_framework(archive, prefix, names):
     require(bool(PINNED_BEEWARE_PYTHON_VERSION_RE.fullmatch(short_ver))
             and bool(PINNED_BEEWARE_PYTHON_VERSION_RE.fullmatch(bundle_ver)),
             f"Unpinned Python.framework rejected: version {short_ver!r}/{bundle_ver!r} does not match pinned BeeWare {PINNED_BEEWARE_PYTHON_TAG}")
+    encodings_init = py_root + "lib/python3.15/encodings/__init__.py"
+    require(encodings_init in names and archive.getinfo(encodings_init).file_size > 0,
+            "Incomplete Python.framework rejected: missing PEP 730 stdlib (lib/python3.15/encodings/__init__.py)")
+    dynload_prefix = py_root + "lib/python3.15/lib-dynload/"
+    dynload_so = [
+        name for name in names
+        if name.startswith(dynload_prefix) and name.endswith(".so") and archive.getinfo(name).file_size > 0
+    ]
+    # m1: 一个 .so 就放行等于没门禁——BeeWare 3.15-b3 设备片固定 68 个，少一个都不行。
+    require(len(dynload_so) >= 68,
+            f"Incomplete Python.framework rejected: only {len(dynload_so)} lib-dynload/*.so, expected 68 (BeeWare 3.15-b3)")
     return {
         "bundleId": bundle_id,
         "shortVersion": short_ver,
         "version": bundle_ver,
         "pinnedTag": PINNED_BEEWARE_PYTHON_TAG,
+        "stdlibEncodingsVerified": True,
+        "dynloadModuleCount": len(dynload_so),
     }
 
 

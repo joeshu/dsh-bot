@@ -19,8 +19,12 @@ export function redactSelfCheckText(raw) {
 
 function toIsoTimestamp(value) {
   if (value === null || value === undefined || value === '') return null
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return new Date(value).toISOString()
+  if (typeof value === 'number') {
+    // F1: Date 只接受 ±8640000000000000 ms；超界毫秒（如纳秒时间戳）会让
+    // toISOString() 抛 RangeError，整片 selfcheck.diagnostics 快照垮掉。
+    if (!Number.isFinite(value) || value <= 0 || value > 8640000000000000) return null
+    const d = new Date(value)
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null
   }
   const str = String(value).trim()
   if (!str) return null
@@ -57,6 +61,7 @@ export function buildSelfCheckDiagnostics({
   nativeToolNames = [],
   developerToolNames = [],
   toolDefinitions = [],
+  toolDefinitionsError = '',
   persistence = null,
   diagnosticsStore = null,
   knowledgeStore = null,
@@ -67,8 +72,22 @@ export function buildSelfCheckDiagnostics({
   terminalStore = null,
   activePlugins = [],
   profileLayers = [],
+  builtinsDiagnostics = null,
   nowMs = Date.now(),
 } = {}) {
+  const sectionErrors = {}
+  const safeCall = (section, fn, fallback) => {
+    try {
+      const value = fn()
+      return value === undefined ? fallback : value
+    } catch (err) {
+      sectionErrors[section] = redactSelfCheckText(err?.message ?? String(err))
+      return fallback
+    }
+  }
+  if (toolDefinitionsError) {
+    sectionErrors.toolRegistry = redactSelfCheckText(toolDefinitionsError)
+  }
   // 1. DSH_HOME read-only accessibility check (never writes a probe file)
   let dshHomeWritable = false
   if (dshHome && existsSync(dshHome)) {
@@ -141,9 +160,11 @@ export function buildSelfCheckDiagnostics({
   const pyodideAvailable = Boolean(
     installAnchor && existsSync(join(installAnchor, 'node_modules', 'pyodide', 'package.json'))
   )
-  const toolRanking = typeof diagnosticsStore?.getToolLatencyRanking === 'function'
-    ? diagnosticsStore.getToolLatencyRanking(50)
-    : []
+  const toolRanking = safeCall('diagnosticsLatency', () => (
+    typeof diagnosticsStore?.getToolLatencyRanking === 'function'
+      ? diagnosticsStore.getToolLatencyRanking(50)
+      : []
+  ), [])
   const pyMetric = Array.isArray(toolRanking)
     ? toolRanking.find((m) => m?.tool === 'python_exec' || m?.name === 'python_exec')
     : null
@@ -152,14 +173,17 @@ export function buildSelfCheckDiagnostics({
     : { recorded: false, calls: 0, avgMs: 0, failures: 0 }
 
   // 6. B6: Diagnostics errors — filter by REAL `recordedAt` (ms) & group Top3 by `source`
-  const allErrors = typeof diagnosticsStore?.listErrors === 'function' ? diagnosticsStore.listErrors(100) : []
-  const errors1h = allErrors.filter((e) => {
+  const allErrors = safeCall('diagnosticsErrors', () => (
+    typeof diagnosticsStore?.listErrors === 'function' ? diagnosticsStore.listErrors(100) : []
+  ), [])
+  const safeErrors = Array.isArray(allErrors) ? allErrors : []
+  const errors1h = safeErrors.filter((e) => {
     const ts = toEpochMs(e?.recordedAt)
     return ts > 0 && (nowMs - ts) <= 3_600_000 && (nowMs - ts) >= -60_000
   })
   const errorCountsBySource = new Map()
   let fileErrors24h = 0
-  for (const e of allErrors) {
+  for (const e of safeErrors) {
     const ts = toEpochMs(e?.recordedAt)
     if (ts > 0 && (nowMs - ts) <= 86_400_000 && (nowMs - ts) >= -60_000) {
       const hay = `${e?.source ?? ''} ${e?.message ?? ''}`
@@ -176,32 +200,60 @@ export function buildSelfCheckDiagnostics({
     .map(([type, count]) => ({ type, count }))
 
   // 7. F7 & F10: Knowledge / RAG index state — real `createdAt` field, real doc chunkCount separate from memories
-  const memories = typeof knowledgeStore?.listMemories === 'function' ? knowledgeStore.listMemories() : []
-  const docs = typeof knowledgeStore?.listDocuments === 'function' ? knowledgeStore.listDocuments() : []
-  const timeline = typeof knowledgeStore?.getTimeline === 'function' ? knowledgeStore.getTimeline({ limit: 1 }) : []
-  const docChunkCount = docs.reduce((sum, d) => sum + Number(d?.chunkCount ?? d?.chunks?.length ?? 0), 0)
-  const lastMemoryWriteMs = toEpochMs(timeline?.[0]?.createdAt ?? memories?.[0]?.updatedAt ?? memories?.[0]?.createdAt ?? 0)
-  const lastMemoryWriteAt = lastMemoryWriteMs > 0 ? new Date(lastMemoryWriteMs).toISOString() : null
+  const memories = safeCall('knowledgeMemories', () => (
+    typeof knowledgeStore?.listMemories === 'function' ? knowledgeStore.listMemories() : []
+  ), [])
+  const docs = safeCall('knowledgeDocuments', () => (
+    typeof knowledgeStore?.listDocuments === 'function' ? knowledgeStore.listDocuments() : []
+  ), [])
+  const timeline = safeCall('knowledgeTimeline', () => (
+    typeof knowledgeStore?.getTimeline === 'function' ? knowledgeStore.getTimeline({ limit: 1 }) : []
+  ), [])
+  const safeMemories = Array.isArray(memories) ? memories : []
+  const safeDocs = Array.isArray(docs) ? docs : []
+  const safeTimeline = Array.isArray(timeline) ? timeline : []
+  const docChunkCount = safeDocs.reduce((sum, d) => sum + Number(d?.chunkCount ?? d?.chunks?.length ?? 0), 0)
+  const lastMemoryWriteMs = toEpochMs(safeTimeline?.[0]?.createdAt ?? safeMemories?.[0]?.updatedAt ?? safeMemories?.[0]?.createdAt ?? 0)
+  const lastMemoryWriteAt = (lastMemoryWriteMs > 0 && lastMemoryWriteMs <= 8640000000000000) ? new Date(lastMemoryWriteMs).toISOString() : null
 
   // 8. B7: Terminal recent history count (exitCode column does not exist in terminal_command_history; never fabricate zeros)
-  const termItems = typeof terminalStore?.searchHistory === 'function' ? terminalStore.searchHistory({ limit: 20 }) : []
+  const termItems = safeCall('terminalHistory', () => (
+    typeof terminalStore?.searchHistory === 'function' ? terminalStore.searchHistory({ limit: 20 }) : []
+  ), [])
   const terminalHistoryCount = Array.isArray(termItems) ? termItems.slice(0, 20).length : 0
 
   // 9. F7 & B2: Scheduler & Backup read-only summaries with normalized ISO timestamps + epoch ms
-  const tasks = typeof automationStore?.listTasks === 'function' ? automationStore.listTasks() : []
-  const agenda = typeof automationStore?.getAgenda === 'function' ? automationStore.getAgenda() : []
-  const unreadFailures = typeof automationStore?.listUnreadFailures === 'function' ? automationStore.listUnreadFailures() : []
-  const rawNextTrigger = agenda?.[0]?.nextRunAt ?? tasks.find((t) => t?.enabled && t?.nextRunAt)?.nextRunAt ?? null
+  const tasks = safeCall('automationTasks', () => (
+    typeof automationStore?.listTasks === 'function' ? automationStore.listTasks() : []
+  ), [])
+  const agenda = safeCall('automationAgenda', () => (
+    typeof automationStore?.getAgenda === 'function' ? automationStore.getAgenda() : []
+  ), [])
+  const unreadFailures = safeCall('automationUnreadFailures', () => (
+    typeof automationStore?.listUnreadFailures === 'function' ? automationStore.listUnreadFailures() : []
+  ), [])
+  const safeTasks = Array.isArray(tasks) ? tasks : []
+  const safeAgenda = Array.isArray(agenda) ? agenda : []
+  const safeUnreadFailures = Array.isArray(unreadFailures) ? unreadFailures : []
+  const rawNextTrigger = safeAgenda?.[0]?.nextRunAt ?? safeTasks.find((t) => t?.enabled && t?.nextRunAt)?.nextRunAt ?? null
   const nextTriggerAt = toIsoTimestamp(rawNextTrigger)
 
-  const backupHistory = typeof backupStore?.listHistory === 'function' ? backupStore.listHistory(5) : []
-  const rawLastBackup = backupHistory?.[0]?.createdAt ?? null
+  const backupHistory = safeCall('backupHistory', () => (
+    typeof backupStore?.listHistory === 'function' ? backupStore.listHistory(5) : []
+  ), [])
+  const safeBackupHistory = Array.isArray(backupHistory) ? backupHistory : []
+  const rawLastBackup = safeBackupHistory?.[0]?.createdAt ?? null
   const lastBackupAtMs = toEpochMs(rawLastBackup)
-  const lastBackupAt = lastBackupAtMs > 0 ? new Date(lastBackupAtMs).toISOString() : null
+  const lastBackupAt = (lastBackupAtMs > 0 && lastBackupAtMs <= 8640000000000000) ? new Date(lastBackupAtMs).toISOString() : null
 
   // 10. B1: Provider router & CostTracker.evaluateBudget() (preserves real keys: dailyBudgetUsd/monthlyBudgetUsd/monthlySpendUsd)
-  const providers = typeof providerRouter?.listProviders === 'function' ? providerRouter.listProviders() : []
-  const budgetEval = typeof costTracker?.evaluateBudget === 'function' ? costTracker.evaluateBudget(nowMs) : null
+  const providers = safeCall('providerRouter', () => (
+    typeof providerRouter?.listProviders === 'function' ? providerRouter.listProviders() : []
+  ), [])
+  const safeProviders = Array.isArray(providers) ? providers : []
+  const budgetEval = safeCall('costTracker', () => (
+    typeof costTracker?.evaluateBudget === 'function' ? costTracker.evaluateBudget(nowMs) : null
+  ), null)
 
   return {
     dshHomeWritable,
@@ -222,12 +274,12 @@ export function buildSelfCheckDiagnostics({
     lastPythonExec,
     recentFileErrors24h: fileErrors24h,
     ragStatus: {
-      memoryCount: memories.length,
-      docCount: docs.length,
+      memoryCount: safeMemories.length,
+      docCount: safeDocs.length,
       chunkCount: docChunkCount,
       lastMemoryWriteAt,
       lastMemoryWriteMs,
-      indexReady: Boolean(knowledgeStore),
+      indexReady: Boolean(knowledgeStore) && !sectionErrors.knowledgeMemories && !sectionErrors.knowledgeDocuments,
     },
     errorTelemetry1h: {
       errorCount1h: errors1h.length,
@@ -236,20 +288,20 @@ export function buildSelfCheckDiagnostics({
     },
     terminalHistoryCount,
     automationSummary: {
-      reachable: Boolean(automationStore),
-      taskCount: tasks.length,
-      todayAgendaCount: agenda.length,
+      reachable: Boolean(automationStore) && !sectionErrors.automationTasks,
+      taskCount: safeTasks.length,
+      todayAgendaCount: safeAgenda.length,
       nextTriggerAt,
-      unreadFailureCount: unreadFailures.length,
+      unreadFailureCount: safeUnreadFailures.length,
     },
     backupSummary: {
-      historyCount: backupHistory.length,
+      historyCount: safeBackupHistory.length,
       lastBackupAt,
       lastBackupAtMs,
-      lastEncrypted: backupHistory?.[0]?.encrypted === true,
+      lastEncrypted: safeBackupHistory?.[0]?.encrypted === true,
     },
     routingSummary: {
-      providerRuleCount: providers.length,
+      providerRuleCount: safeProviders.length,
       budget: budgetEval,
     },
     customEndpointCompat: {
@@ -257,6 +309,8 @@ export function buildSelfCheckDiagnostics({
       module: 'ios-openai-compat-adapter.mjs',
     },
     activePluginLayers: profileLayers.map((l) => l?.packageName).filter(Boolean),
+    builtinsDiagnostics: builtinsDiagnostics ?? null,
+    sectionErrors,
   }
 }
 
@@ -530,27 +584,51 @@ export function evaluateExpandedCheck(id, input = {}) {
       return { id, group: 'TOOL', status: 'pass', evidence: `${input.modules.length} 个工具模块全部加载正常`, fixHint: '' }
     }
     case 'T03': {
-      const nativeOk = input.nativeRouteC === true
+      const nativeLinked = input.nativeRouteC === true
+      const probePassed = input.nativeProbePassed !== undefined ? input.nativeProbePassed === true : nativeLinked
+      const probeError = input.nativeProbeError ? redactSelfCheckText(input.nativeProbeError) : ''
       const sandboxOk = input.pyodideSandbox === true
-      if (!nativeOk && !sandboxOk) {
+      if (nativeLinked && !probePassed) {
+        return {
+          id,
+          group: 'TOOL',
+          status: sandboxOk ? 'warn' : 'fail',
+          evidence: `Route C=已链接但探针失败${probeError ? `（${probeError}）` : ''} · ${sandboxOk ? '沙盒 Pyodide=可用' : 'iOS 沙盒不含 Pyodide'}`,
+          fixHint: 'Frameworks/Python.framework 缺少 PEP 730 stdlib（lib/python3.15/encodings）或 lib-dynload，请重新打包包含完整 stdlib 的 Route C IPA。',
+        }
+      }
+      if (!nativeLinked && !sandboxOk) {
         return { id, group: 'TOOL', status: 'fail', evidence: 'Route C 未链接 · iOS 沙盒不含 Pyodide', fixHint: '安装链接 Python.xcframework 的 Route C 构建。' }
       }
-      if (!nativeOk && sandboxOk) {
+      if (!nativeLinked && sandboxOk) {
         return { id, group: 'TOOL', status: 'warn', evidence: '仅沙盒 Pyodide 可用（Route C 未链接）', fixHint: '如需原生 python_exec 性能，请安装 Route C 构建。' }
       }
-      return { id, group: 'TOOL', status: 'pass', evidence: `Route C=可用 · ${sandboxOk ? '沙盒 Pyodide=可用' : 'iOS 沙盒不含 Pyodide'}`, fixHint: '' }
+      return { id, group: 'TOOL', status: 'pass', evidence: `Route C=可用(探针通过) · ${sandboxOk ? '沙盒 Pyodide=可用' : 'iOS 沙盒不含 Pyodide'}`, fixHint: '' }
     }
     case 'T04': {
       const rtEnabled = input.redteamModeEnabled === true
       const allowed = input.mainSessionBindingAllowed === true
       const approvalKept = input.writeApprovalPreserved !== false
+      const mountError = input.mountError ? redactSelfCheckText(input.mountError) : ''
+      const hostDiverged = rtEnabled && input.hostEnabled === false
       if (rtEnabled && !allowed) {
-        return { id, group: 'TOOL', status: 'fail', evidence: '红队模式已开但 mainSessionBindingAllowed=false', fixHint: '确认内核已合入红队绑定放行补丁并完成工具挂载。' }
+        const reason = mountError
+          ? `挂载失败：${mountError}`
+          : (hostDiverged ? 'Swift 开关与内核开关分叉（内核未挂载）' : 'mainSessionBindingAllowed=false')
+        return {
+          id,
+          group: 'TOOL',
+          status: 'fail',
+          evidence: `redteam_* 注册 ${input.toolCount ?? 0} 项 · ${reason}`,
+          fixHint: mountError
+            ? `红队工具挂载失败（${mountError}），请检查 dsh-purge-safe/lib/redteam/tools.js 兼容性并重启引擎。`
+            : '红队模式已开但工具未成功挂载，请在插件管理页刷新红队状态或重启引擎。',
+        }
       }
       if (rtEnabled && !approvalKept) {
         return { id, group: 'TOOL', status: 'warn', evidence: '红队绑定已放行，但 ask 写审批护栏异常', fixHint: '检查红队审批策略，确保写工具仍需用户审批。' }
       }
-      return { id, group: 'TOOL', status: 'pass', evidence: `红队工具 ${input.toolCount ?? 0} 个 · 主会话绑定放行=${allowed ? '是' : '关'} · ask 写审批保留`, fixHint: '' }
+      return { id, group: 'TOOL', status: 'pass', evidence: `红队工具 ${input.toolCount ?? 0} 个 · 主会话绑定放行=${allowed ? '是' : '关'} · 策略=ask`, fixHint: '' }
     }
     case 'T05': {
       const servers = Array.isArray(input.mcpServers) ? input.mcpServers : []
@@ -622,5 +700,58 @@ export function evaluateExpandedCheck(id, input = {}) {
 
     default:
       return { id, group: 'UNKNOWN', status: 'warn', evidence: '检查未完成（未知检查项）', fixHint: '请更新应用版本。' }
+  }
+}
+
+/**
+ * Mirrors M10 model probe classification in `AppSelfCheckEngine.swift` for unit-testable verification:
+ * distinguishes reasoning-only streams, `finish_reason=length` truncation, and true empty streams.
+ */
+export function classifyModelProbeOutcome({
+  isDefault = true,
+  httpStatus = 200,
+  parsedChunks = 0,
+  nonEmptyContentChars = 0,
+  sawReasoningContent = false,
+  sawRawThinkingBlock = false,
+  finishReason = null,
+  reasoningOnlyChunks = 0,
+  emptyDeltaChunks = 0,
+  usageChunks = 0,
+  streamErrorMessage = null,
+  ttftMs = 0,
+} = {}) {
+  const failSeverity = isDefault ? 'fail' : 'warn'
+  if (streamErrorMessage) {
+    return { status: 'fail', kind: 'stream_error', evidence: `HTTP ${httpStatus} 流内错误：${redactSelfCheckText(streamErrorMessage)}`, fixHint: '检查模型权限、额度或网关配置。' }
+  }
+  if (nonEmptyContentChars > 0) {
+    if (ttftMs > 15_000) return { status: failSeverity, kind: 'slow_15s', evidence: `首字 ${ttftMs} ms (>15s)`, fixHint: '网络或上游慢：首字延迟超过 15 秒预算。' }
+    if (ttftMs > 5_000) return { status: 'warn', kind: 'slow_5s', evidence: `首字 ${ttftMs} ms (>5s)`, fixHint: '首字延迟超过 5 秒预算。' }
+    if (sawRawThinkingBlock) return { status: 'warn', kind: 'raw_thinking', evidence: '检出裸 thinking 块', fixHint: '确认上游兼容层格式。' }
+    return { status: 'pass', kind: 'ok', evidence: `HTTP ${httpStatus} · 有效内容 ${nonEmptyContentChars} 字`, fixHint: '' }
+  }
+  const shape = `finish_reason=${finishReason || 'none'} · 块=${parsedChunks}(reasoning=${reasoningOnlyChunks}/空delta=${emptyDeltaChunks}/usage=${usageChunks})`
+  if (sawReasoningContent) {
+    return {
+      status: failSeverity,
+      kind: 'reasoning_only',
+      evidence: `HTTP ${httpStatus} · 仅返回 reasoning_content，未见正文（${shape}）`,
+      fixHint: '模型仅输出了思考过程而未输出正文，请检查 thinking 参数配置与 max_tokens 预算。',
+    }
+  }
+  if (finishReason === 'length') {
+    return {
+      status: failSeverity,
+      kind: 'truncated_length',
+      evidence: `HTTP ${httpStatus} · 输出被 length 截断且无正文（${shape}）`,
+      fixHint: '模型输出达到 max_tokens 上限前未产出正文，请检查 thinking 开关或放宽探测 token 预算。',
+    }
+  }
+  return {
+    status: failSeverity,
+    kind: 'empty_stream',
+    evidence: `HTTP ${httpStatus} · 上游返回空内容（${shape}）`,
+    fixHint: '上游返回空内容：端点返回 HTTP 200 但缺少有效 choices[].delta.content / message.content，请检查中继是否为 OpenAI 兼容格式。',
   }
 }

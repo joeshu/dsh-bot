@@ -222,7 +222,7 @@ public final class DSBotTeamStore: ObservableObject {
 
     // MARK: - Loopback Session & `/api/bot` Call
 
-    private func resolveSession(forceRefresh: Bool = false) async throws -> (origin: URL, cookieHeader: String?) {
+    private func resolveSession(forceRefresh: Bool = false) async throws -> (origin: URL, cookieHeader: String?, authenticated: Bool) {
         let host = LocalAgentHost.shared
         guard host.rpc() != nil else {
             throw DSBotPluginError.runtimeNotReady
@@ -231,7 +231,7 @@ public final class DSBotTeamStore: ObservableObject {
         cachedOrigin = session.origin
         cachedCookieHeader = session.cookieHeader
         cachedRuntimeGeneration = session.runtimeGeneration
-        return (session.origin, session.cookieHeader)
+        return (session.origin, session.cookieHeader, session.authenticated)
     }
 
     /// Calls `POST /api/bot` with `{endpoint, payload}` (ported from `fish-pocket/app/BotModel.swift:411-426`).
@@ -246,7 +246,11 @@ public final class DSBotTeamStore: ObservableObject {
         var lastStatus = 0
         var lastData = Data()
         for attempt in 0..<2 {
-            let (origin, cookieHeader) = try await resolveSession(forceRefresh: attempt > 0)
+            let (origin, cookieHeader, authenticated) = try await resolveSession(forceRefresh: attempt > 0)
+            // F4: token 未签发（A:0）时不发裸 POST——服务端必回 401，白白多两次请求。
+            guard authenticated else {
+                throw DSBotPluginError.pluginError("本机 ds-bot 插件认证未就绪（token 未签发），请稍后重试或重启 DSH 引擎。")
+            }
             let url = origin.appendingPathComponent("api/bot")
             var req = URLRequest(url: url)
             req.httpMethod = "POST"

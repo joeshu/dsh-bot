@@ -153,6 +153,9 @@ public final class AppSelfCheckStore: ObservableObject {
     // Read-only in-memory context shared with expanded checks (cleared on every run)
     var lastHostNetworkServerDate: Date?
     var lastWebWorkbenchFailed: Bool = false
+    var lastPythonProbeOK: Bool? = nil
+    var lastPythonProbeError: String = ""
+    var lastDiagPrefetchError: String = ""
     var lastISHReady: Bool = true
     var lastISHMissingTools: [String] = []
     var lastWorkspaceWritable: Bool = true
@@ -194,6 +197,9 @@ public final class AppSelfCheckStore: ObservableObject {
 
             self.lastHostNetworkServerDate = nil
             self.lastWebWorkbenchFailed = false
+            self.lastPythonProbeOK = nil
+            self.lastPythonProbeError = ""
+            self.lastDiagPrefetchError = ""
             self.lastISHReady = true
             self.lastISHMissingTools = []
             self.lastWorkspaceWritable = true
@@ -323,6 +329,7 @@ public final class AppSelfCheckStore: ObservableObject {
         // Minimal local Python probe when Route C is linked (5s hard timeout)
         var pyProbeNote = "Route C 已链接"
         var pyOK = true
+        var pyErrText = ""
         do {
             let out = try await EmbeddedPythonRunner.shared.execute(
                 code: "print(1+1)",
@@ -333,10 +340,14 @@ public final class AppSelfCheckStore: ObservableObject {
             )
             pyOK = out.contains("2")
             pyProbeNote = pyOK ? "Python Route C 探针=OK(2)" : "Python Route C 输出异常"
+            if !pyOK { pyErrText = "输出不含 2" }
         } catch {
             pyOK = false
-            pyProbeNote = "Python 探针失败：\(SelfCheckRedactor.redactText(error.localizedDescription))"
+            pyErrText = SelfCheckRedactor.redactText(error.localizedDescription)
+            pyProbeNote = "Python 探针失败：\(pyErrText)"
         }
+        self.lastPythonProbeOK = pyOK
+        self.lastPythonProbeError = pyErrText
 
         appendResult(SelfCheckItemResult(
             id: "engine",
@@ -344,7 +355,7 @@ public final class AppSelfCheckStore: ObservableObject {
             title: "引擎与运行时",
             status: pyOK ? .pass : .warn,
             evidence: "DSH \(dshVer) · Node \(nodeVer) · gen=\(genPrefix) · \(pyProbeNote)",
-            fixHint: pyOK ? "" : "检查 App Bundle 内 Frameworks/Python.framework 是否完整嵌入。",
+            fixHint: pyOK ? "" : "Frameworks/Python.framework 缺少 PEP 730 stdlib（lib/python3.15/encodings）或 lib-dynload，请重新打包包含完整 stdlib 的 Route C IPA。",
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -371,17 +382,37 @@ public final class AppSelfCheckStore: ObservableObject {
             let port = info["port"] as? Int ?? 0
             let rawURL = info["url"] as? String ?? ""
             let authenticated = (info["authenticated"] as? Bool) ?? rawURL.contains("token=")
+            let listenerCount = info["entryUrlListenerCount"] as? Int ?? -1
+            let fbUsed = info["authenticatedUrlFallbackUsed"] as? Bool ?? false
+            let authReason = (info["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let browserPort = AgentBrowserController.shared.allowedSelfInspectionPort ?? 0
             let portMatch = (port > 0 && browserPort == port)
 
             guard ready, port > 0, let entryURL = URL(string: rawURL), entryURL.host == "127.0.0.1" else {
+                self.lastWebWorkbenchFailed = true
                 appendResult(SelfCheckItemResult(
                     id: "web_workbench",
                     category: "routine",
                     title: "本机 Web 工作台",
                     status: .fail,
-                    evidence: "web.ui.info ready=\(ready) port=\(port)",
+                    evidence: "web.ui.info ready=\(ready) port=\(port) reason=\(authReason.isEmpty ? "unknown" : authReason)",
                     fixHint: "当前可能处于恢复模式，退出安全模式并重启 DSH 引擎。",
+                    durationMs: elapsedMs(since: start)
+                ))
+                return
+            }
+
+            let diagMeta = listenerCount >= 0 ? " · L:\(listenerCount) FB:\(fbUsed ? 1 : 0)" : ""
+            if !authenticated {
+                self.lastWebWorkbenchFailed = true
+                let reasonLabel = authReason.isEmpty ? "token-not-issued" : authReason
+                appendResult(SelfCheckItemResult(
+                    id: "web_workbench",
+                    category: "routine",
+                    title: "本机 Web 工作台",
+                    status: .fail,
+                    evidence: "P:\(port) A:0 S:0 C:0\(diagMeta) · 原因=\(reasonLabel) · 浏览器自检端口匹配=\(portMatch ? "是" : "否")",
+                    fixHint: "启动凭据从未签发（A:0，原因：\(reasonLabel)）。请确认 @deepseek-ai/dsh-host-authentication-token 已挂载到 iOS profile 并重启引擎。",
                     durationMs: elapsedMs(since: start)
                 ))
                 return
@@ -396,8 +427,8 @@ public final class AppSelfCheckStore: ObservableObject {
                 category: "routine",
                 title: "本机 Web 工作台",
                 status: ok ? .pass : .fail,
-                evidence: "P:\(port) A:\(authenticated ? 1 : 0) S:\(statusCode) C:\(cookieCount) · 浏览器自检端口匹配=\(portMatch ? "是" : "否")",
-                fixHint: ok ? "" : "回环鉴权未通过（A:\(authenticated ? 1 : 0) S:\(statusCode) C:\(cookieCount)），请先在设置页重启 DSH 引擎后重新运行自检；若仍出现 401，请复制自检报告发给开发者定位。",
+                evidence: "P:\(port) A:1 S:\(statusCode) C:\(cookieCount)\(diagMeta) · 浏览器自检端口匹配=\(portMatch ? "是" : "否")",
+                fixHint: ok ? "" : "回环鉴权未通过（A:1 S:\(statusCode) C:\(cookieCount)），请先在设置页重启 DSH 引擎后重新运行自检；若仍出现 401，请复制自检报告发给开发者定位。",
                 durationMs: elapsedMs(since: start)
             ))
         } catch {
@@ -420,7 +451,7 @@ public final class AppSelfCheckStore: ObservableObject {
         // packages (`!embedded.has(item.name)` in `ios-plugin-manager.mjs`), so query `agent.info`
         // for `builtinPlugins` / `profile.bundles` / `plugins` to inspect pinned builtins accurately.
         let userPlugins = host.installedPlugins
-        var builtinByName: [String: (version: String, enabled: Bool)] = [:]
+        var builtinByName: [String: (version: String, enabled: Bool, userDisabled: Bool)] = [:]
         var activeBundles: Set<String> = []
         if let rpc = host.rpc(), let info = try? await rpc.request("agent.info", timeoutSeconds: 6) {
             if let rows = info["builtinPlugins"] as? [[String: Any]] {
@@ -428,7 +459,8 @@ public final class AppSelfCheckStore: ObservableObject {
                     if let name = row["name"] as? String {
                         let ver = row["version"] as? String ?? ""
                         let en = row["enabled"] as? Bool ?? false
-                        builtinByName[name] = (ver, en)
+                        let ud = row["userDisabled"] as? Bool ?? false
+                        builtinByName[name] = (ver, en, ud)
                     }
                 }
             }
@@ -453,7 +485,13 @@ public final class AppSelfCheckStore: ObservableObject {
             if let b = builtinByName[item.name] {
                 detectedBuiltins += 1
                 let ver = b.version.isEmpty ? item.pin : b.version
-                notes.append("\(item.name)@\(ver)(\(b.enabled ? "开" : "关"))")
+                let stateLabel = b.enabled ? "开" : (b.userDisabled ? "用户停用" : "关")
+                notes.append("\(item.name)@\(ver)(\(stateLabel))")
+                if !b.enabled {
+                    warnings.append(b.userDisabled
+                        ? "\(item.name)@\(ver) 已由用户停用"
+                        : "\(item.name)@\(ver) 当前未激活")
+                }
                 if !b.version.isEmpty && b.version != item.pin {
                     warnings.append("\(item.name) 版本 \(b.version) 与钉版 \(item.pin) 不一致")
                 }
@@ -465,6 +503,10 @@ public final class AppSelfCheckStore: ObservableObject {
                 notes.append("\(found.name)@\(found.version)(\(found.enabled ? "开" : "关"))")
                 if found.version != item.pin {
                     warnings.append("\(found.name) 版本 \(found.version) 与钉版 \(item.pin) 不一致")
+                }
+                // F10: 回退分支里“关”也要报 warning，否则已停用的内置插件会被静默判通过。
+                if !found.enabled {
+                    warnings.append("\(found.name)@\(found.version) 当前未激活")
                 }
             } else {
                 warnings.append("未检出 \(item.name)@\(item.pin)")
@@ -669,26 +711,54 @@ public final class AppSelfCheckStore: ObservableObject {
         currentStepLabel = "检查红队绑定工具与审批护栏…"
         let start = Date()
         let rtEnabled = host.redteamModeEnabled
+        // F8: 缓存 stale-true 时也要刷新重挂，不能只在缓存为“未激活”时才刷新。
+        if rtEnabled {
+            await host.refreshRedteamStatus()
+        }
         var rtInstalled = host.redteamStatus.installed
         var redteamTools: [String] = []
         var bindingTools: [String] = []
         var bindingAllowed = false
+        var hostEnabled = host.redteamStatus.hostEnabled
+        var mountAttempted = host.redteamStatus.mountAttempted
+        var mountError = host.redteamStatus.mountError
+        var compatWarning = host.redteamStatus.compatibilityWarning
         // Query `redteam.status` directly (`agent.info.tools` only returns the static core native/dev tools).
         if let rpc = host.rpc(), let st = try? await rpc.request("redteam.status", timeoutSeconds: 6) {
             if let inst = st["installed"] as? Bool { rtInstalled = inst }
             redteamTools = st["tools"] as? [String] ?? []
             bindingTools = st["mainSessionBindingTools"] as? [String] ?? []
             bindingAllowed = st["mainSessionBindingAllowed"] as? Bool == true
+            if let he = st["hostEnabled"] as? Bool { hostEnabled = he }
+            if let ma = st["mountAttempted"] as? Bool { mountAttempted = ma }
+            if let me = st["mountError"] as? String { mountError = me }
+            if let cw = st["compatibilityWarning"] as? String { compatWarning = cw }
         }
         let hasBinding = !rtEnabled || (bindingAllowed && bindingTools.contains("redteam_engagement_open"))
         let status: SelfCheckStatus = hasBinding ? .pass : .warn
+        let diagSuffix: String
+        if !hasBinding {
+            if !mountError.isEmpty {
+                diagSuffix = " · 挂载失败=\(SelfCheckRedactor.redactText(mountError))"
+            } else if !mountAttempted || !hostEnabled {
+                diagSuffix = " · 内核开关分叉(hostEnabled=\(hostEnabled ? "true" : "false"), attempted=\(mountAttempted ? "true" : "false"))"
+            } else if !compatWarning.isEmpty {
+                diagSuffix = " · 兼容警告=\(SelfCheckRedactor.redactText(compatWarning))"
+            } else {
+                diagSuffix = ""
+            }
+        } else {
+            diagSuffix = ""
+        }
         appendResult(SelfCheckItemResult(
             id: "redteam_approval",
             category: "routine",
             title: "红队绑定与审批护栏",
             status: status,
-            evidence: "红队插件=\(rtInstalled ? "已装" : "未装") · 红队模式=\(rtEnabled ? "开" : "关") · 红队工具数 \(redteamTools.count) · 主会话绑定放行=\(bindingTools.count) 项 · 审批 10 分钟超时看门狗已内置",
-            fixHint: status == .pass ? "" : "主会话未检出 redteam_engagement_open 绑定放行，请确认内核已合入红队绑定放行补丁并启用红队工具挂载。",
+            evidence: "红队插件=\(rtInstalled ? "已装" : "未装") · 红队模式=\(rtEnabled ? "开" : "关")(内核=\(hostEnabled ? "开" : "关")) · 红队工具数 \(redteamTools.count) · 主会话绑定放行=\(bindingTools.count) 项\(diagSuffix)",
+            fixHint: status == .pass ? "" : (!mountError.isEmpty
+                ? "红队工具挂载失败（\(SelfCheckRedactor.redactText(mountError))），请核对 dsh-purge-safe 兼容状态后重启引擎。"
+                : "主会话未检出 redteam_engagement_open 绑定放行，请在插件管理页刷新红队状态并重启引擎。"),
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -845,15 +915,15 @@ public final class AppSelfCheckStore: ObservableObject {
         req.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        // M03: Fixed short probe prompt (identical across all models, zero user history)
-        let payload: [String: Any] = [
-            "model": target.modelId,
-            "stream": true,
-            "max_tokens": 16,
-            "temperature": 0,
-            "messages": [
-                ["role": "user", "content": Self.fixedProbePrompt],
-            ],
+        // M03: Fixed short probe prompt (identical across all models, zero user history).
+        // Match production chat request shape via `provider.modelFields(...)` (e.g. thinking.disabled for deepseek-flash)
+        // and allow 64 tokens so non-thinking / short greeting responses never truncate before emitting content.
+        var payload: [String: Any] = (try? provider.modelFields(target.modelId)) ?? ["model": target.modelId]
+        payload["stream"] = true
+        payload["max_tokens"] = 64
+        payload["temperature"] = 0
+        payload["messages"] = [
+            ["role": "user", "content": Self.fixedProbePrompt],
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
@@ -908,6 +978,10 @@ public final class AppSelfCheckStore: ObservableObject {
             var nonEmptyContentChars = 0
             var sawReasoningContent = false
             var sawRawThinkingBlock = false
+            var lastFinishReason: String?
+            var reasoningOnlyChunks = 0
+            var emptyDeltaChunks = 0
+            var usageChunks = 0
             var streamErrorMessage: String?
             let isSSE = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/event-stream")
 
@@ -933,9 +1007,15 @@ public final class AppSelfCheckStore: ObservableObject {
                         streamErrorMessage = errMsg
                         break
                     }
+                    if let fr = parsed.finishReason, !fr.isEmpty { lastFinishReason = fr }
+                    if parsed.hasUsage { usageChunks += 1 }
                     if parsed.contentChars > 0 {
                         if ttftMs == nil { ttftMs = elapsedMs(since: start) }
                         nonEmptyContentChars += parsed.contentChars
+                    } else if parsed.hasReasoningContent {
+                        reasoningOnlyChunks += 1
+                    } else if parsed.isEmptyDelta {
+                        emptyDeltaChunks += 1
                     }
                     if parsed.hasReasoningContent { sawReasoningContent = true }
                     if parsed.hasRawThinkingBlock { sawRawThinkingBlock = true }
@@ -955,6 +1035,10 @@ public final class AppSelfCheckStore: ObservableObject {
                     nonEmptyContentChars = parsed.contentChars
                     sawReasoningContent = parsed.hasReasoningContent
                     sawRawThinkingBlock = parsed.hasRawThinkingBlock
+                    lastFinishReason = parsed.finishReason
+                    if parsed.hasUsage { usageChunks = 1 }
+                    if parsed.contentChars == 0 && parsed.hasReasoningContent { reasoningOnlyChunks = 1 }
+                    else if parsed.isEmptyDelta { emptyDeltaChunks = 1 }
                 }
             }
 
@@ -1000,13 +1084,26 @@ public final class AppSelfCheckStore: ObservableObject {
                     durationMs: totalMs
                 ))
             } else {
+                let shapeSummary = "finish_reason=\(lastFinishReason ?? "none") · 块=\(parsedChunks)(reasoning=\(reasoningOnlyChunks)/空delta=\(emptyDeltaChunks)/usage=\(usageChunks))"
+                let emptyEvidence: String
+                let emptyHint: String
+                if sawReasoningContent {
+                    emptyEvidence = "\(safeHost) · HTTP \(http.statusCode) · 仅返回 reasoning_content，未见正文（\(shapeSummary)）"
+                    emptyHint = "模型仅输出了思考过程而未输出正文，请检查 thinking 参数配置与探测 max_tokens 预算。"
+                } else if lastFinishReason == "length" {
+                    emptyEvidence = "\(safeHost) · HTTP \(http.statusCode) · 输出被 length 截断且无正文（\(shapeSummary)）"
+                    emptyHint = "模型输出在达到 max_tokens 上限前未产出正文，请检查 thinking 开关或放宽探测 token 预算。"
+                } else {
+                    emptyEvidence = "\(safeHost) · HTTP \(http.statusCode) · 上游返回空内容（\(shapeSummary)）"
+                    emptyHint = "上游返回空内容：端点返回 HTTP 200 但缺少有效 choices[].delta.content / message.content，请检查中继是否为 OpenAI 兼容格式。"
+                }
                 appendResult(SelfCheckItemResult(
                     id: "model_\(target.id)",
                     category: "aiModels",
                     title: "模型：\(target.modelId)",
                     status: failSeverity,
-                    evidence: "\(safeHost) · HTTP \(http.statusCode) · 上游返回空内容（已解析 \(parsedChunks) 个 JSON 块）",
-                    fixHint: "上游返回空内容：端点返回 HTTP 200 但缺少有效 choices[].delta.content / message.content，请检查中继是否为 OpenAI 兼容格式。",
+                    evidence: emptyEvidence,
+                    fixHint: emptyHint,
                     durationMs: totalMs
                 ))
             }
@@ -1087,6 +1184,9 @@ public final class AppSelfCheckStore: ObservableObject {
         let contentChars: Int
         let hasReasoningContent: Bool
         let hasRawThinkingBlock: Bool
+        let finishReason: String?
+        let hasUsage: Bool
+        let isEmptyDelta: Bool
         let errorMessage: String?
     }
 
@@ -1095,6 +1195,7 @@ public final class AppSelfCheckStore: ObservableObject {
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
+        let hasUsage = obj["usage"] != nil && !(obj["usage"] is NSNull)
         if let err = obj["error"] {
             let msg: String
             if let dict = err as? [String: Any], let m = dict["message"] as? String {
@@ -1104,11 +1205,12 @@ public final class AppSelfCheckStore: ObservableObject {
             } else {
                 msg = "upstream error"
             }
-            return ProbeChunkSummary(contentChars: 0, hasReasoningContent: false, hasRawThinkingBlock: false, errorMessage: msg)
+            return ProbeChunkSummary(contentChars: 0, hasReasoningContent: false, hasRawThinkingBlock: false, finishReason: nil, hasUsage: hasUsage, isEmptyDelta: false, errorMessage: msg)
         }
         guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else {
-            return ProbeChunkSummary(contentChars: 0, hasReasoningContent: false, hasRawThinkingBlock: false, errorMessage: nil)
+            return ProbeChunkSummary(contentChars: 0, hasReasoningContent: false, hasRawThinkingBlock: false, finishReason: nil, hasUsage: hasUsage, isEmptyDelta: !hasUsage, errorMessage: nil)
         }
+        let finishReason = first["finish_reason"] as? String
         let container = (first["delta"] as? [String: Any]) ?? (first["message"] as? [String: Any]) ?? first
         var contentChars = 0
         var sawRawThinking = false
@@ -1128,10 +1230,14 @@ public final class AppSelfCheckStore: ObservableObject {
         }
         let hasReasoning = ((container["reasoning_content"] as? String)?.isEmpty == false)
             || ((container["reasoning"] as? String)?.isEmpty == false)
+        let isEmptyDelta = (contentChars == 0 && !hasReasoning && !sawRawThinking)
         return ProbeChunkSummary(
             contentChars: contentChars,
             hasReasoningContent: hasReasoning,
             hasRawThinkingBlock: sawRawThinking,
+            finishReason: finishReason,
+            hasUsage: hasUsage,
+            isEmptyDelta: isEmptyDelta,
             errorMessage: nil
         )
     }

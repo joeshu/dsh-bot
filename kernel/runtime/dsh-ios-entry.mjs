@@ -11,7 +11,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { runV4Profile } from './v4-profile-boot.mjs'
 import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs'
 import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
-import { enableBuiltins } from './ios-host-package/builtins.mjs'
+import { enableBuiltins, readBuiltinsState, setBuiltinUserDisabled } from './ios-host-package/builtins.mjs'
 import { PINS as BUILTIN_PINS } from './ios-host-package/pins.mjs'
 import { buildSelfCheckDiagnostics } from './selfcheck-evaluators.mjs'
 import {
@@ -1285,8 +1285,10 @@ async function boot() {
   const bundles = [PROFILE_BUNDLE, ...currentBundles.filter((name) => name !== PROFILE_BUNDLE)]
   if (bundles.join('\n') !== currentBundles.join('\n')) writeProfileBundles(PROFILE_DIR, manifest, bundles)
   if (!safeMode) {
-    // Auto-enable pinned builtins (e.g. dsh-image-gen@0.11.4, ds-bot@0.3.8) ONCE on first boot (tracked in builtins.json);
-    // if the user disables a builtin later in Plugin Manager, it stays disabled on all future boots.
+    // Auto-enable pinned builtins (e.g. dsh-image-gen@0.11.4, ds-bot@0.3.8) on first boot and
+    // reconcile missing manifest bundles on subsequent boots unless explicitly user-disabled.
+    const builtinWarnings = []
+    let builtinReport = null
     await enableBuiltins({
       setBundleEnabled: async (name, enabled) => {
         if (!enabled) return
@@ -1299,7 +1301,20 @@ async function boot() {
           writeProfileBundles(PROFILE_DIR, latest, [...existing, name])
         }
       },
-    }, PROFILE_DIR)
+    }, PROFILE_DIR, {
+      currentBundles: manifest.dsh?.profile?.bundles ?? [],
+      warn: (message) => {
+        builtinWarnings.push(message)
+        try { console.warn(`[dsbot-builtins] ${message}`) } catch {}
+      },
+      onReport: (report) => {
+        builtinReport = report
+      },
+    })
+    runtime.lastBuiltinsAttempt = {
+      ...(builtinReport ?? { enabled: [], reconciled: [], skippedUserDisabled: [], errors: {} }),
+      warnings: builtinWarnings,
+    }
     manifest = readProfileManifest('dsh', PROFILE_DIR)
   }
   const profile = loadProfileDirectory('dsh', PROFILE_DIR, INSTALL_ANCHOR, { userLayer: !safeMode })
@@ -1336,6 +1351,23 @@ async function boot() {
     },
   })
   ctx = application.ctx
+  try {
+    const authEntries = []
+    const probePort = ctx?.webServer?.port
+    if (Number.isInteger(probePort) && probePort > 0 && typeof ctx?.emit === 'function') {
+      ctx.emit('webserver/entry-url', `http://127.0.0.1:${probePort}/`, authEntries)
+    }
+    const loaderRows = typeof ctx?.loader?.entries === 'function' ? [...ctx.loader.entries()] : []
+    const authRow = loaderRows.find((e) => e?.options?.name === '@deepseek-ai/dsh-host-authentication-token')
+    ctx?.logger?.info?.(
+      `[dsbot-auth] authentication-token mounted=${Boolean(authRow)} state=${authRow?.fiber?.state ?? 'none'} entryUrlListeners=${authEntries.length} port=${probePort ?? 0}`
+    )
+    if (runtime.lastBuiltinsAttempt?.warnings?.length) {
+      for (const w of runtime.lastBuiltinsAttempt.warnings) {
+        ctx?.logger?.warn?.(`[dsbot-builtins] ${w}`)
+      }
+    }
+  } catch {}
   ctx.on('tools/pre-execute', async (execution, next) => {
     const name = String(execution?.name ?? '')
     if (!name.startsWith('redteam_')) return typeof next === 'function' ? next() : { kind: 'allow' }
@@ -1767,30 +1799,53 @@ async function boot() {
 
 const webUiInfo = () => {
   const port = ctx?.webServer?.port
-  if (!Number.isInteger(port) || port <= 0) return { ready: false, listening: false, url: '', port: 0, authenticated: false }
+  if (!Number.isInteger(port) || port <= 0) {
+    return { ready: false, listening: false, url: '', port: 0, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, reason: 'no-port' }
+  }
   const baseUrl = `http://127.0.0.1:${port}/`
   const listener = ctx?.webServer?.server
   const listening = listener ? listener.listening !== false : true
   if (!listening) {
-    return { ready: false, listening: false, url: '', baseUrl, port, authenticated: false, reason: 'listener-closed' }
+    return { ready: false, listening: false, url: '', baseUrl, port, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, reason: 'listener-closed' }
   }
   // DSH 0.2.3-alpha.2 (@deepseek-ai/dsh-host-authentication-token) publishes the
   // launch-tokenized browser entry URL via the synchronous `webserver/entry-url`
   // Cordis event rather than `ctx.connection.authenticatedUrl`.
   let authUrl = baseUrl
+  let entryUrlListenerCount = 0
   if (typeof ctx?.emit === 'function') {
     const entries = []
     try {
       ctx.emit('webserver/entry-url', baseUrl, entries)
     } catch {}
+    entryUrlListenerCount = entries.length
     const preferred = entries.find((e) => typeof e?.url === 'string' && e.url.includes('token='))
       ?? entries.find((e) => typeof e?.url === 'string' && e.url.length > 0)
     if (preferred?.url) authUrl = preferred.url
   }
+  let authenticatedUrlFallbackUsed = false
   if (authUrl === baseUrl && typeof ctx?.connection?.authenticatedUrl === 'function') {
-    authUrl = ctx.connection.authenticatedUrl(baseUrl)
+    authenticatedUrlFallbackUsed = true
+    try {
+      const fb = ctx.connection.authenticatedUrl(baseUrl)
+      if (typeof fb === 'string' && fb.length > 0) {
+        authUrl = fb
+      }
+    } catch {}
   }
-  return { ready: true, listening: true, url: authUrl, baseUrl, port, authenticated: authUrl !== baseUrl }
+  const authenticated = authUrl !== baseUrl
+  const reason = authenticated ? '' : (entryUrlListenerCount === 0 ? 'no-entry-url-listener' : 'token-missing-in-entry-url')
+  return {
+    ready: true,
+    listening: true,
+    url: authUrl,
+    baseUrl,
+    port,
+    authenticated,
+    entryUrlListenerCount,
+    authenticatedUrlFallbackUsed,
+    reason,
+  }
 }
 
 const HOST_DSH_VERSION = (() => {
@@ -1821,36 +1876,108 @@ const runtimeInfo = () => ({
   pluginIndexFormat: 1, safeMode: workerData?.safeMode === true,
   bootError: typeof workerData?.lastBootError === 'string' ? workerData.lastBootError : '',
   plugins: runtime.activePlugins,
-  builtinPlugins: Object.entries(BUILTIN_PINS)
-    .filter(([, pin]) => pin?.builtin === true)
-    .map(([name, pin]) => {
-      const layerLoaded = runtime.profile?.layers?.some((layer) => layer.packageName === name) === true
-      const active = (runtime.activePlugins ?? []).includes(name) || layerLoaded
-      return { name, version: String(pin.version ?? ''), enabled: active, builtin: true }
-    }),
+  builtinPlugins: (() => {
+    const bState = readBuiltinsState(PROFILE_DIR)
+    return Object.entries(BUILTIN_PINS)
+      .filter(([, pin]) => pin?.builtin === true)
+      .map(([name, pin]) => {
+        const layerLoaded = runtime.profile?.layers?.some((layer) => layer.packageName === name) === true
+        const active = (runtime.activePlugins ?? []).includes(name) || layerLoaded
+        return {
+          name,
+          version: String(pin.version ?? ''),
+          enabled: active,
+          userDisabled: bState.userDisabled?.[name] === true,
+          builtin: true,
+        }
+      })
+  })(),
   tools: [...NATIVE_TOOL_NAMES, ...DEVELOPER_TOOL_NAMES],
 })
 rpc.handle('agent.info', async () => runtimeInfo())
 rpc.handle('web.ui.info', async () => webUiInfo())
-rpc.handle('selfcheck.diagnostics', async () => buildSelfCheckDiagnostics({
-  dshHome: DSH_HOME,
-  installAnchor: INSTALL_ANCHOR,
-  profileDir: PROFILE_DIR,
-  liveConfig,
-  nativeToolNames: NATIVE_TOOL_NAMES,
-  developerToolNames: DEVELOPER_TOOL_NAMES,
-  toolDefinitions: typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : [],
-  persistence: runtime.persistence,
-  diagnosticsStore: batch3Diagnostics,
-  knowledgeStore: batch2Knowledge,
-  providerRouter: batch1ProviderRouter,
-  costTracker: batch1CostTracker,
-  automationStore: batch2Automation,
-  backupStore: batch3Backup,
-  terminalStore: batch2Terminal,
-  activePlugins: runtime.activePlugins ?? [],
-  profileLayers: runtime.profile?.layers ?? [],
-}))
+rpc.handle('selfcheck.diagnostics', async () => {
+  let toolDefs = []
+  let toolDefsError = ''
+  try {
+    toolDefs = typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : []
+  } catch (err) {
+    toolDefsError = err instanceof Error ? err.message : String(err)
+  }
+  let builtinsDiag = null
+  try {
+    const bState = readBuiltinsState(PROFILE_DIR)
+    const manifestSnap = readProfileManifest('dsh', PROFILE_DIR)
+    const manifestBundles = manifestSnap?.dsh?.profile?.bundles ?? []
+    const installedInNodeModules = {}
+    for (const [name, pin] of Object.entries(BUILTIN_PINS)) {
+      if (pin?.builtin !== true) continue
+      installedInNodeModules[name] = existsSync(join(INSTALL_ANCHOR, 'node_modules', name, 'package.json'))
+        || existsSync(join(PROFILE_DIR, 'node_modules', name, 'package.json'))
+    }
+    builtinsDiag = {
+      recordExists: bState.exists,
+      autoEnabledOnce: bState.autoEnabledOnce,
+      userDisabled: bState.userDisabled,
+      recordError: bState.rawError,
+      manifestBundles,
+      installedInNodeModules,
+      lastAttempt: runtime.lastBuiltinsAttempt ?? null,
+    }
+  } catch {}
+  return buildSelfCheckDiagnostics({
+    dshHome: DSH_HOME,
+    installAnchor: INSTALL_ANCHOR,
+    profileDir: PROFILE_DIR,
+    liveConfig,
+    nativeToolNames: NATIVE_TOOL_NAMES,
+    developerToolNames: DEVELOPER_TOOL_NAMES,
+    toolDefinitions: toolDefs,
+    toolDefinitionsError: toolDefsError,
+    persistence: runtime.persistence,
+    diagnosticsStore: batch3Diagnostics,
+    knowledgeStore: batch2Knowledge,
+    providerRouter: batch1ProviderRouter,
+    costTracker: batch1CostTracker,
+    automationStore: batch2Automation,
+    backupStore: batch3Backup,
+    terminalStore: batch2Terminal,
+    activePlugins: runtime.activePlugins ?? [],
+    profileLayers: runtime.profile?.layers ?? [],
+    builtinsDiagnostics: builtinsDiag,
+  })
+})
+rpc.handle('plugins.builtin.setEnabled', async ({ name, enabled } = {}) => {
+  const pkgName = String(name ?? '').trim()
+  const pin = BUILTIN_PINS[pkgName]
+  if (!pin || pin.builtin !== true) {
+    throw new Error(`插件 ${pkgName || '(空)'} 不是可切换的内置插件`)
+  }
+  if (typeof enabled !== 'boolean') {
+    throw new TypeError('enabled must be a boolean')
+  }
+  // m3: 恢复模式下只能停用，不能启用（与 setPluginEnabled 的 safe-mode 门禁一致）。
+  if (workerData?.safeMode === true && enabled) {
+    throw new Error('恢复模式下只能停用内置插件')
+  }
+  // F3: 先写清单再写记录——清单写失败时记录不动，避免“记录称已停用、清单
+  // 里还在”的半 applied 状态（下次启动仍会加载该插件）。
+  const latest = readProfileManifest('dsh', PROFILE_DIR)
+  const existing = latest.dsh?.profile?.bundles ?? [PROFILE_BUNDLE]
+  const nextBundles = enabled
+    ? (existing.includes(pkgName) ? existing : [...existing, pkgName])
+    : existing.filter((item) => item !== pkgName || item === PROFILE_BUNDLE)
+  writeProfileBundles(PROFILE_DIR, latest, nextBundles)
+  await setBuiltinUserDisabled(PROFILE_DIR, pkgName, !enabled)
+  runtime.profileRestartRequired = true
+  return {
+    name: pkgName,
+    enabled,
+    userDisabled: !enabled,
+    restartRequired: true,
+    restartReason: enabled ? `已启用内置插件 ${pkgName}，重启引擎后生效。` : `已停用内置插件 ${pkgName}，重启引擎后生效。`,
+  }
+})
 // v4 two-stage services -------------------------------------------------
 // wireV4Services() is called from boot() (Stage A) AFTER `ctx` is assigned
 // by runV4Profile(). It must NOT run at module top-level: `ctx` is still
@@ -2024,6 +2151,17 @@ async function runPostReadyMaintenance({ profile, safeMode }) {
   if (!safeMode && redteamStatus().installed) {
     try { await ensureRedteamPresetRegistered() } catch (error) {
       ctx?.logger?.warn?.(`Post-ready redteam preset registration skipped: ${String(error)}`)
+    }
+    if (runtime.redteamToolsEnabled || process.env.DS_BOT_IOS_REDTEAM_ENABLED === '1') {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const st = await setRedteamToolsMounted(true)
+          if (st.toolCount > 0) break
+        } catch (error) {
+          ctx?.logger?.warn?.(`Post-ready redteam mount attempt ${attempt + 1} failed: ${String(error)}`)
+        }
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 300))
+      }
     }
   }
   // v4 Stage B: start Batch 2 AutomationSchedulerStore background trigger loop
@@ -3691,6 +3829,7 @@ let redteamToolsFork = null
 let redteamPresetDisposer = null
 let redteamMountInFlight = null
 let redteamMountError = ''
+let redteamMountAttempted = false
 let redteamMountDurationMs = 0
 let redteamSkillsCache = { dir: '', mtimeMs: 0, count: 0 }
 
@@ -3774,11 +3913,14 @@ function redteamSkillsCount() {
 }
 
 async function performSetRedteamToolsMounted(enabled) {
+  if (enabled === true) redteamMountAttempted = true
   runtime.redteamToolsEnabled = enabled === true
   process.env.DS_BOT_IOS_REDTEAM_ENABLED = runtime.redteamToolsEnabled ? '1' : '0'
   if (!enabled) {
     redteamMountError = ''
     redteamMountDurationMs = 0
+    // m6: 停用即结束当前启用周期，mountAttempted 复位，下次启用重新计数。
+    redteamMountAttempted = false
     runtime.redteamApprovalGrants.clear()
     for (const policy of runtime.redteamTurnPolicies.values()) policy.enabled = false
     disposeRedteamPreset()
@@ -3861,6 +4003,8 @@ function redteamStatus() {
     webPermissions: { ...runtime.redteamWebPermissions },
     webWorkbenchSupported: runtime.redteamCompatibility.webWorkbenchAvailable === true && webLayerActive,
     compatibilityWarning: compatibilityWarning ?? '',
+    mountError: redteamMountError || '',
+    mountAttempted: redteamMountAttempted,
     toolCount: tools.length,
     tools,
     mainSessionBindingAllowed: mainSessionBindingTools.length === REDTEAM_BINDING_TOOL_NAMES.size && mainSessionBindingTools.includes('redteam_engagement_open'),

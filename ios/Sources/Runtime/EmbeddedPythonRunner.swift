@@ -16,13 +16,34 @@ public actor EmbeddedPythonRunner {
 
     private var activeKey: ActiveKey?
 
-    private static func resolvePythonHome() -> String? {
-        guard let frameworksURL = Bundle.main.privateFrameworksURL else { return nil }
-        let fw = frameworksURL.appendingPathComponent("Python.framework", isDirectory: true)
-        if FileManager.default.fileExists(atPath: fw.path) {
-            return fw.path
+    private static func resolvePythonHome() -> (home: String?, missingReason: String?) {
+        guard let frameworksURL = Bundle.main.privateFrameworksURL else {
+            return (nil, "App Bundle 缺少 PrivateFrameworks 目录。")
         }
-        return nil
+        let fw = frameworksURL.appendingPathComponent("Python.framework", isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fw.path) else {
+            return (nil, "App Bundle 中缺少 Frameworks/Python.framework（请确认 Embed optional native Python.xcframework stdlib 构建阶段已执行）。")
+        }
+        let encodingsInit = fw
+            .appendingPathComponent("lib", isDirectory: true)
+            .appendingPathComponent("python3.15", isDirectory: true)
+            .appendingPathComponent("encodings", isDirectory: true)
+            .appendingPathComponent("__init__.py")
+        guard fm.fileExists(atPath: encodingsInit.path) else {
+            return (nil, "Frameworks/Python.framework 缺少 PEP 730 stdlib（lib/python3.15/encodings/__init__.py），请重新打包包含 stdlib 与 lib-dynload 的 Route C IPA。")
+        }
+        // m2: 只查 encodings 不够——.so 全丢时 encodings 还在，探针纯 Python 能过，
+        // import _json 才会炸；dynload 也要查。
+        let dynloadDir = fw
+            .appendingPathComponent("lib", isDirectory: true)
+            .appendingPathComponent("python3.15", isDirectory: true)
+            .appendingPathComponent("lib-dynload", isDirectory: true)
+        let dynloadContents = (try? fm.contentsOfDirectory(atPath: dynloadDir.path)) ?? []
+        guard dynloadContents.contains(where: { $0.hasSuffix(".so") }) else {
+            return (nil, "Frameworks/Python.framework 缺少 PEP 730 lib-dynload 扩展模块（lib/python3.15/lib-dynload/*.so），请重新打包包含 68 个 .so 的 Route C IPA。")
+        }
+        return (fw.path, nil)
     }
 
     public func execute(
@@ -42,10 +63,11 @@ public actor EmbeddedPythonRunner {
         guard !trimmed.isEmpty, code.utf8.count <= 64_000, !code.unicodeScalars.contains(where: { $0.value == 0 }) else {
             throw IPCFrameError.remoteError(code: -32602, message: "Python 代码不能为空、不能包含 NUL，且不能超过 64 KiB。")
         }
-        guard let pythonHome = Self.resolvePythonHome() else {
+        let resolvedHome = Self.resolvePythonHome()
+        guard let pythonHome = resolvedHome.home else {
             throw IPCFrameError.remoteError(
                 code: -32000,
-                message: "App Bundle 中缺少 Frameworks/Python.framework（请确认 Embed optional native Python.xcframework stdlib 构建阶段已执行）。"
+                message: resolvedHome.missingReason ?? "App Bundle 中缺少 Python.framework 或 PEP 730 stdlib。"
             )
         }
 

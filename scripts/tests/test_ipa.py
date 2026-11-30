@@ -317,8 +317,15 @@ class IPARegressionTests(unittest.TestCase):
                     archive.writestr(py_fw + "Python", b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
                 if python_framework.get("plist") is not None:
                     archive.writestr(py_fw + "Info.plist", plistlib.dumps(python_framework["plist"]))
+                if python_framework.get("include_stdlib", False):
+                    archive.writestr(py_fw + "lib/python3.15/encodings/__init__.py", b"# PEP 730 stdlib encodings")
                 if python_framework.get("include_dynload", False):
-                    archive.writestr(py_fw + "python-stdlib/lib-dynload/_json.cpython-315-iphoneos.so", b"dynload")
+                    # m1: 好包夹具要写满 68 个 .so（BeeWare 3.15-b3 设备片实数），
+                    # 否则门禁的 >= 68 断言会把好包也拒掉；dynload_count 可压小以测截断。
+                    dynload_count = int(python_framework.get("dynload_count", 68))
+                    archive.writestr(py_fw + "lib/python3.15/lib-dynload/_json.cpython-315-iphoneos.so", b"dynload")
+                    for i in range(1, dynload_count):
+                        archive.writestr(py_fw + f"lib/python3.15/lib-dynload/_dynload_{i:02d}.cpython-315-iphoneos.so", b"dynload")
             if ffmpeg_framework:
                 ff_fw = base + "Frameworks/FFmpeg.framework/"
                 archive.writestr(ff_fw, b"")
@@ -382,12 +389,15 @@ class IPARegressionTests(unittest.TestCase):
                 "CFBundleVersion": "3.15.1",
                 "MinimumOSVersion": "13.0",
             },
+            "include_stdlib": True,
             "include_dynload": True,
         })
         report = ipa.inspect(self.path)
         self.assertEqual(report["runtime"]["pythonFramework"]["bundleId"], "org.python.python")
         self.assertEqual(report["runtime"]["pythonFramework"]["pinnedTag"], "3.15-b3")
         self.assertEqual(report["runtime"]["pythonFramework"]["shortVersion"], "3.15.1")
+        self.assertTrue(report["runtime"]["pythonFramework"]["stdlibEncodingsVerified"])
+        self.assertEqual(report["runtime"]["pythonFramework"]["dynloadModuleCount"], 68)
 
     def test_rejects_ffmpeg_and_unpinned_python_frameworks(self):
         cases = [
@@ -417,6 +427,40 @@ class IPARegressionTests(unittest.TestCase):
                     "CFBundleVersion": "3.15.2",
                 },
             }}, "missing Python.framework/Python binary"),
+            ("python-missing-stdlib", {"python_framework": {
+                "include_stdlib": False,
+                "include_dynload": True,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.1",
+                    "CFBundleVersion": "3.15.1",
+                },
+            }}, "missing PEP 730 stdlib"),
+            ("python-missing-dynload", {"python_framework": {
+                "include_stdlib": True,
+                "include_dynload": False,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.1",
+                    "CFBundleVersion": "3.15.1",
+                },
+            }}, r"only 0 lib-dynload/\*\.so, expected 68"),
+            ("python-truncated-dynload", {"python_framework": {
+                "include_stdlib": True,
+                "include_dynload": True,
+                "dynload_count": 1,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.1",
+                    "CFBundleVersion": "3.15.1",
+                },
+            }}, r"only 1 lib-dynload/\*\.so, expected 68"),
         ]
         for label, kwargs, pattern in cases:
             with self.subTest(case=label):

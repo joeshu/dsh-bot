@@ -23,7 +23,7 @@ int dsbot_python_runtime_available(void);
  * @param code           UTF-8 Python source code (non-empty, <= 64 KiB)
  * @param length         Byte length of code
  * @param timeout_ms     Hard execution timeout in milliseconds (e.g. 45000)
- * @param python_home    Path to Python.framework root (containing python-stdlib/)
+ * @param python_home    Path to Python.framework root (PEP 730 layout: containing lib/python3.15/ and lib/python3.15/lib-dynload/)
  * @param workspace_dir  Optional sandboxed workspace files/ directory (currently unused; no host FS write by default)
  */
 DSBotPythonResult dsbot_execute_python(

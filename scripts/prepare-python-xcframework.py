@@ -54,11 +54,29 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def locate_stdlib_dirs(xcframework_root: Path) -> list[Path]:
+    """Locate PEP 730 stdlib directories (e.g. Python.xcframework/lib/python3.15) containing encodings/__init__.py."""
+    candidates: list[Path] = []
+    direct = xcframework_root / "lib" / "python3.15"
+    if (direct / "encodings" / "__init__.py").is_file():
+        candidates.append(direct)
+    if not candidates:
+        for enc_init in xcframework_root.rglob("encodings/__init__.py"):
+            stdlib_dir = enc_init.parent.parent
+            if stdlib_dir not in candidates:
+                candidates.append(stdlib_dir)
+    return candidates
+
+
 def prune_stdlib(xcframework_root: Path) -> int:
+    stdlib_dirs = locate_stdlib_dirs(xcframework_root)
+    if not stdlib_dirs:
+        raise SystemExit(
+            f"PEP 730 Python stdlib (lib/python3.15/encodings/__init__.py) not found under {xcframework_root}; "
+            "refusing to silently skip pruning."
+        )
     removed_bytes = 0
-    for stdlib in xcframework_root.rglob("python-stdlib"):
-        if not stdlib.is_dir():
-            continue
+    for stdlib in stdlib_dirs:
         for name in PRUNE_STDLIB_DIRS:
             target = stdlib / name
             if target.is_dir():
@@ -80,7 +98,7 @@ def main() -> None:
     parser.add_argument("--tag", default=DEFAULT_TAG, help=f"BeeWare release tag (default: {DEFAULT_TAG})")
     parser.add_argument("--asset", default=DEFAULT_ASSET, help=f"Release tarball filename (default: {DEFAULT_ASSET})")
     parser.add_argument("--sha256", default=DEFAULT_SHA256, help="Expected SHA-256 hex digest of the tarball")
-    parser.add_argument("--keep-tests", action="store_true", help="Do not prune test/tkinter/idlelib from python-stdlib")
+    parser.add_argument("--keep-tests", action="store_true", help="Do not prune test/tkinter/idlelib from lib/python3.15")
     args = parser.parse_args()
 
     url = f"https://github.com/beeware/Python-Apple-support/releases/download/{args.tag}/{args.asset}"

@@ -415,7 +415,7 @@ public final class ImageGenStore: ObservableObject {
 
     /// Resolves local DSH Web origin & session cookie via the shared `LocalAgentHost` broker
     /// so ImageGen shares the coalesced session cache and early-boot `A:0` retry logic.
-    private func resolvePluginSession() async throws -> (origin: URL, cookieHeader: String?) {
+    private func resolvePluginSession() async throws -> (origin: URL, cookieHeader: String?, authenticated: Bool) {
         let host = LocalAgentHost.shared
         guard host.rpc() != nil else {
             throw ImageGenPluginError.runtimeNotReady
@@ -424,7 +424,7 @@ public final class ImageGenStore: ObservableObject {
         cachedOrigin = session.origin
         cachedCookieHeader = session.cookieHeader
         cachedRuntimeGeneration = session.runtimeGeneration
-        return (session.origin, session.cookieHeader)
+        return (session.origin, session.cookieHeader, session.authenticated)
     }
 
     /// Calls `client.origin + "/plugins/dsh-image-gen/<path>"` with 120s timeout
@@ -434,7 +434,11 @@ public final class ImageGenStore: ObservableObject {
         method: String = "POST",
         body: [String: Any]? = nil
     ) async throws -> ([String: Any], Int) {
-        let (origin, cookieHeader) = try await resolvePluginSession()
+        let (origin, cookieHeader, authenticated) = try await resolvePluginSession()
+        // F5: token 未签发（A:0）时不发裸 POST——服务端必回 401。
+        guard authenticated else {
+            throw ImageGenPluginError.routeFailed("本机 dsh-image-gen 插件认证未就绪（token 未签发），请稍后重试或重启 DSH 引擎。")
+        }
         let url = origin.appendingPathComponent("\(Self.routesPrefix)/\(path)")
         var request = URLRequest(url: url)
         request.httpMethod = method

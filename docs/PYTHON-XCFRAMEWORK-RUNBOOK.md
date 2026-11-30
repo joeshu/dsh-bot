@@ -10,7 +10,7 @@
 python3 scripts/prepare-python-xcframework.py
 ```
 
-脚本会从 `beeware/Python-Apple-support` 官方 Release 拉取 `3.15-b3`（`Python-3.15-iOS-support.b3.tar.gz`，38.2 MB），核对 SHA-256（`429080dcfab3778b75bbc6548cbfd754dc943cfc6092a92b72022541ff3212a0`），解压至 `ios/Vendor/Python.xcframework`（该目录应保持 `.gitignore` 不入库），并自动裁剪 `python-stdlib` 内的 `test/`、`idlelib/`、`tkinter/`、`turtledemo/`、`ensurepip/`、`lib2to3/` 与 `*.pyc`（可节省约 18–25 MiB 原始体积）。
+脚本会从 `beeware/Python-Apple-support` 官方 Release 拉取 `3.15-b3`（`Python-3.15-iOS-support.b3.tar.gz`，38.2 MB），核对 SHA-256（`429080dcfab3778b75bbc6548cbfd754dc943cfc6092a92b72022541ff3212a0`），解压至 `ios/Vendor/Python.xcframework`（该目录应保持 `.gitignore` 不入库），并自动裁剪 BeeWare PEP 730 布局下 `Python.xcframework/lib/python3.15/` 内的 `test/`、`idlelib/`、`tkinter/`、`turtledemo/`、`ensurepip/`、`lib2to3/`、`pydoc_data/` 与 `*.pyc`（若找不到 `encodings/__init__.py` 则直接报错退出，不再静默跳过）。嵌入阶段（`ios/project.yml`）会将 `Python.framework`、`lib/python3.15/` 与 `ios-arm64/lib-arm64/python3.15/lib-dynload/*.so` 统一放入 `Frameworks/Python.framework/lib/python3.15/`（作为 `PyConfig.home` 与显式 `module_search_paths` 根目录）。
 
 ## 2. XcodeGen 与 xcodebuild 链接参数（需 macOS Xcode）
 

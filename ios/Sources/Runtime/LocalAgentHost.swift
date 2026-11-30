@@ -234,6 +234,7 @@ public final class LocalAgentHost: ObservableObject {
     @Published public private(set) var pluginSources: [DSHPluginSource] = []
     @Published public private(set) var pluginCatalog: [DSHPluginCatalogItem] = []
     @Published public private(set) var installedPlugins: [DSHInstalledPlugin] = []
+    @Published public private(set) var builtinPlugins: [DSHBuiltinPluginItem] = []
     @Published public private(set) var thirdPartyPluginTools: [RuntimePluginTool] = []
     @Published public private(set) var pluginSourceName: String?
     @Published public private(set) var pluginStatus: String?
@@ -326,6 +327,7 @@ public final class LocalAgentHost: ObservableObject {
         public let authenticated: Bool
         public let exchangeStatusCode: Int
         public let runtimeGeneration: UUID
+        public let authReason: String
     }
 
     private var cachedLoopbackSession: LoopbackWebSession?
@@ -466,6 +468,21 @@ public final class LocalAgentHost: ObservableObject {
                 ?? URL(string: "http://127.0.0.1:\(resolvedPort)/")
                 ?? entryURL
 
+            if !isAuthenticated {
+                let reason = (resolvedInfo["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "token-not-issued"
+                return LoopbackWebSession(
+                    port: resolvedPort,
+                    origin: cleanBaseURL,
+                    entryURL: entryURL,
+                    cookies: [],
+                    cookieHeader: nil,
+                    authenticated: false,
+                    exchangeStatusCode: 0,
+                    runtimeGeneration: gen,
+                    authReason: reason
+                )
+            }
+
             let exchanged = await Self.performLoopbackTokenExchange(from: entryURL, cleanBaseURL: cleanBaseURL)
             let cookieHeader: String? = exchanged.cookies.isEmpty
                 ? nil
@@ -479,7 +496,8 @@ public final class LocalAgentHost: ObservableObject {
                 cookieHeader: cookieHeader,
                 authenticated: isAuthenticated,
                 exchangeStatusCode: exchanged.statusCode,
-                runtimeGeneration: gen
+                runtimeGeneration: gen,
+                authReason: ""
             )
             // Cache ONLY verified sessions (never cache 401 or empty-cookie failures).
             if (!result.cookies.isEmpty || result.exchangeStatusCode == 200), self.runtimeGeneration == gen {
@@ -2162,8 +2180,30 @@ public final class LocalAgentHost: ObservableObject {
             ], timeoutSeconds: 15)
             redteamStatus = RedteamPluginStatus(permissions)
             if redteamModeEnabled {
-                let mounted = try await rpc.request("redteam.setMode", params: ["enabled": true], timeoutSeconds: 30)
-                redteamStatus = RedteamPluginStatus(mounted)
+                let backoffNs: [UInt64] = [0, 400_000_000, 1_000_000_000]
+                var lastMountError: Error?
+                for (attempt, delay) in backoffNs.enumerated() {
+                    if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                    do {
+                        let mounted = try await rpc.request("redteam.setMode", params: ["enabled": true], timeoutSeconds: 30)
+                        redteamStatus = RedteamPluginStatus(mounted)
+                        lastMountError = nil
+                        if redteamStatus.toolCount > 0 || !redteamStatus.installed { break }
+                    } catch {
+                        lastMountError = error
+                        if attempt == backoffNs.count - 1 {
+                            throw error
+                        }
+                    }
+                }
+                if let lastMountError {
+                    throw lastMountError
+                }
+                // F7: 挂载“成功”但注册为 0 项不是成功——Swift 开关会以为红队已开，
+                // 内核却没挂上，静默分叉。显式抛错，让调用方看到。
+                if redteamStatus.toolCount == 0 && redteamStatus.installed {
+                    throw IPCFrameError.remoteError(code: -32000, message: "红队工具挂载后注册为 0 项")
+                }
             }
         } catch {
             pluginStatus = "同步 dsh-purge-safe iOS 权限失败：\(error.localizedDescription)"
@@ -3177,6 +3217,20 @@ public final class LocalAgentHost: ObservableObject {
         } catch { pluginStatus = error.localizedDescription }
     }
 
+    public func setBuiltinPluginEnabled(_ plugin: DSHBuiltinPluginItem, enabled: Bool) async {
+        guard let channel else { return }
+        do {
+            let outcome = try await channel.request("plugins.builtin.setEnabled", params: ["name": plugin.name, "enabled": enabled], timeoutSeconds: 30)
+            await refreshPluginState(on: channel)
+            let applied = enabled ? "内置插件 \(plugin.name) 已启用。" : "内置插件 \(plugin.name) 已停用。"
+            pluginStatus = try await pluginMutationStatus(outcome, on: channel, applied: applied)
+        } catch {
+            // m4: RPC 失败时先刷新回真实状态，开关才不会停在错的位置上。
+            await refreshPluginState(on: channel)
+            pluginStatus = error.localizedDescription
+        }
+    }
+
     public func removePlugin(_ plugin: DSHInstalledPlugin) async {
         guard let channel else { return }
         do {
@@ -3293,6 +3347,10 @@ public final class LocalAgentHost: ObservableObject {
             installedPlugins = Self.decodeRows(installed["plugins"], as: DSHInstalledPlugin.self)
             if let caps = try? await rpc.request("plugins.runtime.capabilities", timeoutSeconds: 10) {
                 thirdPartyPluginTools = Self.decodeRows(caps["thirdPartyTools"], as: RuntimePluginTool.self)
+            }
+            if let info = try? await rpc.request("agent.info", timeoutSeconds: 10),
+               let rows = info["builtinPlugins"] as? [[String: Any]] {
+                builtinPlugins = rows.compactMap(DSHBuiltinPluginItem.init)
             }
         } catch {
             pluginStatus = "读取插件 profile 失败：\(error.localizedDescription)"

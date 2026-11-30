@@ -409,6 +409,41 @@ public struct PluginManagerView: View {
             }
         }
 
+        if !host.builtinPlugins.isEmpty {
+            Section("内置插件 (\(host.builtinPlugins.count))") {
+                ForEach(host.builtinPlugins) { builtin in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(builtin.name).font(.subheadline.weight(.semibold))
+                                if !builtin.version.isEmpty {
+                                    Text("v\(builtin.version)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color(.tertiarySystemFill))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            Text(builtin.enabled ? "运行中（内置钉版）" : (builtin.userDisabled ? "已由用户停用（重启后生效）" : "未激活（开启后重启引擎生效）"))
+                                .font(.caption)
+                                .foregroundStyle(builtin.enabled ? DSTheme.success : .secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { builtin.enabled },
+                            set: { newValue in
+                                Task { await host.setBuiltinPluginEnabled(builtin, enabled: newValue) }
+                            }
+                        ))
+                        .labelsHidden()
+                        .disabled(host.state != .ready)
+                    }
+                }
+            }
+        }
+
         Section("已安装插件 (\(host.installedPlugins.count))") {
             if host.installedPlugins.isEmpty {
                 DSEmptyStateView(

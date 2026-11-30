@@ -383,6 +383,13 @@ public struct DSHWebUIView: View {
     /// commits `Set-Cookie` atomically on the 303 redirect; stops cleanly after `maxAuthRetries`.
     private func handleAuthFailure(statusCode: Int) {
         guard !isRecoveringAuth else { return }
+        if webDiag.contains("token-not-issued") || webDiag.contains("A:0") {
+            launchURL = nil
+            authCookies = []
+            loadProgress = 0
+            errorMessage = "本机 Web 工作台启动凭据从未签发（A:0），已停止无效重试。请在设置页重启 DSH 引擎或查看自检报告。"
+            return
+        }
         authRecoveryAttempts += 1
         webDiag = "鉴权恢复#\(authRecoveryAttempts)/\(maxAuthRetries): HTTP \(statusCode)"
         if authRecoveryAttempts <= maxAuthRetries {
@@ -433,6 +440,17 @@ public struct DSHWebUIView: View {
                 return
             }
             if preserveIfSamePort && allowedPort == port && launchURL != nil && !authCookies.isEmpty {
+                return
+            }
+
+            if !session.authenticated {
+                host.invalidateLoopbackWebSession()
+                launchURL = nil
+                authCookies = []
+                loadProgress = 0
+                let reason = session.authReason.isEmpty ? "token-not-issued" : session.authReason
+                webDiag = "P:\(port) A:0 S:0 C:0 token-not-issued (\(reason))"
+                errorMessage = "本机 Web 工作台启动凭据从未签发（P:\(port) A:0，原因：\(reason)），请在设置页重启 DSH 引擎或运行应用内自检查看详情。"
                 return
             }
 

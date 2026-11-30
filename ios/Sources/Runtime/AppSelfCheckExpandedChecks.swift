@@ -23,12 +23,20 @@ extension AppSelfCheckStore {
         currentStepLabel = "读取内核扩展诊断快照…"
         guard let rpc = host.rpc() else {
             expandedDiagCache = [:]
+            lastDiagPrefetchError = "rpc-unavailable"
             return
         }
-        if let snap = try? await rpc.request("selfcheck.diagnostics", timeoutSeconds: 5) {
-            expandedDiagCache = snap
-        } else {
+        let started = Date()
+        do {
+            expandedDiagCache = try await rpc.request("selfcheck.diagnostics", timeoutSeconds: 5)
+            lastDiagPrefetchError = ""
+        } catch {
             expandedDiagCache = [:]
+            let elapsed = elapsedMs(since: started)
+            let rawErr = SelfCheckRedactor.redactText(error.localizedDescription)
+            let isTimeout = elapsed >= 4_800 || rawErr.lowercased().contains("timeout") || rawErr.lowercased().contains("timed out")
+            lastDiagPrefetchError = isTimeout ? "prefetch-timeout(\(elapsed)ms)" : "rpc-error(\(rawErr))"
+            NSLog("[DSBotSelfCheck] selfcheck.diagnostics failed: %@", lastDiagPrefetchError)
         }
     }
 
@@ -517,17 +525,21 @@ extension AppSelfCheckStore {
         } else if !pyNative {
             status = .warn
             hint = "如需原生 Python Route C，请安装链接了 Python.xcframework 的构建。"
+        } else if lastPythonProbeOK == false {
+            status = .warn
+            hint = "Route C 已链接但初始化探针失败，请检查 Frameworks/Python.framework/lib/python3.15/encodings 是否完整嵌入。"
         } else {
             status = .pass
             hint = ""
         }
+        let pyStateLabel = !pyNative ? "0" : (lastPythonProbeOK == false ? "1(探针失败)" : "1")
 
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "C05",
             category: "CFG",
             title: "C05 引擎配置",
             status: status,
-            evidence: "IPC=\(ipcOK ? "正常" : "不通") · DSH_HOME=\(dshHomeWritable ? "可写" : "不可写") · gen=\(genPrefix) · DSBOT_PYTHON_NATIVE_ENABLED=\(pyNative ? "1" : "0")",
+            evidence: "IPC=\(ipcOK ? "正常" : "不通") · DSH_HOME=\(dshHomeWritable ? "可写" : "不可写") · gen=\(genPrefix) · DSBOT_PYTHON_NATIVE_ENABLED=\(pyStateLabel)",
             fixHint: hint,
             durationMs: elapsedMs(since: start)
         ))
@@ -660,14 +672,45 @@ extension AppSelfCheckStore {
         if !layers.contains("ds-bot") { missingBuiltins.append("ds-bot@0.3.8") }
         if !layers.contains("dsh-image-gen") { missingBuiltins.append("dsh-image-gen@0.11.4") }
 
+        let bDiag = expandedDiagCache["builtinsDiagnostics"] as? [String: Any]
+        let bUserDisabled = (bDiag?["userDisabled"] as? [String: Any])?.filter { ($0.value as? Bool) == true }.keys.sorted() ?? []
+        let bLastAttempt = bDiag?["lastAttempt"] as? [String: Any]
+        let bErrors = (bLastAttempt?["errors"] as? [String: Any]) ?? [:]
+        // F9: 把能区分“bundles 丢了 / 从未启用 / node_modules 缺失”的字段读出来，
+        // 否则 F05 只能看到“缺插件”，不知道是哪一种。
+        let bManifestBundles = bDiag?["manifestBundles"] as? [String] ?? []
+        let bInstalled = bDiag?["installedInNodeModules"] as? [String: Any] ?? [:]
+        let bRecordExists = bDiag?["recordExists"] as? Bool ?? false
+        let bRecordError = bDiag?["recordError"] as? String
+        var diagExtra: [String] = []
+        diagExtra.append("清单=\(bManifestBundles.contains("ds-bot") ? "有" : "无")/\(bManifestBundles.contains("dsh-image-gen") ? "有" : "无") · node_modules=\(bInstalled["ds-bot"] as? Bool == true ? "有" : "缺")/\(bInstalled["dsh-image-gen"] as? Bool == true ? "有" : "缺") · 记录=\(bRecordExists ? "有" : "无")")
+        if let bRecordError, !bRecordError.isEmpty {
+            diagExtra.append("记录错误=\(SelfCheckRedactor.redactText(bRecordError))")
+        }
+        if !bUserDisabled.isEmpty { diagExtra.append("用户停用=\(bUserDisabled.joined(separator: "、"))") }
+        if !bErrors.isEmpty {
+            let errSummary = bErrors.map { "\($0.key):\(SelfCheckRedactor.redactText(String(describing: $0.value)))" }.sorted().joined(separator: "; ")
+            diagExtra.append("自动启用错误=\(errSummary)")
+        }
+        let extraSuffix = diagExtra.isEmpty ? "" : " · \(diagExtra.joined(separator: " · "))"
         let status: SelfCheckStatus = !failedPlugins.isEmpty ? .fail : (!missingBuiltins.isEmpty ? .warn : .pass)
+        let f05Hint: String
+        if !failedPlugins.isEmpty {
+            f05Hint = "第三方插件加载失败，请在「插件管理」停用或重装异常插件后重启引擎。"
+        } else if !missingBuiltins.isEmpty {
+            f05Hint = !bErrors.isEmpty
+                ? "内置插件自动启用失败，请确认 IPA 内包含完整 runtime node_modules 后重新安装。"
+                : "可在「插件管理 → 内置插件」手动开启内置钉版（开启后重启引擎生效）。"
+        } else {
+            f05Hint = ""
+        }
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "F05",
             category: "FEAT",
             title: "F05 插件生态",
             status: status,
-            evidence: "加载失败=\(failedPlugins.isEmpty ? "0" : failedPlugins.joined(separator: "、")) · 内置钉版缺失=\(missingBuiltins.isEmpty ? "无" : missingBuiltins.joined(separator: "、"))",
-            fixHint: status == .pass ? "" : "在「插件生态与红队演练宿主」核对插件启用与加载状态后重启引擎。",
+            evidence: "用户插件加载失败=\(failedPlugins.isEmpty ? "0" : failedPlugins.joined(separator: "、")) · 内置钉版未激活=\(missingBuiltins.isEmpty ? "无" : missingBuiltins.joined(separator: "、"))\(extraSuffix)",
+            fixHint: f05Hint,
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -784,14 +827,18 @@ extension AppSelfCheckStore {
         let corePresent = reg?["corePresent"] as? Int ?? 0
         let coreExpected = reg?["coreExpected"] as? Int ?? 51
         let coreMissing = reg?["coreMissing"] as? [String] ?? []
-        let status: SelfCheckStatus = !coreMissing.isEmpty ? .fail : (total == 0 ? .warn : .pass)
+        // F6: definitions() 抛错时快照里有 sectionErrors.toolRegistry（字符串），
+        // 此时 coreMissing=51 是“读不到”不是“缺 51 个”——判 WARN 不判 FAIL。
+        let sectionErrors = expandedDiagCache["sectionErrors"] as? [String: Any]
+        let registryReadError = sectionErrors?["toolRegistry"] as? String
+        let status: SelfCheckStatus = !(registryReadError ?? "").isEmpty ? .warn : (!coreMissing.isEmpty ? .fail : (total == 0 ? .warn : .pass))
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "T01",
             category: "TOOL",
             title: "T01 工具注册表",
             status: status,
-            evidence: "注册总数 \(total) · 核心 \(corePresent)/\(coreExpected) · 缺失=\(coreMissing.isEmpty ? "无" : coreMissing.prefix(6).joined(separator: "、"))",
-            fixHint: coreMissing.isEmpty ? "" : "核心工具存在缺失，请重启 DSH 引擎或重新安装完整构建。",
+            evidence: "注册总数 \(total) · 核心 \(corePresent)/\(coreExpected) · 缺失=\(coreMissing.isEmpty ? "无" : coreMissing.prefix(6).joined(separator: "、"))\(registryReadError.map { " · 读取失败：\($0)" } ?? "")",
+            fixHint: !(registryReadError ?? "").isEmpty ? "工具注册表无法读取（\(registryReadError ?? "")），请重启 DSH 引擎后重跑自检。" : (coreMissing.isEmpty ? "" : "核心工具存在缺失，请重启 DSH 引擎或重新安装完整构建。"),
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -830,22 +877,55 @@ extension AppSelfCheckStore {
     func checkT03PythonExecution() async {
         currentStepLabel = "T03 检查 Python 执行能力…"
         let start = Date()
-        let nativeOK = EmbeddedPythonRunner.isAvailable
+        let nativeLinked = EmbeddedPythonRunner.isAvailable
         let pyodideOK = (expandedDiagCache["pyodideAvailable"] as? Bool) ?? false
         let lastPy = expandedDiagCache["lastPythonExec"] as? [String: Any]
         let pyCalls = lastPy?["calls"] as? Int ?? 0
         let pyFails = lastPy?["failures"] as? Int ?? 0
 
+        var probeOK = false
+        var probeErr = lastPythonProbeError
+        if nativeLinked {
+            if let cached = lastPythonProbeOK {
+                probeOK = cached
+            } else {
+                do {
+                    let out = try await EmbeddedPythonRunner.shared.execute(
+                        code: "print(1+1)",
+                        sessionID: "selfcheck-t03",
+                        turnID: "py-t03-\(Int(Date().timeIntervalSince1970))",
+                        timeoutMilliseconds: 5_000,
+                        workspace: nil
+                    )
+                    probeOK = out.contains("2")
+                    if !probeOK { probeErr = "输出不含 2" }
+                } catch {
+                    probeOK = false
+                    probeErr = SelfCheckRedactor.redactText(error.localizedDescription)
+                }
+                lastPythonProbeOK = probeOK
+                lastPythonProbeError = probeErr
+            }
+        }
+
         let status: SelfCheckStatus
         let hint: String
-        if !nativeOK && !pyodideOK {
+        let routeLabel: String
+        if nativeLinked && !probeOK {
+            status = pyodideOK ? .warn : .fail
+            routeLabel = "已链接但探针失败\(probeErr.isEmpty ? "" : "（\(probeErr)）")"
+            hint = "Frameworks/Python.framework 缺少 PEP 730 stdlib（lib/python3.15/encodings）或 lib-dynload，请重新打包包含完整 stdlib 的 Route C IPA。"
+        } else if !nativeLinked && !pyodideOK {
             status = .fail
+            routeLabel = "未链接"
             hint = "Route C 与沙盒 Pyodide 均不可用，请安装完整 Python 运行时构建。"
-        } else if !nativeOK && pyodideOK {
+        } else if !nativeLinked && pyodideOK {
             status = .warn
+            routeLabel = "未链接"
             hint = "仅沙盒 Pyodide 可用，如需原生 python_exec 请安装 Route C 构建。"
         } else {
             status = .pass
+            routeLabel = "可用(探针通过)"
             hint = ""
         }
 
@@ -854,7 +934,7 @@ extension AppSelfCheckStore {
             category: "TOOL",
             title: "T03 Python 执行",
             status: status,
-            evidence: "Route C=\(nativeOK ? "可用" : "未链接") · \(pyodideOK ? "沙盒 Pyodide=可用" : "iOS 沙盒不含 Pyodide") · 近期记录(调用 \(pyCalls) / 失败 \(pyFails))",
+            evidence: "Route C=\(routeLabel) · \(pyodideOK ? "沙盒 Pyodide=可用" : "iOS 沙盒不含 Pyodide") · 近期记录(调用 \(pyCalls) / 失败 \(pyFails))",
             fixHint: hint,
             durationMs: elapsedMs(since: start)
         ))
@@ -864,22 +944,52 @@ extension AppSelfCheckStore {
         currentStepLabel = "T04 检查红队工具真探针…"
         let start = Date()
         let rtEnabled = host.redteamModeEnabled
+        // F8: 缓存 stale-true 时也要刷新重挂，不能只在缓存为“未激活”时才刷新。
+        if rtEnabled {
+            await host.refreshRedteamStatus()
+        }
         var toolCount = 0
         var bindingAllowed = false
         var bindingTools: [String] = []
+        var hostEnabled = host.redteamStatus.hostEnabled
+        var mountAttempted = host.redteamStatus.mountAttempted
+        var mountError = host.redteamStatus.mountError
+        var compatWarning = host.redteamStatus.compatibilityWarning
         if let rpc = host.rpc(), let st = try? await rpc.request("redteam.status", timeoutSeconds: 4) {
             toolCount = (st["tools"] as? [String])?.count ?? (st["toolCount"] as? Int ?? 0)
             bindingAllowed = st["mainSessionBindingAllowed"] as? Bool == true
             bindingTools = st["mainSessionBindingTools"] as? [String] ?? []
+            if let he = st["hostEnabled"] as? Bool { hostEnabled = he }
+            if let ma = st["mountAttempted"] as? Bool { mountAttempted = ma }
+            if let me = st["mountError"] as? String { mountError = me }
+            if let cw = st["compatibilityWarning"] as? String { compatWarning = cw }
         }
         let status: SelfCheckStatus = (rtEnabled && !bindingAllowed) ? .fail : .pass
+        let diagDetail: String
+        if status == .fail {
+            if !mountError.isEmpty {
+                diagDetail = " · 挂载失败=\(SelfCheckRedactor.redactText(mountError))"
+            } else if !mountAttempted || !hostEnabled {
+                diagDetail = " · 内核开关分叉(hostEnabled=\(hostEnabled ? "true" : "false"), attempted=\(mountAttempted ? "true" : "false"))"
+            } else if !compatWarning.isEmpty {
+                diagDetail = " · 兼容警告=\(SelfCheckRedactor.redactText(compatWarning))"
+            } else {
+                diagDetail = ""
+            }
+        } else {
+            diagDetail = ""
+        }
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "T04",
             category: "TOOL",
             title: "T04 红队工具",
             status: status,
-            evidence: "redteam_* 注册 \(toolCount) 项 · mainSessionBindingAllowed=\(bindingAllowed ? "true" : "false")(\(bindingTools.count) 项) · ask 写审批保留",
-            fixHint: status == .fail ? "红队模式已开启但主会话绑定放行真探针为 false，请确认红队插件已挂载并重启引擎。" : "",
+            evidence: "redteam_* 注册 \(toolCount) 项 · mainSessionBindingAllowed=\(bindingAllowed ? "true" : "false")(\(bindingTools.count) 项) · 策略=ask\(diagDetail)",
+            fixHint: status == .fail
+                ? (!mountError.isEmpty
+                    ? "红队工具挂载失败（\(SelfCheckRedactor.redactText(mountError))），请检查 dsh-purge-safe/lib/redteam/tools.js 兼容性并重启引擎。"
+                    : "红队模式已开启但主会话绑定放行真探针为 false，请在插件管理页刷新红队状态并重启引擎。")
+                : "",
             durationMs: elapsedMs(since: start)
         ))
     }

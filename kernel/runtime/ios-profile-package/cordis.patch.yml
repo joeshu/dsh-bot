@@ -658,6 +658,13 @@
       config:
         trustedHosts: []
 
+    # DSH 0.2.3-alpha.2 split launch-token minting, Cookie exchange, and the
+    # synchronous `webserver/entry-url` listener out of dsh-client-connection
+    # into @deepseek-ai/dsh-host-authentication-token. Mount it explicitly so
+    # loopback Web workbench sessions receive a signed launch token (A:1).
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+
     - id: file-upload
       name: '@deepseek-ai/dsh-client-file-upload'
 
