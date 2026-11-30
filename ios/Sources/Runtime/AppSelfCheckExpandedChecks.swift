@@ -288,7 +288,7 @@ extension AppSelfCheckStore {
         currentStepLabel = "E05 检查沙盒根基…"
         let start = Date()
         let fm = FileManager.default
-        let appGroupReachable = fm.containerURL(forSecurityApplicationGroupIdentifier: ShortcutIndexStore.appGroupIdentifier) != nil
+        let appGroupReachable = fm.containerURL(forSecurityApplicationGroupIdentifier: ShortcutTargets.appGroupIdentifier) != nil
         let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first
         let fileSharingWritable = docsURL.map { fm.isWritableFile(atPath: $0.path) } ?? false
         let bgModes = (Bundle.main.infoDictionary?["UIBackgroundModes"] as? [String]) ?? []

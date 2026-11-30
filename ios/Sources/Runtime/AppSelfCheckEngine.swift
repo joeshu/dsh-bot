@@ -141,7 +141,7 @@ public final class AppSelfCheckStore: ObservableObject {
     @Published public private(set) var items: [SelfCheckItemResult] = []
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var progress: Double = 0.0
-    @Published public private(set) var currentStepLabel: String = ""
+    @Published public internal(set) var currentStepLabel: String = ""
     @Published public private(set) var lastRunMode: SelfCheckMode = .routine
     @Published public private(set) var lastRunAt: Date?
 
