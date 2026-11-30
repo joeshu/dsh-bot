@@ -27,6 +27,46 @@ def require(condition, message):
         raise ValueError(message)
 
 
+# Route C pinned BeeWare Python-Apple-support metadata (matches scripts/prepare-python-xcframework.py)
+PINNED_BEEWARE_PYTHON_TAG = "3.15-b3"
+PINNED_BEEWARE_PYTHON_BUNDLE_ID = "org.python.python"
+PINNED_BEEWARE_PYTHON_VERSION_RE = re.compile(r"^3\.15(?:\.\d+)?(?:[abrc]\d+|-b\d+)?$")
+
+
+def verify_pinned_python_framework(archive, prefix, names):
+    """Allow Frameworks/Python.framework ONLY when its Info.plist matches pinned BeeWare 3.15-b3."""
+    py_entries = [name for name in names if "/Frameworks/Python.framework/" in name]
+    if not py_entries:
+        return None
+    py_root = prefix + "Frameworks/Python.framework/"
+    plist_path = py_root + "Info.plist"
+    binary_path = py_root + "Python"
+    require(plist_path in names and archive.getinfo(plist_path).file_size > 0,
+            "Unpinned Python.framework rejected: missing Python.framework/Info.plist")
+    require(binary_path in names and archive.getinfo(binary_path).file_size > 0,
+            "Unpinned Python.framework rejected: missing Python.framework/Python binary")
+    try:
+        py_info = plistlib.loads(archive.read(plist_path))
+    except Exception as exc:
+        raise ValueError(f"Unpinned Python.framework rejected: unreadable Info.plist ({exc})") from exc
+    require(py_info.get("CFBundlePackageType") == "FMWK" and py_info.get("CFBundleExecutable") == "Python",
+            "Unpinned Python.framework rejected: invalid framework package type or executable")
+    bundle_id = str(py_info.get("CFBundleIdentifier", "")).strip()
+    require(bundle_id == PINNED_BEEWARE_PYTHON_BUNDLE_ID,
+            f"Unpinned Python.framework rejected: unexpected CFBundleIdentifier {bundle_id!r} (expected {PINNED_BEEWARE_PYTHON_BUNDLE_ID!r})")
+    short_ver = str(py_info.get("CFBundleShortVersionString", "")).strip()
+    bundle_ver = str(py_info.get("CFBundleVersion", "")).strip()
+    require(bool(PINNED_BEEWARE_PYTHON_VERSION_RE.fullmatch(short_ver))
+            and bool(PINNED_BEEWARE_PYTHON_VERSION_RE.fullmatch(bundle_ver)),
+            f"Unpinned Python.framework rejected: version {short_ver!r}/{bundle_ver!r} does not match pinned BeeWare {PINNED_BEEWARE_PYTHON_TAG}")
+    return {
+        "bundleId": bundle_id,
+        "shortVersion": short_ver,
+        "version": bundle_ver,
+        "pinnedTag": PINNED_BEEWARE_PYTHON_TAG,
+    }
+
+
 def verify_macho(data, min_os, *, file_type=2, platform=2, required_load=None, label="Mach-O"):
     require(len(data) >= 32, "Truncated Mach-O header")
     magic, cpu, subtype, actual_file_type, count, commands_size, _, _ = struct.unpack_from("<8I", data)
@@ -389,9 +429,9 @@ def verify_runtime(archive, prefix, names):
                 f"Desktop shell/terminal plugin {unmounted_desktop.decode()} must not be mounted in iOS cordis.patch.yml")
     require(not any("/nodejs-project/" in name for name in names),
             "The legacy desktop Node project must not be embedded")
-    require(not any("/Frameworks/Python.framework/" in name or "/Frameworks/FFmpeg.framework/" in name
-                    for name in names),
-            "The native iOS runtime must not carry the legacy Python or FFmpeg frameworks")
+    require(not any("/Frameworks/FFmpeg.framework/" in name for name in names),
+            "The native iOS runtime must not carry the legacy FFmpeg framework")
+    pinned_python_framework = verify_pinned_python_framework(archive, prefix, names)
     enabled = set(manifest.get("enabledUpstreamPlugins", []))
     require({"dsh-agent", "dsh-agent-loop", "dsh-session",
              "dsh-session-projection", "dsh-llm", "dsh-llm-deepseek-api-key",
@@ -471,6 +511,9 @@ def verify_runtime(archive, prefix, names):
     manifest = {**manifest, "guestRuntime": guest_runtime}
     framework_entries = {name for name in names if "/Frameworks/" in name and name != prefix + "Frameworks/"}
     allowed_frameworks = {"NodeMobile", *guest_framework_names}
+    if pinned_python_framework is not None:
+        allowed_frameworks.add("Python")
+        manifest = {**manifest, "pythonFramework": pinned_python_framework}
     require(bool(framework_entries), "The IPA is missing the required NodeMobile.framework")
     for name in framework_entries:
         relative = name.split(prefix + "Frameworks/", 1)[-1]
@@ -479,9 +522,15 @@ def verify_runtime(archive, prefix, names):
                 and framework_name.removesuffix(".framework") in allowed_frameworks,
                 f"Unexpected embedded framework component: {name}")
     pinned_python_wasm = prefix + "DSHRuntime/python-runtime/pyodide.asm.wasm"
+    python_framework_root = prefix + "Frameworks/Python.framework/"
     for name in names:
         if name.endswith((".node", ".dylib", ".so", ".wasm")):
-            require(name.startswith(framework_root) or name == pinned_python_wasm,
+            allowed_python_native = (
+                pinned_python_framework is not None
+                and name.startswith(python_framework_root)
+                and name.endswith((".so", ".dylib"))
+            )
+            require(name.startswith(framework_root) or name == pinned_python_wasm or allowed_python_native,
                     f"Unexpected native or WebAssembly runtime component: {name}")
     notices = archive.read(notices_path).decode("utf-8", errors="strict")
     require("Pyodide 0.29.5 — MPL-2.0" in notices and "NumPy 2.2.5 WebAssembly wheel — BSD-3-Clause" in notices,

@@ -82,7 +82,7 @@ class IPARegressionTests(unittest.TestCase):
         self.addCleanup(setattr, ipa, "PYTHON_RUNTIME_ARTIFACT_SHA256", original_artifacts)
 
     def make_ipa(self, *, platform=2, signature=False, executable=True, extra=None, sharing=False,
-                 ish_bad_hash=False):
+                 ish_bad_hash=False, python_framework=None, ffmpeg_framework=False):
         node_load = dylib_command(0xC, "@rpath/NodeMobile.framework/NodeMobile")
         app_commands = struct.pack("<6I", 0x32, 24, platform, 0x100400, 0x1A0500, 0) + node_load
         if signature:
@@ -309,6 +309,23 @@ class IPARegressionTests(unittest.TestCase):
             }))
             for name, data in guest_assets.items():
                 archive.writestr(name, data)
+            if python_framework is not None:
+                py_fw = base + "Frameworks/Python.framework/"
+                archive.writestr(py_fw, b"")
+                if python_framework.get("include_binary", True):
+                    archive.writestr(py_fw + "Python", b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+                if python_framework.get("plist") is not None:
+                    archive.writestr(py_fw + "Info.plist", plistlib.dumps(python_framework["plist"]))
+                if python_framework.get("include_dynload", False):
+                    archive.writestr(py_fw + "python-stdlib/lib-dynload/_json.cpython-315-iphoneos.so", b"dynload")
+            if ffmpeg_framework:
+                ff_fw = base + "Frameworks/FFmpeg.framework/"
+                archive.writestr(ff_fw, b"")
+                archive.writestr(ff_fw + "FFmpeg", b"legacy-ffmpeg")
+                archive.writestr(ff_fw + "Info.plist", plistlib.dumps({
+                    "CFBundlePackageType": "FMWK", "CFBundleExecutable": "FFmpeg",
+                    "CFBundleIdentifier": "org.ffmpeg.ffmpeg", "CFBundleShortVersionString": "6.0",
+                }))
             if extra:
                 archive.writestr(base + extra, b"unexpected")
 
@@ -351,6 +368,59 @@ class IPARegressionTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.make_ipa(**fields)
                 with self.assertRaisesRegex(ValueError, message):
+                    ipa.inspect(self.path)
+
+
+    def test_accepts_pinned_beeware_python_framework(self):
+        self.make_ipa(python_framework={
+            "plist": {
+                "CFBundlePackageType": "FMWK",
+                "CFBundleExecutable": "Python",
+                "CFBundleIdentifier": "org.python.python",
+                "CFBundleShortVersionString": "3.15.1",
+                "CFBundleVersion": "3.15.1",
+                "MinimumOSVersion": "13.0",
+            },
+            "include_dynload": True,
+        })
+        report = ipa.inspect(self.path)
+        self.assertEqual(report["runtime"]["pythonFramework"]["bundleId"], "org.python.python")
+        self.assertEqual(report["runtime"]["pythonFramework"]["pinnedTag"], "3.15-b3")
+        self.assertEqual(report["runtime"]["pythonFramework"]["shortVersion"], "3.15.1")
+
+    def test_rejects_ffmpeg_and_unpinned_python_frameworks(self):
+        cases = [
+            ("ffmpeg", {"ffmpeg_framework": True}, "legacy FFmpeg framework"),
+            ("python-missing-plist", {"python_framework": {"plist": None}}, "missing Python.framework/Info.plist"),
+            ("python-wrong-bundle-id", {"python_framework": {"plist": {
+                "CFBundlePackageType": "FMWK",
+                "CFBundleExecutable": "Python",
+                "CFBundleIdentifier": "com.untrusted.python",
+                "CFBundleShortVersionString": "3.15.2",
+                "CFBundleVersion": "3.15.2",
+            }}}, "unexpected CFBundleIdentifier"),
+            ("python-wrong-version", {"python_framework": {"plist": {
+                "CFBundlePackageType": "FMWK",
+                "CFBundleExecutable": "Python",
+                "CFBundleIdentifier": "org.python.python",
+                "CFBundleShortVersionString": "3.14.10",
+                "CFBundleVersion": "3.14.10",
+            }}}, "does not match pinned BeeWare 3.15-b3"),
+            ("python-missing-binary", {"python_framework": {
+                "include_binary": False,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.2",
+                    "CFBundleVersion": "3.15.2",
+                },
+            }}, "missing Python.framework/Python binary"),
+        ]
+        for label, kwargs, pattern in cases:
+            with self.subTest(case=label):
+                self.make_ipa(**kwargs)
+                with self.assertRaisesRegex(ValueError, pattern):
                     ipa.inspect(self.path)
 
 
