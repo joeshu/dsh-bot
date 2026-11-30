@@ -240,8 +240,31 @@ public final class LocalAgentHost: ObservableObject {
     @Published public private(set) var pluginStatus: String?
     @Published public private(set) var pluginInstallStage: String = ""
     @Published public private(set) var startupWaitingPlugins: [String] = []
+    public struct ProvisionerReadiness: Equatable, Sendable {
+        public let ready: Bool
+        public let apkCatalogLoaded: Bool
+        public let installEnabled: Bool
+        public let pluginManagerReady: Bool
+        public let packageCount: Int
+        public let reason: String?
+    }
+
+    public struct PendingProvisionApproval: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let sessionId: String
+        public let name: String
+        public let version: String
+        public let riskTier: String
+        public let summary: String
+        public let digest: String?
+        public let signer: String?
+    }
+
     @Published public private(set) var isLoadingPlugins = false
     @Published public private(set) var pluginCatalogTotal = 0
+    @Published public private(set) var provisionerReadiness: ProvisionerReadiness?
+    @Published public private(set) var pendingProvisionApproval: PendingProvisionApproval?
+    private var provisionApprovalContinuations: [String: CheckedContinuation<Bool, Never>] = [:]
     public lazy var apkOverlayManager: ApkOverlayManager = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -284,22 +307,97 @@ public final class LocalAgentHost: ObservableObject {
         return Array(NSOrderedSet(array: names)) as? [String] ?? names
     }
 
+    public func refreshProvisionerReadiness() async {
+        guard state == .ready, let rpcChannel = channel else {
+            provisionerReadiness = ProvisionerReadiness(
+                ready: false,
+                apkCatalogLoaded: false,
+                installEnabled: false,
+                pluginManagerReady: false,
+                packageCount: 0,
+                reason: "引擎尚未就绪"
+            )
+            return
+        }
+        do {
+            let res = try await rpcChannel.request(
+                "session.tools.provisionStatus",
+                params: [:],
+                timeoutSeconds: 8
+            )
+            provisionerReadiness = ProvisionerReadiness(
+                ready: res["ready"] as? Bool ?? false,
+                apkCatalogLoaded: res["apkCatalogLoaded"] as? Bool ?? false,
+                installEnabled: res["installEnabled"] as? Bool ?? false,
+                pluginManagerReady: res["pluginManagerReady"] as? Bool ?? false,
+                packageCount: res["packageCount"] as? Int ?? 0,
+                reason: res["reason"] as? String
+            )
+        } catch {
+            provisionerReadiness = ProvisionerReadiness(
+                ready: false,
+                apkCatalogLoaded: false,
+                installEnabled: false,
+                pluginManagerReady: false,
+                packageCount: 0,
+                reason: "无法读取运行时 APK 目录状态"
+            )
+        }
+    }
+
+    public func resolveProvisionApproval(id: String, approved: Bool) {
+        if pendingProvisionApproval?.id == id {
+            pendingProvisionApproval = nil
+        }
+        if let continuation = provisionApprovalContinuations.removeValue(forKey: id) {
+            continuation.resume(returning: approved)
+        }
+    }
+
     public func provisionSessionTool(sessionId: String, name: String) async -> String {
         guard let rpcChannel = channel else { return "运行时尚未就绪" }
         do {
             let res = try await rpcChannel.request(
                 "session.tools.provision",
                 params: ["sessionId": sessionId, "name": name],
-                timeoutSeconds: 20
+                timeoutSeconds: 90
             )
             let status = res["status"] as? String ?? "unknown"
             if status == "mounted" {
                 return "已为当前会话热挂载 \(name)"
             }
+            if status == "denied" {
+                return "已取消：用户拒绝了高风险 L2 装配审批（\(name)）"
+            }
             return res["reason"] as? String ?? "挂载状态：\(status)"
         } catch {
-            return "挂载失败：\(error.localizedDescription)"
+            return formatProvisionError(error, name: name)
         }
+    }
+
+    private func formatProvisionError(_ error: Error, name: String) -> String {
+        let raw = error.localizedDescription
+        let cleaned = raw.replacingOccurrences(of: #"^IPC error \(-?\d+\):\s*"#, with: "", options: .regularExpression)
+        let lower = cleaned.lowercased()
+        if lower.contains("plugin manager unavailable") {
+            return "挂载失败：插件管理器未挂载，无法为 \(name) 执行插件安装。"
+        }
+        if lower.contains("v4 services are not wired") {
+            return "挂载失败：v4 装配服务尚未就绪，请等待引擎完成启动。"
+        }
+        if lower.contains("apk catalog") || lower.contains("installenabled") {
+            return "挂载失败：Alpine APK 目录未加载或已禁用安装。"
+        }
+        if lower.contains("digestmismatch") || lower.contains("sha-256") {
+            return "挂载失败：\(name) 的 APK SHA-256 校验未通过，已拦截装载。"
+        }
+        if lower.contains("request timeout") || lower.contains("timed out") {
+            return "挂载失败：安装超时（网络较慢或安装时间过长），请重试。"
+        }
+        if lower.contains("user denied") {
+            return "已取消：用户拒绝了高风险 L2 装配审批（\(name)）。"
+        }
+        return "挂载失败：\(cleaned)"
     }
 
     public func distillSkills() async -> [DistilledSkillCandidate] {
@@ -4015,6 +4113,132 @@ public final class LocalAgentHost: ObservableObject {
             let turnId = params["turnId"] as? String ?? ""
             await EmbeddedPythonRunner.shared.cancel(sessionID: botId, turnID: turnId)
             return ["cancelled": true]
+        }
+        await rpc.registerHandler(method: "native.provision.approval") { [weak self] params in
+            guard let self else { return ["approved": false] }
+            let approvalId = UUID().uuidString
+            let request = PendingProvisionApproval(
+                id: approvalId,
+                sessionId: params["sessionId"] as? String ?? "main",
+                name: params["name"] as? String ?? "",
+                version: params["version"] as? String ?? "",
+                riskTier: params["riskTier"] as? String ?? "L2",
+                summary: params["summary"] as? String ?? "高风险 L2 能力装配审批",
+                digest: params["digest"] as? String,
+                signer: params["signer"] as? String
+            )
+            let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    // Cancel any stale pending prompt fail-closed before showing the new one.
+                    if let stale = self.pendingProvisionApproval {
+                        self.resolveProvisionApproval(id: stale.id, approved: false)
+                    }
+                    self.provisionApprovalContinuations[approvalId] = continuation
+                    self.pendingProvisionApproval = request
+                }
+            }
+            return ["approved": approved]
+        }
+        await rpc.registerHandler(method: "native.apk.install") { [weak self] params in
+            guard let self else { throw IPCFrameError.channelClosed }
+            let sessionId = (params["sessionId"] as? String ?? "main").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (params["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let version = (params["version"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sha256 = (params["sha256"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let signer = (params["alpineRsaKeyId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let alpineRelease = (params["alpineRelease"] as? String ?? "3.23.8").trimmingCharacters(in: .whitespacesAndNewlines)
+            let arch = (params["architecture"] as? String ?? "aarch64").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dependencies = params["dependencies"] as? [String] ?? []
+            let riskTier = params["riskTier"] as? String ?? "L2"
+            let estimatedDiskMB = (params["estimatedDiskMB"] as? NSNumber)?.doubleValue ?? 0.0
+
+            let allowedName = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789._+-")
+            let allowedVer = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
+            guard !name.isEmpty,
+                  name.unicodeScalars.allSatisfy({ allowedName.contains($0) }),
+                  !version.isEmpty,
+                  version.unicodeScalars.allSatisfy({ allowedVer.contains($0) }),
+                  sha256.count == 64,
+                  !signer.isEmpty else {
+                throw IPCFrameError.remoteError(code: -32000, message: "APK 目录条目缺少合法名称、版本、SHA-256 或 RSA 签名键。")
+            }
+
+            let majorMinor = alpineRelease.split(separator: ".").prefix(2).joined(separator: ".")
+            let branch = majorMinor.isEmpty ? "3.23" : majorMinor
+            let candidateURLs = [
+                "https://dl-cdn.alpinelinux.org/alpine/v\(branch)/main/\(arch)/\(name)-\(version).apk",
+                "https://dl-cdn.alpinelinux.org/alpine/v\(branch)/community/\(arch)/\(name)-\(version).apk",
+            ].compactMap(URL.init(string:))
+
+            var downloadedData: Data?
+            var lastDownloadError = "HTTP 404"
+            for url in candidateURLs {
+                do {
+                    let (data, response) = try await URLSession.shared.data(from: url)
+                    if let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty {
+                        downloadedData = data
+                        break
+                    } else if let http = response as? HTTPURLResponse {
+                        lastDownloadError = "HTTP \(http.statusCode)"
+                    }
+                } catch {
+                    lastDownloadError = error.localizedDescription
+                }
+            }
+            guard let payloadData = downloadedData else {
+                throw IPCFrameError.remoteError(code: -32000, message: "APK 下载失败（\(name)@\(version)：\(lastDownloadError)）")
+            }
+
+            let descriptor = SignedApkOverlayDescriptor(
+                name: name,
+                version: version,
+                sha256: sha256,
+                alpineRsaKeyId: signer,
+                dependencies: dependencies,
+                riskTier: riskTier,
+                estimatedDiskMB: estimatedDiskMB
+            )
+            let overlayURL: URL
+            do {
+                overlayURL = try await MainActor.run {
+                    try self.apkOverlayManager.acquire(
+                        descriptor: descriptor,
+                        payloadData: payloadData,
+                        forSession: sessionId
+                    )
+                }
+            } catch {
+                throw IPCFrameError.remoteError(code: -32000, message: error.localizedDescription)
+            }
+
+            // Install into the live iSH Alpine guest so commands (e.g. `git --version`) work immediately.
+            let installCmd = "apk add --no-cache \(name)=\(version) || apk add --no-cache \(name)"
+            let guestResult = try await ARM64GuestPTYCommandRunner.shared.execute(
+                command: installCmd,
+                sessionID: sessionId,
+                turnID: "apk-\(UUID().uuidString.prefix(8))",
+                timeoutSeconds: 45
+            )
+            if guestResult.exitCode != 0 {
+                await MainActor.run {
+                    _ = self.apkOverlayManager.release(overlayId: descriptor.id, forSession: sessionId)
+                }
+                let detail = guestResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = detail.isEmpty ? "exit \(guestResult.exitCode)" : String(detail.suffix(240))
+                throw IPCFrameError.remoteError(code: -32000, message: "iSH 容器安装 \(name) 失败：\(tail)")
+            }
+
+            return [
+                "installed": true,
+                "overlayId": descriptor.id,
+                "overlayPath": overlayURL.path,
+                "sha256Verified": true,
+                "guestInstalled": true,
+            ]
         }
         await rpc.registerHandler(method: "browser.action") { [weak self] params in
             guard let self else { throw IPCFrameError.channelClosed }

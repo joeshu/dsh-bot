@@ -124,6 +124,13 @@ export class CapabilityProvisioner {
     }
 
     if (resolved.source === 'alpine-apk') {
+      if (this.apkCatalog?.installEnabled === false) {
+        return {
+          status: 'blocked',
+          source: 'alpine-apk',
+          reason: `APK "${name}" installation is disabled in catalog (installEnabled: false).`,
+        }
+      }
       if (!resolved.signatureVerified) {
         return {
           status: 'blocked',
@@ -131,11 +138,14 @@ export class CapabilityProvisioner {
           reason: `APK "${name}" is pending signature pin (requires valid sha256 + alpineRsaKeyId).`,
         }
       }
-      if (this.approvalGate) {
+      const riskTier = resolved.entry.riskTier ?? 'L2'
+      if (this.approvalGate && riskTier === 'L2') {
         const approved = await this.approvalGate({
           sessionId,
           tool: 'capability.provision',
-          riskTier: 'L2',
+          riskTier,
+          name,
+          version: resolved.entry.version ?? 'pinned',
           summary: `Install signed Alpine APK ${name}@${resolved.entry.version ?? 'latest'}`,
           digest: resolved.entry.sha256,
           signer: resolved.entry.alpineRsaKeyId,
@@ -161,6 +171,8 @@ export class CapabilityProvisioner {
         sessionId,
         tool: 'capability.provision',
         riskTier: 'L2',
+        name,
+        version: 'pinned',
         summary: `Install pure-JS DSH plugin ${name}`,
       })
       if (!approved) {

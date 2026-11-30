@@ -148,6 +148,7 @@ public struct PluginManagerView: View {
                     Task {
                         await host.refreshPluginState()
                         await host.refreshRedteamStatus()
+                        await host.refreshProvisionerReadiness()
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -158,6 +159,7 @@ public struct PluginManagerView: View {
         .task {
             await host.refreshPluginState()
             await host.refreshRedteamStatus()
+            await host.refreshProvisionerReadiness()
             if host.pluginSources.contains(where: { $0.enabled }) {
                 await host.discoverPlugins()
             }
@@ -168,6 +170,8 @@ public struct PluginManagerView: View {
                host.pluginCatalog.isEmpty,
                !host.isLoadingPlugins {
                 Task { await host.discoverPlugins(query: searchText) }
+            } else if nextSection == .alpineCli {
+                Task { await host.refreshProvisionerReadiness() }
             }
         }
         .fullScreenCover(isPresented: $showWebWorkbench) {
@@ -247,8 +251,35 @@ public struct PluginManagerView: View {
         CuratedAlpineCliPkg(name: "curl", version: "8.23.0-r0", desc: "受控网络传输工具（需网络策略）", riskTier: .l2HighRiskSupplyChain, diskMB: "0.3 MB"),
     ]
 
+    private var alpineProvisionReady: Bool {
+        host.state == .ready && host.provisionerReadiness?.ready == true
+    }
+
+    private var alpineReadinessSummary: String {
+        if host.state != .ready {
+            return "引擎未就绪，暂不可装配"
+        }
+        guard let readiness = host.provisionerReadiness else {
+            return "正在核验运行时 APK 目录…"
+        }
+        if readiness.ready {
+            return "Alpine v3.23 aarch64 · 运行时目录已加载（\(readiness.packageCount) 包）· RSA + SHA-256"
+        }
+        return readiness.reason ?? "运行时 APK 目录未加载，暂不可装配"
+    }
+
     private var alpineCliSection: some View {
         Section {
+            if !alpineProvisionReady {
+                Label {
+                    Text(alpineReadinessSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
             ForEach(Self.curatedAlpinePackages) { pkg in
                 let badge = DSTheme3.riskBadge(for: pkg.riskTier)
                 HStack(spacing: DSTheme3.s12) {
@@ -264,12 +295,12 @@ public struct PluginManagerView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 4) {
-                            Image(systemName: "checkmark.shield.fill")
+                            Image(systemName: alpineProvisionReady ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                                 .font(.caption2)
-                                .foregroundStyle(DSTheme3.activeTeal)
-                            Text("Alpine v3.23 aarch64 · RSA + SHA-256 已钉死")
+                                .foregroundStyle(alpineProvisionReady ? DSTheme3.activeTeal : .orange)
+                            Text(alpineProvisionReady ? "Alpine v3.23 aarch64 · RSA + SHA-256 已就绪" : alpineReadinessSummary)
                                 .font(.caption2)
-                                .foregroundStyle(DSTheme3.activeTeal)
+                                .foregroundStyle(alpineProvisionReady ? DSTheme3.activeTeal : .secondary)
                         }
                     }
                     Spacer(minLength: 8)
@@ -285,6 +316,7 @@ public struct PluginManagerView: View {
                             alpineStatusNote = msg
                         }
                     }
+                    .disabled(!alpineProvisionReady)
                 }
                 .padding(.vertical, 4)
             }
@@ -292,7 +324,7 @@ public struct PluginManagerView: View {
             Text("Alpine v3.23 aarch64 签名 CLI 目录（5 包）")
         } footer: {
             if let alpineStatusNote {
-                Text(alpineStatusNote).foregroundStyle(DSTheme3.activeTeal)
+                Text(alpineStatusNote).foregroundStyle(alpineStatusNote.hasPrefix("挂载失败") ? DSTheme.danger : DSTheme3.activeTeal)
             }
         }
     }

@@ -1895,4 +1895,42 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     mutateProfile(() => setPluginEnabled(String(name ?? ''), enabled === true)))
   rpc.handle('plugins.remove', async ({ name }) =>
     mutateProfile(() => removePlugin(String(name ?? ''))))
+
+  async function installByName({ name, version = '', sourceId = '' } = {}) {
+    const pkgName = String(name ?? '').trim()
+    validatePackageName(pkgName)
+    let resolvedVersion = String(version ?? '').trim()
+    let resolvedSourceId = String(sourceId ?? '').trim()
+    if (!resolvedVersion || !resolvedSourceId) {
+      const sources = await readSources()
+      const enabledSources = sources.filter((item) => item && item.enabled === true)
+      if (!enabledSources.length) {
+        throw new Error(`未启用任何插件索引源，无法安装 npm 插件 "${pkgName}"`)
+      }
+      for (const source of enabledSources) {
+        if (resolvedSourceId && source.id !== resolvedSourceId) continue
+        const index = await loadCatalog(source)
+        const entry = index.plugins.find((item) => item.name === pkgName)
+        const releases = Array.isArray(entry?.versions) ? entry.versions : []
+        const release = resolvedVersion
+          ? releases.find((item) => item?.version === resolvedVersion && (item.source?.type === 'npm' || item.source?.type === 'github'))
+          : releases.find((item) => semver.valid(item?.version) === item?.version && (item.source?.type === 'npm' || item.source?.type === 'github'))
+        if (release) {
+          resolvedVersion = release.version
+          resolvedSourceId = source.id
+          break
+        }
+      }
+      if (!resolvedVersion || !resolvedSourceId) {
+        throw new Error(`插件 "${pkgName}" 未在当前启用的索引源中找到已钉死版本`)
+      }
+    }
+    return mutateProfile(() => installFromNpm(pkgName, resolvedVersion, resolvedSourceId))
+  }
+
+  return {
+    install: installByName,
+    installFromNpm: (name, version, sourceId) =>
+      mutateProfile(() => installFromNpm(String(name ?? ''), String(version ?? ''), String(sourceId ?? ''))),
+  }
 }

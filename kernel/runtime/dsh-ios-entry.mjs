@@ -31,6 +31,7 @@ import { LazyHydrator } from './lazy-hydrator.mjs'
 import { ToolSearchEngine, buildDeferredDeclarations } from './tool-search.mjs'
 import { IntentRouter } from './intent-router.mjs'
 import { CapabilityProvisioner } from './capability-provisioner.mjs'
+import { createProductionV4Provisioner, getProvisionerReadiness } from './v4-provisioner-wiring.mjs'
 import { SessionWorkspaceIsolator } from './session-workspace-isolator.mjs'
 import { SkillDistiller } from './skill-distiller.mjs'
 let DatabaseSync = null; try { ({ DatabaseSync } = await import('node:sqlite')) } catch {}
@@ -1798,7 +1799,7 @@ async function boot() {
       }
     }
   }, { global: true })
-  createIOSPluginManager({ rpc, runtime, workspace: WORKSPACE, profileDir: PROFILE_DIR, installAnchor: INSTALL_ANCHOR, safeMode, drainAgents: () => ctx.subagents.drainDescendants([...runtime.activeAgents.values()].map(({ agent }) => agent)) })
+  runtime.pluginManager = createIOSPluginManager({ rpc, runtime, workspace: WORKSPACE, profileDir: PROFILE_DIR, installAnchor: INSTALL_ANCHOR, safeMode, drainAgents: () => ctx.subagents.drainDescendants([...runtime.activeAgents.values()].map(({ agent }) => agent)) })
   // v4 Stage A complete: signal ready to Swift BEFORE post-ready maintenance.
   // Sessions can be created from here on; Stage B only does maintenance
   // that must never block time-to-ready.
@@ -2131,12 +2132,8 @@ async function wireV4Services() {
   v4IntentRouter = new IntentRouter()
   v4WorkspaceIsolator = new SessionWorkspaceIsolator()
   v4SkillDistiller = new SkillDistiller()
-  v4Provisioner = new CapabilityProvisioner({
-    pluginInstaller: async (name) => {
-      if (!runtime.pluginManager?.install) throw new Error('Plugin manager unavailable')
-      return v4WorkspaceIsolator.withMutationLock(() => runtime.pluginManager.install({ name }))
-    },
-  })
+  const wiredProvisioner = createProductionV4Provisioner({ runtime, rpc })
+  v4Provisioner = wiredProvisioner.provisioner
   // Stage-B preset hydration. Every loader performs a REAL check against the
   // live preset registry (no dummy `{ preset, hydratedAt }` stubs): a preset
   // that is missing or broken fails hydration loudly instead of pretending
@@ -2327,6 +2324,14 @@ rpc.handle('session.tools.provision', async (params = {}) => {
   const sessionId = String(params.sessionId ?? '')
   const name = String(params.name ?? '')
   return v4WorkspaceIsolator.withMutationLock(() => v4Provisioner.provision({ name, sessionId }))
+})
+
+rpc.handle('session.tools.provisionStatus', async () => {
+  return getProvisionerReadiness({
+    runtime,
+    apkCatalog: runtime.apkCatalog,
+    apkCatalogError: runtime.apkCatalogError,
+  })
 })
 
 rpc.handle('session.tools.unmount', async (params = {}) => {
@@ -2522,7 +2527,7 @@ rpc.handle('session.tools.search', async (params = {}) => {
   const searchResult = v4ToolSearch.search(params.query ?? '', {
     installedTools,
     pluginCatalog: Array.isArray(params.pluginCatalog) ? params.pluginCatalog : [],
-    apkCatalog: Array.isArray(params.apkCatalog) ? params.apkCatalog : [],
+    apkCatalog: Array.isArray(params.apkCatalog) ? params.apkCatalog : (runtime.apkCatalog?.packages ?? []),
     limit: Number(params.limit) || 5,
   })
   const intentRecommendations = v4IntentRouter.route({

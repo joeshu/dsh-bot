@@ -17,6 +17,27 @@ public struct DSBotStandaloneApp: App {
                         Color(uiColor: .systemBackground).ignoresSafeArea().accessibilityHidden(true)
                     }
                 }
+                .alert(item: Binding(
+                    get: { host.pendingProvisionApproval },
+                    set: { next in
+                        if next == nil, let pending = host.pendingProvisionApproval {
+                            host.resolveProvisionApproval(id: pending.id, approved: false)
+                        }
+                    }
+                )) { req in
+                    let digestNote = req.digest.map { "\nSHA-256: \($0.prefix(16))…" } ?? ""
+                    let signerNote = req.signer.map { "\n签名键: \($0)" } ?? ""
+                    return Alert(
+                        title: Text("高风险 \(req.riskTier) 装配审批"),
+                        message: Text("\(req.summary)\(digestNote)\(signerNote)"),
+                        primaryButton: .destructive(Text("批准装配")) {
+                            host.resolveProvisionApproval(id: req.id, approved: true)
+                        },
+                        secondaryButton: .cancel(Text("拒绝")) {
+                            host.resolveProvisionApproval(id: req.id, approved: false)
+                        }
+                    )
+                }
                 .task {
                     MemoryGovernor.shared.startMonitoring()
                     if host.state == .idle {
