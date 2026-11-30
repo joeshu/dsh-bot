@@ -120,11 +120,11 @@ public enum SelfCheckRedactor {
             let range = NSRange(text.startIndex..., in: text)
             text = cookieRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1[REDACTED]")
         }
-        if let macUserRx = try? NSRegularExpression(pattern: "/Users/[^/\s]+", options: []) {
+        if let macUserRx = try? NSRegularExpression(pattern: "/Users/[^/\\s]+", options: []) {
             let range = NSRange(text.startIndex..., in: text)
             text = macUserRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "/Users/[REDACTED]")
         }
-        if let linuxUserRx = try? NSRegularExpression(pattern: "/home/[^/\s]+", options: []) {
+        if let linuxUserRx = try? NSRegularExpression(pattern: "/home/[^/\\s]+", options: []) {
             let range = NSRange(text.startIndex..., in: text)
             text = linuxUserRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "/home/[REDACTED]")
         }
