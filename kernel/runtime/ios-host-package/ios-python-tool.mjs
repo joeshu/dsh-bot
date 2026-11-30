@@ -13,7 +13,7 @@ const outputSchema = {
 export function mountIOSPythonTool(ctx) {
   const remove = ctx.tools.register(defineTool({
     name: 'python_exec',
-    description: 'Run offline Python 3.13 with NumPy in a fresh, resource-limited local WebAssembly worker. Interpreter state resets after each call. Print results or leave a final expression. No app files, network, process, or MCP bindings are exposed; use workspace tools for files. Each call shows its full code and requires approval. Bot only.',
+    description: 'Run offline in-process native CPython 3.15 (Route C) on iOS with an isolated namespace per call (45s timeout, 32,000-character output limit). Note: executes in-process and can read files inside the app container; use workspace tools for structured file operations. Print results or leave a final expression. Each call shows its full code and requires approval. Bot only.',
     parameters: {
       code: { type: 'string', required: true, description: 'Python source code, up to 16,000 characters.' },
     },

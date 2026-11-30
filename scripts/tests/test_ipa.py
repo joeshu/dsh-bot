@@ -323,9 +323,11 @@ class IPARegressionTests(unittest.TestCase):
                     # m1: 好包夹具要写满 68 个 .so（BeeWare 3.15-b3 设备片实数），
                     # 否则门禁的 >= 68 断言会把好包也拒掉；dynload_count 可压小以测截断。
                     dynload_count = int(python_framework.get("dynload_count", 68))
-                    archive.writestr(py_fw + "lib/python3.15/lib-dynload/_json.cpython-315-iphoneos.so", b"dynload")
+                    signed_so = python_framework.get("signed_dynload", True)
+                    so_bytes = macho(8, 2, 13 << 16, struct.pack('<4I', 0x1D, 16, 0, 0) if signed_so else b'')
+                    archive.writestr(py_fw + "lib/python3.15/lib-dynload/_json.cpython-315-iphoneos.so", so_bytes)
                     for i in range(1, dynload_count):
-                        archive.writestr(py_fw + f"lib/python3.15/lib-dynload/_dynload_{i:02d}.cpython-315-iphoneos.so", b"dynload")
+                        archive.writestr(py_fw + f"lib/python3.15/lib-dynload/_dynload_{i:02d}.cpython-315-iphoneos.so", so_bytes)
             if ffmpeg_framework:
                 ff_fw = base + "Frameworks/FFmpeg.framework/"
                 archive.writestr(ff_fw, b"")
@@ -461,6 +463,18 @@ class IPARegressionTests(unittest.TestCase):
                     "CFBundleVersion": "3.15.1",
                 },
             }}, r"only 1 lib-dynload/\*\.so, expected 68"),
+                    ("python-unsigned-dynload", {"python_framework": {
+                "include_stdlib": True,
+                "include_dynload": True,
+                "signed_dynload": False,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.1",
+                    "CFBundleVersion": "3.15.1",
+                },
+            }}, "missing code signature"),
         ]
         for label, kwargs, pattern in cases:
             with self.subTest(case=label):

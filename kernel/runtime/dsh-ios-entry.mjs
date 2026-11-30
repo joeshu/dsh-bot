@@ -116,6 +116,7 @@ syncLegacySkillsToWorkspaceFiles()
 const PROFILE = 'dsbot-ios'
 const PROFILE_BUNDLE = '@dsbot/dsh-ios-profile'
 const INSTALL_ANCHOR = fileURLToPath(new URL('./package.json', import.meta.url))
+const INSTALL_DIR = fileURLToPath(new URL('./', import.meta.url))
 const PROFILE_DIR = resolveProfileDir(PROFILE, WORKSPACE)
 
 function workerWire() {
@@ -1120,7 +1121,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
     let pendingReasoning = ''
     let pendingTurnId = ''
     let deltaFlushTimer = null
-    function flushPendingDeltas() {
+    function flushPendingDeltas(forceFinal = false) {
       if (deltaFlushTimer) {
         clearTimeout(deltaFlushTimer)
         deltaFlushTimer = null
@@ -1133,7 +1134,18 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       pendingContent = ''
       pendingReasoning = ''
       pendingTurnId = ''
-      if (!turnIdForFlush || !active || active.done) return
+      if (!turnIdForFlush || !active) return
+      if (active.done) {
+        if (!forceFinal && active.finalDeltaFlushed) return
+        active.finalDeltaFlushed = true
+        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning, final: true })
+        return
+      }
+      if (forceFinal) {
+        active.finalDeltaFlushed = true
+        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning, final: true })
+        return
+      }
       rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning })
     }
     agentCtx.on('agent/assistant-stream', ({ frame }) => {
@@ -1292,7 +1304,7 @@ async function boot() {
     await enableBuiltins({
       setBundleEnabled: async (name, enabled) => {
         if (!enabled) return
-        const resolvedInstalled = existsSync(join(INSTALL_ANCHOR, 'node_modules', name, 'package.json'))
+        const resolvedInstalled = existsSync(join(INSTALL_DIR, 'node_modules', name, 'package.json'))
           || existsSync(join(PROFILE_DIR, 'node_modules', name, 'package.json'))
         if (!resolvedInstalled) throw new Error(`builtin package ${name} not installed in runtime node_modules`)
         const latest = readProfileManifest('dsh', PROFILE_DIR)
@@ -1797,16 +1809,115 @@ async function boot() {
   await runPostReadyMaintenance({ profile, safeMode })
 }
 
+const REQUIRED_WEB_BOOT_ENTRIES = [
+  '@deepseek-ai/dsh-client-modules',
+  '@deepseek-ai/dsh-api-session-controller',
+  '@deepseek-ai/dsh-client-ui-renderer',
+  '@deepseek-ai/dsh-client-ui-layout',
+  '@deepseek-ai/dsh-client-ui-session',
+  '@deepseek-ai/dsh-client-ui-session-status',
+  '@deepseek-ai/dsh-client-ui-chat',
+  '@deepseek-ai/dsh-client-ui-sidebar',
+]
+
+function auditWebBootRequiredEntries(targetCtx) {
+  const loaderEntries = typeof targetCtx?.loader?.entries === 'function' ? [...targetCtx.loader.entries()] : []
+  const presentNames = new Set(loaderEntries.map((e) => e?.options?.name).filter((n) => typeof n === 'string' && n.length > 0))
+  const missingEntries = REQUIRED_WEB_BOOT_ENTRIES.filter((pkg) => !presentNames.has(pkg))
+  return {
+    requiredCount: REQUIRED_WEB_BOOT_ENTRIES.length,
+    presentCount: REQUIRED_WEB_BOOT_ENTRIES.length - missingEntries.length,
+    missingEntries,
+    diagnostics: missingEntries.map((pkg) => `missing entry: ${pkg}`),
+  }
+}
+
+function probeLoopbackTcp(port, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(port) || port <= 0) {
+      resolve({ ok: false, error: 'invalid-port' })
+      return
+    }
+    let settled = false
+    const finish = (ok, error = '') => {
+      if (settled) return
+      settled = true
+      try { socket.destroy() } catch {}
+      resolve({ ok, error })
+    }
+    const socket = net.createConnection({ host: '127.0.0.1', port })
+    socket.setTimeout(timeoutMs)
+    socket.once('connect', () => finish(true, ''))
+    socket.once('timeout', () => finish(false, 'timeout'))
+    socket.once('error', (err) => finish(false, err?.code || err?.message || 'connect-error'))
+  })
+}
+
+function sanitizeJsonValue(value, seen, errors, pathLabel) {
+  if (value === null || value === undefined) return value
+  const t = typeof value
+  if (t === 'boolean' || t === 'string') return value
+  if (t === 'number') return Number.isFinite(value) ? value : null
+  if (t === 'bigint') {
+    errors.push(`${pathLabel}:bigint`)
+    return value.toString()
+  }
+  if (t === 'function' || t === 'symbol') {
+    errors.push(`${pathLabel}:${t}`)
+    return `[unserializable:${t}]`
+  }
+  if (t === 'object') {
+    if (seen.has(value)) {
+      errors.push(`${pathLabel}:circular`)
+      return '[unserializable:circular]'
+    }
+    seen.add(value)
+    if (Array.isArray(value)) {
+      const out = value.map((item, idx) => sanitizeJsonValue(item, seen, errors, `${pathLabel}[${idx}]`))
+      seen.delete(value)
+      return out
+    }
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeJsonValue(v, seen, errors, pathLabel ? `${pathLabel}.${k}` : k)
+    }
+    seen.delete(value)
+    return out
+  }
+  return String(value)
+}
+
+function precheckDiagnosticsSerialization(snapshot) {
+  try {
+    JSON.stringify(snapshot)
+    return snapshot
+  } catch (err) {
+    const issues = []
+    const cleaned = sanitizeJsonValue(snapshot, new Set(), issues, '')
+    const secErrs = { ...(cleaned?.sectionErrors ?? {}) }
+    secErrs.serialization = `${err instanceof Error ? err.message : String(err)}${issues.length ? ` (${issues.slice(0, 4).join(', ')})` : ''}`
+    return { ...cleaned, sectionErrors: secErrs }
+  }
+}
+
 const webUiInfo = () => {
   const port = ctx?.webServer?.port
+  const listener = ctx?.webServer?.server
+  let listenerAddress = null
+  try {
+    const addr = typeof listener?.address === 'function' ? listener.address() : null
+    if (addr && typeof addr === 'object') {
+      listenerAddress = { address: String(addr.address ?? ''), family: String(addr.family ?? ''), port: Number(addr.port ?? 0) }
+    }
+  } catch {}
+  const bindHost = listenerAddress?.address || String(ctx?.webServer?.host ?? ctx?.webServer?.config?.host ?? '127.0.0.1')
   if (!Number.isInteger(port) || port <= 0) {
-    return { ready: false, listening: false, url: '', port: 0, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, reason: 'no-port' }
+    return { ready: false, listening: false, url: '', port: 0, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, bindHost, listenerAddress, reason: 'no-port' }
   }
   const baseUrl = `http://127.0.0.1:${port}/`
-  const listener = ctx?.webServer?.server
   const listening = listener ? listener.listening !== false : true
   if (!listening) {
-    return { ready: false, listening: false, url: '', baseUrl, port, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, reason: 'listener-closed' }
+    return { ready: false, listening: false, url: '', baseUrl, port, authenticated: false, entryUrlListenerCount: 0, authenticatedUrlFallbackUsed: false, bindHost, listenerAddress, reason: 'listener-closed' }
   }
   // DSH 0.2.3-alpha.2 (@deepseek-ai/dsh-host-authentication-token) publishes the
   // launch-tokenized browser entry URL via the synchronous `webserver/entry-url`
@@ -1844,6 +1955,8 @@ const webUiInfo = () => {
     authenticated,
     entryUrlListenerCount,
     authenticatedUrlFallbackUsed,
+    bindHost,
+    listenerAddress,
     reason,
   }
 }
@@ -1895,7 +2008,18 @@ const runtimeInfo = () => ({
   tools: [...NATIVE_TOOL_NAMES, ...DEVELOPER_TOOL_NAMES],
 })
 rpc.handle('agent.info', async () => runtimeInfo())
-rpc.handle('web.ui.info', async () => webUiInfo())
+rpc.handle('web.ui.info', async () => {
+  const info = webUiInfo()
+  let loopbackConnectOk = false
+  let loopbackConnectError = ''
+  if (info.ready && info.port > 0) {
+    const probe = await probeLoopbackTcp(info.port, 1500)
+    loopbackConnectOk = probe.ok
+    loopbackConnectError = probe.error
+  }
+  const webBootAudit = auditWebBootRequiredEntries(ctx)
+  return { ...info, loopbackConnectOk, loopbackConnectError, webBootAudit }
+})
 rpc.handle('selfcheck.diagnostics', async () => {
   let toolDefs = []
   let toolDefsError = ''
@@ -1912,7 +2036,7 @@ rpc.handle('selfcheck.diagnostics', async () => {
     const installedInNodeModules = {}
     for (const [name, pin] of Object.entries(BUILTIN_PINS)) {
       if (pin?.builtin !== true) continue
-      installedInNodeModules[name] = existsSync(join(INSTALL_ANCHOR, 'node_modules', name, 'package.json'))
+      installedInNodeModules[name] = existsSync(join(INSTALL_DIR, 'node_modules', name, 'package.json'))
         || existsSync(join(PROFILE_DIR, 'node_modules', name, 'package.json'))
     }
     builtinsDiag = {
@@ -1925,27 +2049,43 @@ rpc.handle('selfcheck.diagnostics', async () => {
       lastAttempt: runtime.lastBuiltinsAttempt ?? null,
     }
   } catch {}
-  return buildSelfCheckDiagnostics({
-    dshHome: DSH_HOME,
-    installAnchor: INSTALL_ANCHOR,
-    profileDir: PROFILE_DIR,
-    liveConfig,
-    nativeToolNames: NATIVE_TOOL_NAMES,
-    developerToolNames: DEVELOPER_TOOL_NAMES,
-    toolDefinitions: toolDefs,
-    toolDefinitionsError: toolDefsError,
-    persistence: runtime.persistence,
-    diagnosticsStore: batch3Diagnostics,
-    knowledgeStore: batch2Knowledge,
-    providerRouter: batch1ProviderRouter,
-    costTracker: batch1CostTracker,
-    automationStore: batch2Automation,
-    backupStore: batch3Backup,
-    terminalStore: batch2Terminal,
-    activePlugins: runtime.activePlugins ?? [],
-    profileLayers: runtime.profile?.layers ?? [],
-    builtinsDiagnostics: builtinsDiag,
-  })
+  const webBootAudit = auditWebBootRequiredEntries(ctx)
+  let snapshot
+  try {
+    snapshot = buildSelfCheckDiagnostics({
+      dshHome: DSH_HOME,
+      installAnchor: INSTALL_DIR,
+      profileDir: PROFILE_DIR,
+      liveConfig,
+      nativeToolNames: NATIVE_TOOL_NAMES,
+      developerToolNames: DEVELOPER_TOOL_NAMES,
+      toolDefinitions: toolDefs,
+      toolDefinitionsError: toolDefsError,
+      persistence: runtime.persistence,
+      diagnosticsStore: batch3Diagnostics,
+      knowledgeStore: batch2Knowledge,
+      providerRouter: batch1ProviderRouter,
+      costTracker: batch1CostTracker,
+      automationStore: batch2Automation,
+      backupStore: batch3Backup,
+      terminalStore: batch2Terminal,
+      activePlugins: runtime.activePlugins ?? [],
+      profileLayers: runtime.profile?.layers ?? [],
+      builtinsDiagnostics: builtinsDiag,
+    })
+    snapshot.webBootAudit = webBootAudit
+  } catch (err) {
+    snapshot = {
+      activePlugins: runtime.activePlugins ?? [],
+      activePluginLayers: (runtime.profile?.layers ?? []).map((l) => l?.packageName).filter(Boolean),
+      builtinsDiagnostics: builtinsDiag,
+      webBootAudit,
+      sectionErrors: {
+        build: err instanceof Error ? err.message : String(err),
+      },
+    }
+  }
+  return precheckDiagnosticsSerialization(snapshot)
 })
 rpc.handle('plugins.builtin.setEnabled', async ({ name, enabled } = {}) => {
   const pkgName = String(name ?? '').trim()
@@ -2767,7 +2907,7 @@ async function startTurn(params, preparation) {
       status = 'error'
       error = reason instanceof Error ? reason.message : String(reason)
     } finally {
-      turn.flushDelta?.()
+      turn.flushDelta?.(true)
       turn.done = true
       runtime.activeTurns.delete(id)
       clearRedteamApprovalGrants(id)
@@ -2961,6 +3101,7 @@ rpc.handle('chat.abort', async ({ turnId }) => {
     return { aborted: true, sessionId: preparation.botId }
   }
   const [id, activeTurn] = item
+  activeTurn.flushDelta?.(true)
   const active = runtime.activeAgents.get(id)
   active?.agent.cancel({ kind: 'user' })
   void rpc.request('native.tool.cancel', { botId: activeTurn.botId, sessionId: activeTurn.botId, turnId }, 5_000).catch(() => {})

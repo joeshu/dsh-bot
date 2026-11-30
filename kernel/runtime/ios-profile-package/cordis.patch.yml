@@ -710,6 +710,9 @@
     - id: ui-session
       name: '@deepseek-ai/dsh-client-ui-session'
 
+    - id: ui-session-status
+      name: '@deepseek-ai/dsh-client-ui-session-status'
+
     - id: resources
       name: '@deepseek-ai/dsh-client-resources'
 

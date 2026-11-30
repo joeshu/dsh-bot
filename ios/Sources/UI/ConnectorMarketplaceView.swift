@@ -424,7 +424,7 @@ private struct ConnectorSetupSheet: View {
 
                 if item == nil {
                     Section("会话开发工具") {
-                        Text("Bot 已内置离线 Python 3.13 与 NumPy，python_exec 在本机隔离 Worker 中运行，不需要配置连接器。若要调用外部 Python 或其他开发服务，请通过 remote_mcp_list / remote_mcp_call 使用此处配置的 MCP；调用前会显示目标并请求批准。")
+                        Text("Bot 已内置本机原生 CPython 3.15（Route C），python_exec 在本机进程内独立命名空间中运行，不需要配置连接器。若要调用外部 Python 或其他开发服务，请通过 remote_mcp_list / remote_mcp_call 使用此处配置的 MCP；调用前会显示目标并请求批准。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -1,5 +1,5 @@
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 /**
  * Redacts secrets, non-loopback IPv4 literals, cookies, and macOS/Linux user home paths.
@@ -146,8 +146,11 @@ export function buildSelfCheckDiagnostics({
     redteam: [...registeredNames].filter((n) => n.startsWith('redteam_')).length,
     pluginOther: [...registeredNames].filter((n) => !expectedCore.includes(n) && !n.startsWith('redteam_')).length,
   }
-  const compatAdapterPresent = installAnchor
-    ? existsSync(join(installAnchor, 'ios-openai-compat-adapter.mjs'))
+  const installDir = installAnchor
+    ? (installAnchor.endsWith('package.json') ? dirname(installAnchor) : installAnchor)
+    : ''
+  const compatAdapterPresent = installDir
+    ? existsSync(join(installDir, 'ios-openai-compat-adapter.mjs'))
     : true
   const modules = [
     { name: 'ios-native-tools', core: true, loaded: nativeToolNames.some((n) => registeredNames.has(n)), reason: '' },
@@ -158,7 +161,7 @@ export function buildSelfCheckDiagnostics({
 
   // 5. Pyodide sandbox availability (F8: iOS excludes pyodide in prepare-dsh-runtime.py) & last python_exec telemetry
   const pyodideAvailable = Boolean(
-    installAnchor && existsSync(join(installAnchor, 'node_modules', 'pyodide', 'package.json'))
+    installDir && existsSync(join(installDir, 'node_modules', 'pyodide', 'package.json'))
   )
   const toolRanking = safeCall('diagnosticsLatency', () => (
     typeof diagnosticsStore?.getToolLatencyRanking === 'function'
@@ -254,6 +257,9 @@ export function buildSelfCheckDiagnostics({
   const budgetEval = safeCall('costTracker', () => (
     typeof costTracker?.evaluateBudget === 'function' ? costTracker.evaluateBudget(nowMs) : null
   ), null)
+  if (budgetEval === null && !sectionErrors.costTracker) {
+    sectionErrors.routingBudget = 'costTracker unavailable'
+  }
 
   return {
     dshHomeWritable,
@@ -308,6 +314,7 @@ export function buildSelfCheckDiagnostics({
       adapterLoaded: compatAdapterPresent,
       module: 'ios-openai-compat-adapter.mjs',
     },
+    activePlugins: Array.isArray(activePlugins) ? [...activePlugins] : [],
     activePluginLayers: profileLayers.map((l) => l?.packageName).filter(Boolean),
     builtinsDiagnostics: builtinsDiagnostics ?? null,
     sectionErrors,

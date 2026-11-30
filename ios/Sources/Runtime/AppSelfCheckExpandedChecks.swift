@@ -21,22 +21,36 @@ extension AppSelfCheckStore {
 
     func prefetchExpandedDiagnostics(host: LocalAgentHost) async {
         currentStepLabel = "读取内核扩展诊断快照…"
+        lastDiagPrefetchRetried = false
         guard let rpc = host.rpc() else {
             expandedDiagCache = [:]
             lastDiagPrefetchError = "rpc-unavailable"
             return
         }
+        let totalBudgetMs = 5_000
         let started = Date()
-        do {
-            expandedDiagCache = try await rpc.request("selfcheck.diagnostics", timeoutSeconds: 5)
-            lastDiagPrefetchError = ""
-        } catch {
-            expandedDiagCache = [:]
-            let elapsed = elapsedMs(since: started)
-            let rawErr = SelfCheckRedactor.redactText(error.localizedDescription)
-            let isTimeout = elapsed >= 4_800 || rawErr.lowercased().contains("timeout") || rawErr.lowercased().contains("timed out")
-            lastDiagPrefetchError = isTimeout ? "prefetch-timeout(\(elapsed)ms)" : "rpc-error(\(rawErr))"
-            NSLog("[DSBotSelfCheck] selfcheck.diagnostics failed: %@", lastDiagPrefetchError)
+        for attempt in 0..<2 {
+            let elapsedSoFar = elapsedMs(since: started)
+            let remainingSec = max(1.0, Double(totalBudgetMs - elapsedSoFar) / 1000.0)
+            let attemptTimeout = attempt == 0 ? min(2.5, remainingSec) : remainingSec
+            if attempt > 0 { lastDiagPrefetchRetried = true }
+            do {
+                expandedDiagCache = try await rpc.request("selfcheck.diagnostics", timeoutSeconds: attemptTimeout)
+                lastDiagPrefetchError = ""
+                return
+            } catch {
+                expandedDiagCache = [:]
+                let elapsed = elapsedMs(since: started)
+                let rawErr = SelfCheckRedactor.redactText(error.localizedDescription)
+                let isTimeout = elapsed >= 4_800 || rawErr.lowercased().contains("timeout") || rawErr.lowercased().contains("timed out")
+                lastDiagPrefetchError = isTimeout ? "prefetch-timeout(\(elapsed)ms)" : "rpc-error(\(rawErr))"
+                NSLog("[DSBotSelfCheck] selfcheck.diagnostics attempt %d failed: %@", attempt + 1, lastDiagPrefetchError)
+                if attempt == 0 && (totalBudgetMs - elapsed) >= 800 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    continue
+                }
+                break
+            }
         }
     }
 
@@ -388,12 +402,22 @@ extension AppSelfCheckStore {
         guard !expandedDiagCache.isEmpty,
               let routing = expandedDiagCache["routingSummary"] as? [String: Any],
               let budget = routing["budget"] as? [String: Any] else {
+            let secErrs = expandedDiagCache["sectionErrors"] as? [String: Any]
+            let budgetErr = secErrs?["routingBudget"] as? String ?? secErrs?["costTracker"] as? String ?? ""
+            let prefetchNote: String
+            if !lastDiagPrefetchError.isEmpty {
+                prefetchNote = " · prefetch=\(lastDiagPrefetchError)\(lastDiagPrefetchRetried ? " · prefetchRetry=1" : "")"
+            } else if !budgetErr.isEmpty {
+                prefetchNote = " · reason=\(SelfCheckRedactor.redactText(budgetErr))"
+            } else {
+                prefetchNote = ""
+            }
             appendExpandedResultOnce(SelfCheckItemResult(
                 id: "C02",
                 category: "CFG",
                 title: "C02 路由与成本",
                 status: .warn,
-                evidence: "无法读取内核路由与预算快照",
+                evidence: "无法读取内核路由与预算快照\(prefetchNote)",
                 fixHint: "确认 DSH 引擎已就绪后重新运行自检。",
                 durationMs: elapsedMs(since: start)
             ))
@@ -632,17 +656,30 @@ extension AppSelfCheckStore {
         currentStepLabel = "F03 检查 Web 工作台状态…"
         let start = Date()
         var listening = false
+        var missingBootDiagnostics: [String] = []
         if let rpc = host.rpc(), let info = try? await rpc.request("web.ui.info", timeoutSeconds: 4) {
             listening = (info["listening"] as? Bool) ?? (info["ready"] as? Bool == true)
+            if let audit = info["webBootAudit"] as? [String: Any],
+               let diags = audit["diagnostics"] as? [String] {
+                missingBootDiagnostics = diags
+            }
         }
-        let status: SelfCheckStatus = (!listening || lastWebWorkbenchFailed) ? .fail : .pass
+        if missingBootDiagnostics.isEmpty,
+           let audit = expandedDiagCache["webBootAudit"] as? [String: Any],
+           let diags = audit["diagnostics"] as? [String] {
+            missingBootDiagnostics = diags
+        }
+        let bootSuffix = missingBootDiagnostics.isEmpty ? "" : " · \(missingBootDiagnostics.joined(separator: "; "))"
+        let status: SelfCheckStatus = (!listening || lastWebWorkbenchFailed || !missingBootDiagnostics.isEmpty) ? .fail : .pass
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "F03",
             category: "FEAT",
             title: "F03 Web 工作台",
             status: status,
-            evidence: "listening=\(listening ? "true" : "false") · S02 回环鉴权=\(lastWebWorkbenchFailed ? "失败" : "通过")",
-            fixHint: status == .fail ? "监听异常或鉴权失败，请在设置页重启 DSH 引擎后重试。" : "",
+            evidence: "listening=\(listening ? "true" : "false") · S02 回环鉴权=\(lastWebWorkbenchFailed ? "失败" : "通过")\(bootSuffix)",
+            fixHint: !missingBootDiagnostics.isEmpty
+                ? "Web 启动图缺少必需入口（\(missingBootDiagnostics.joined(separator: ", "))），请检查 iOS profile cordis.patch.yml。"
+                : (status == .fail ? "监听异常或鉴权失败，请在设置页重启 DSH 引擎后重试。" : ""),
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -666,11 +703,16 @@ extension AppSelfCheckStore {
     func checkF05PluginEcosystem(host: LocalAgentHost) async {
         currentStepLabel = "F05 检查插件生态…"
         let start = Date()
-        let layers = Set(expandedDiagCache["activePluginLayers"] as? [String] ?? [])
         let failedPlugins = host.installedPlugins.filter { $0.desiredEnabled && !$0.enabled }.map(\.name)
+        let layers = Set(expandedDiagCache["activePluginLayers"] as? [String] ?? [])
+        let activePlugins = Set(expandedDiagCache["activePlugins"] as? [String] ?? [])
+        var liveActive = activePlugins.union(layers)
+        if expandedDiagCache.isEmpty {
+            for b in host.builtinPlugins where b.enabled { liveActive.insert(b.name) }
+        }
         var missingBuiltins: [String] = []
-        if !layers.contains("ds-bot") { missingBuiltins.append("ds-bot@0.3.8") }
-        if !layers.contains("dsh-image-gen") { missingBuiltins.append("dsh-image-gen@0.11.4") }
+        if !liveActive.contains("ds-bot") { missingBuiltins.append("ds-bot@0.3.8") }
+        if !liveActive.contains("dsh-image-gen") { missingBuiltins.append("dsh-image-gen@0.11.4") }
 
         let bDiag = expandedDiagCache["builtinsDiagnostics"] as? [String: Any]
         let bUserDisabled = (bDiag?["userDisabled"] as? [String: Any])?.filter { ($0.value as? Bool) == true }.keys.sorted() ?? []
@@ -683,7 +725,7 @@ extension AppSelfCheckStore {
         let bRecordExists = bDiag?["recordExists"] as? Bool ?? false
         let bRecordError = bDiag?["recordError"] as? String
         var diagExtra: [String] = []
-        diagExtra.append("清单=\(bManifestBundles.contains("ds-bot") ? "有" : "无")/\(bManifestBundles.contains("dsh-image-gen") ? "有" : "无") · node_modules=\(bInstalled["ds-bot"] as? Bool == true ? "有" : "缺")/\(bInstalled["dsh-image-gen"] as? Bool == true ? "有" : "缺") · 记录=\(bRecordExists ? "有" : "无")")
+        diagExtra.append(expandedDiagCache.isEmpty ? "快照未送达(按 S03 活状态判定)" : "清单=\(bManifestBundles.contains("ds-bot") ? "有" : "无")/\(bManifestBundles.contains("dsh-image-gen") ? "有" : "无") · node_modules=\(bInstalled["ds-bot"] as? Bool == true ? "有" : "缺")/\(bInstalled["dsh-image-gen"] as? Bool == true ? "有" : "缺") · builtins记录=\(bRecordExists ? "有" : "无(记录缺失≠未激活)")")
         if let bRecordError, !bRecordError.isEmpty {
             diagExtra.append("记录错误=\(SelfCheckRedactor.redactText(bRecordError))")
         }
@@ -1114,7 +1156,7 @@ extension AppSelfCheckStore {
             category: "HEALTH",
             title: "H03 自检自身",
             status: status,
-            evidence: "常规+扩展耗时 \(totalMs) ms（预算 30000 ms，不含模型探针） · 超时 \(timedOutCheckCount) 项 · 异常 \(exceptionCheckCount) 项 · 新增检查 \(expandedCheckCount + 1) 项",
+            evidence: "常规+扩展耗时 \(totalMs) ms（预算 30000 ms，不含模型探针） · 超时 \(timedOutCheckCount) 项 · 异常 \(exceptionCheckCount) 项 · 新增检查 \(expandedCheckCount + 1) 项\(lastDiagPrefetchRetried ? " · prefetchRetry=1" : "")\(lastDiagPrefetchError.isEmpty ? "" : " · diagPrefetchErr=\(lastDiagPrefetchError)")",
             fixHint: hint,
             durationMs: 0
         ))

@@ -156,6 +156,7 @@ public final class AppSelfCheckStore: ObservableObject {
     var lastPythonProbeOK: Bool? = nil
     var lastPythonProbeError: String = ""
     var lastDiagPrefetchError: String = ""
+    var lastDiagPrefetchRetried: Bool = false
     var lastISHReady: Bool = true
     var lastISHMissingTools: [String] = []
     var lastWorkspaceWritable: Bool = true
@@ -200,6 +201,7 @@ public final class AppSelfCheckStore: ObservableObject {
             self.lastPythonProbeOK = nil
             self.lastPythonProbeError = ""
             self.lastDiagPrefetchError = ""
+            self.lastDiagPrefetchRetried = false
             self.lastISHReady = true
             self.lastISHMissingTools = []
             self.lastWorkspaceWritable = true
@@ -418,17 +420,22 @@ public final class AppSelfCheckStore: ObservableObject {
                 return
             }
 
-            // Ephemeral non-redirect GET probe (reads status & Set-Cookie presence without mutating WKWebView jar)
-            let (statusCode, cookieCount) = await Self.probeLoopbackAuth(url: entryURL)
+            let bindHost = (info["bindHost"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tcpOk = info["loopbackConnectOk"] as? Bool
+            let tcpMeta = (bindHost.isEmpty ? "" : " · bind=\(bindHost)")
+                + (tcpOk == nil ? "" : " · tcp=\(tcpOk == true ? "ok" : "fail")")
+            // Ephemeral non-redirect GET probe (reads status, Set-Cookie presence, and real URLError code)
+            let (statusCode, cookieCount, urlErrorCode) = await Self.probeLoopbackAuth(url: entryURL)
             let ok = authenticated && (200...399).contains(statusCode) && cookieCount > 0
             self.lastWebWorkbenchFailed = !ok
+            let errSuffix = urlErrorCode.map { " (URLError \($0))" } ?? ""
             appendResult(SelfCheckItemResult(
                 id: "web_workbench",
                 category: "routine",
                 title: "本机 Web 工作台",
                 status: ok ? .pass : .fail,
-                evidence: "P:\(port) A:1 S:\(statusCode) C:\(cookieCount)\(diagMeta) · 浏览器自检端口匹配=\(portMatch ? "是" : "否")",
-                fixHint: ok ? "" : "回环鉴权未通过（A:1 S:\(statusCode) C:\(cookieCount)），请先在设置页重启 DSH 引擎后重新运行自检；若仍出现 401，请复制自检报告发给开发者定位。",
+                evidence: "P:\(port) A:1 S:\(statusCode)\(errSuffix) C:\(cookieCount)\(diagMeta)\(tcpMeta) · 浏览器自检端口匹配=\(portMatch ? "是" : "否")",
+                fixHint: ok ? "" : "回环鉴权未通过（A:1 S:\(statusCode) C:\(cookieCount)），请先在设置页重启 DSH 引擎后重新运行自检；若仍失败，请复制自检报告发给开发者定位。",
                 durationMs: elapsedMs(since: start)
             ))
         } catch {
@@ -1242,7 +1249,7 @@ public final class AppSelfCheckStore: ObservableObject {
         )
     }
 
-    private static func probeLoopbackAuth(url: URL) async -> (Int, Int) {
+    private static func probeLoopbackAuth(url: URL) async -> (statusCode: Int, cookieCount: Int, urlErrorCode: Int?) {
         final class NoRedirect: NSObject, URLSessionTaskDelegate {
             func urlSession(
                 _ session: URLSession,
@@ -1265,15 +1272,17 @@ public final class AppSelfCheckStore: ObservableObject {
             var req = URLRequest(url: url)
             req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             let (_, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return (0, 0) }
+            guard let http = resp as? HTTPURLResponse else { return (0, 0, nil) }
             var headers: [String: String] = [:]
             for (k, v) in http.allHeaderFields {
                 if let ks = k as? String, let vs = v as? String { headers[ks] = vs }
             }
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
-            return (http.statusCode, cookies.count)
+            return (http.statusCode, cookies.count, nil)
         } catch {
-            return (-1, 0)
+            let rawCode = (error as? URLError)?.errorCode ?? (error as NSError).code
+            let negCode = rawCode < 0 ? rawCode : -1
+            return (negCode, 0, negCode)
         }
     }
 }

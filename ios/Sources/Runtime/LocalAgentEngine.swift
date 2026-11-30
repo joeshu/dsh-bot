@@ -527,7 +527,7 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
 
     private static let tools: [[String: Any]] = [
         tool("js_eval", "Evaluate JavaScript locally for calculations and data transforms.", ["script": "string"], ["script"]),
-        tool("python_exec", "Run offline Python 3.13 with NumPy in a fresh, resource-limited local WebAssembly worker. State resets after each call; print results or leave a final expression. No app files, network, process, or MCP bindings are exposed; use workspace tools for files. Each call shows the full code and requires approval.", ["code": "string"], ["code"]),
+        tool("python_exec", "Run offline in-process native CPython 3.15 (Route C) with an isolated namespace per call (45s timeout, 32,000-character output limit). Note: executes in-process and can read files inside the app container; use workspace tools for structured file operations. Print results or leave a final expression. Each call shows the full code and requires approval.", ["code": "string"], ["code"]),
         tool("memory_save", "Save memory for the current bot.", ["title": "string", "content": "string", "layer": "string"], ["title", "content"]),
             tool("memory_list", "List or search saved memories for the current bot.", ["layer": "string", "query": "string", "limit": "number"], []),
         tool("group_todo_add", "Add a todo to the current group.", ["text": "string"], ["text"]),
@@ -751,7 +751,7 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
                   code.count <= 16_000, !code.unicodeScalars.contains(where: { $0.value == 0 }) else {
                 return "Python 代码不能为空、不能包含 NUL，且最多 16,000 个字符。"
             }
-            summary = "本机离线 Python 3.13 + NumPy（需批准；代码留在本机）\n每次在全新 WebAssembly Worker 中运行，45 秒上限、256 MiB Python 内存上限、32,000 字符输出上限。无宿主文件、网络、进程或 MCP 绑定。\n完整代码（\(code.count) 字符）：\n\(code)"
+            summary = "本机进程内原生 CPython 3.15（Route C，需批准；代码留在本机）\n每次在独立命名空间中运行，45 秒上限、32,000 字符输出上限。注意：进程内执行可读取应用容器文件，结构化文件操作请使用工作区工具。\n完整代码（\(code.count) 字符）：\n\(code)"
         case "terminal_exec":
             let command = args["command"] as? String ?? ""
             do { _ = try ARM64GuestPTYCommandPolicy.validate(command) }

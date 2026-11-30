@@ -97,9 +97,27 @@ IPA="DS-Bot-iOS-Standalone-v${VERSION}-unsigned.ipa"
 
 mkdir -p "$BUILD/Payload" "$BUILD/candidate"
 cp -pR "${apps[0]}" "$BUILD/Payload/"
+STAGED_APP="$BUILD/Payload/$(basename "${apps[0]}")"
+# D1: Sign the 68 BeeWare Python lib-dynload .so extension modules so iOS dlopen
+# never fails with "missing code signature" (main app & NodeMobile stay unsigned
+# for sideloading tools; if DSBOT_RESIGN_PROFILE + DSBOT_RESIGN_IDENTITY are set,
+# scripts/resign-ios-ipa.sh is also invoked below to re-sign the full IPA).
+if [[ -d "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" ]]; then
+  find "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" -type f -name '*.so'     -exec /usr/bin/codesign --force --sign - --timestamp=none {} +
+  find "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" -type f -name '*.so'     -exec /usr/bin/codesign --verify --strict {} +
+fi
 (cd "$BUILD" && /usr/bin/zip -qry -9 "candidate/$IPA" Payload)
 python3 "$ROOT/scripts/verify-unsigned-ipa.py" "$BUILD/candidate/$IPA" \
   --release-dir "$BUILD/candidate" --repo "$REPO" --commit "$COMMIT"
+# Full re-sign is manual-only: no signing identity is configured in this repo
+# (the unsigned IPA is the shipped artifact). To produce a signed IPA, invoke
+# this script with DSBOT_RESIGN_PROFILE + DSBOT_RESIGN_IDENTITY set; CI never
+# sets them, so this branch is intentionally dormant there.
+if [[ -n "${DSBOT_RESIGN_PROFILE:-}" && -n "${DSBOT_RESIGN_IDENTITY:-}" ]]; then
+  SIGNED_IPA="DS-Bot-iOS-Standalone-v${VERSION}-signed.ipa"
+  bash "$ROOT/scripts/resign-ios-ipa.sh"     "$BUILD/candidate/$IPA" "$DSBOT_RESIGN_PROFILE" "$DSBOT_RESIGN_IDENTITY" "$BUILD/candidate/$SIGNED_IPA"
+  mv "$BUILD/candidate/$SIGNED_IPA" "$OUT_DIR/$SIGNED_IPA"
+fi
 for name in "$IPA" ipa-report.json source.json SHA256SUMS.txt; do
   mv "$BUILD/candidate/$name" "$OUT_DIR/$name"
 done

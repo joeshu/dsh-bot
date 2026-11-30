@@ -454,13 +454,13 @@ public struct DSHWebUIView: View {
                 return
             }
 
-            if session.exchangeStatusCode == -1 {
+            if session.exchangeStatusCode < 0 || session.exchangeStatusCode == -1 {
                 host.invalidateLoopbackWebSession()
                 launchURL = nil
                 authCookies = []
                 loadProgress = 0
-                webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:-1 C:0 connect-failed"
-                errorMessage = "本机 Web 端口无法连接（P:\(port) A:\(session.authenticated ? 1 : 0) S:-1），请点击「重试加载」或在设置页重启 DSH 引擎。"
+                webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode) C:0 connect-failed"
+                errorMessage = "本机 Web 端口无法连接（P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode)），请点击「重试加载」或在设置页重启 DSH 引擎。"
                 return
             }
 

@@ -86,9 +86,9 @@ public actor ARM64GuestPTYCommandRunner {
             throw CancellationError()
         }
 
-        // Disable terminal echo after the shell reads the first line. The following
-        // command stays a complete POSIX shell program and EOF returns its status.
-        var input = Data("stty -echo\n".utf8)
+        // Disable terminal echo after the shell reads the first line, and ensure local
+        // guest DNS (/etc/resolv.conf) is populated inside iSH fakefs before running the command.
+        var input = Data("stty -echo\n[ -s /etc/resolv.conf ] || printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf 2>/dev/null || true\n".utf8)
         input.append(Data(command.utf8))
         input.append(Data("\nexit\n".utf8))
 

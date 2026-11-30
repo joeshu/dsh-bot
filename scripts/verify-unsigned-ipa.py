@@ -70,6 +70,11 @@ def verify_pinned_python_framework(archive, prefix, names):
     # m1: 一个 .so 就放行等于没门禁——BeeWare 3.15-b3 设备片固定 68 个，少一个都不行。
     require(len(dynload_so) >= 68,
             f"Incomplete Python.framework rejected: only {len(dynload_so)} lib-dynload/*.so, expected 68 (BeeWare 3.15-b3)")
+    # D2: Every Python lib-dynload .so must carry an LC_CODE_SIGNATURE (0x1D) load command
+    # so iOS dlopen never fails with "missing code signature" (re-signed via build-unsigned-ipa.sh / resign-ios-ipa.sh).
+    unsigned_so = [name for name in dynload_so if not macho_has_code_signature(archive.read(name))]
+    require(not unsigned_so,
+            f"Unsigned Python lib-dynload .so rejected (missing code signature): {unsigned_so[0] if unsigned_so else ''} ({len(unsigned_so)} unsigned)")
     return {
         "bundleId": bundle_id,
         "shortVersion": short_ver,
@@ -77,7 +82,29 @@ def verify_pinned_python_framework(archive, prefix, names):
         "pinnedTag": PINNED_BEEWARE_PYTHON_TAG,
         "stdlibEncodingsVerified": True,
         "dynloadModuleCount": len(dynload_so),
+        "dynloadSignedVerified": True,
     }
+
+
+def macho_has_code_signature(data):
+    """Return True if a 64-bit Mach-O binary carries an LC_CODE_SIGNATURE (0x1D) load command."""
+    if len(data) < 32:
+        return False
+    magic, _, _, _, count, commands_size, _, _ = struct.unpack_from("<8I", data)
+    if magic != 0xFEEDFACF:
+        return False
+    end = 32 + commands_size
+    if end > len(data) or count > commands_size // 8:
+        return False
+    offset = 32
+    for _ in range(count):
+        command, size = struct.unpack_from("<II", data, offset)
+        if size < 8 or size % 8 != 0 or offset + size > end:
+            return False
+        if command == 0x1D:
+            return True
+        offset += size
+    return False
 
 
 def verify_macho(data, min_os, *, file_type=2, platform=2, required_load=None, label="Mach-O"):

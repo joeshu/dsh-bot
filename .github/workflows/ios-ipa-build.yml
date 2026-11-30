@@ -202,6 +202,21 @@ jobs:
         env:
           DSBOT_OUT_DIR: ${{ runner.temp }}/dsbot-candidate
         run: bash scripts/build-unsigned-ipa.sh
+      - name: Verify Python lib-dynload .so code signatures in built IPA (D2 gate)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          IPAS=("${RUNNER_TEMP}"/dsbot-candidate/*.ipa)
+          test "${#IPAS[@]}" -ge 1
+          GATE_TMP="$(mktemp -d)"
+          trap 'rm -rf "$GATE_TMP"' EXIT
+          unzip -q "${IPAS[0]}" -d "$GATE_TMP"
+          DYNLOAD_DIR="$(find "$GATE_TMP/Payload" -type d -path '*/Frameworks/Python.framework/lib/python3.15/lib-dynload' -print -quit)"
+          test -n "$DYNLOAD_DIR"
+          SO_COUNT="$(find "$DYNLOAD_DIR" -type f -name '*.so' | wc -l | tr -d ' ')"
+          test "$SO_COUNT" -ge 68
+          find "$DYNLOAD_DIR" -type f -name '*.so' -exec /usr/bin/codesign --verify --strict {} +
+          echo "Verified code signatures on $SO_COUNT Python lib-dynload .so modules."
       - name: Smoke test DSH IPC and SQLite recovery
         run: python3 scripts/smoke-dsh-runtime.py
       - name: Smoke test DeepSeek search approval and privacy boundaries

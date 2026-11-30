@@ -330,6 +330,7 @@ public final class LocalAgentHost: ObservableObject {
         public let authReason: String
     }
 
+    @Published public private(set) var lastLoopbackExchangeStatus: Int = 0
     private var cachedLoopbackSession: LoopbackWebSession?
     private var inFlightLoopbackSessionTask: Task<LoopbackWebSession, Error>?
     private var inFlightLoopbackSessionID: UUID?
@@ -391,7 +392,8 @@ public final class LocalAgentHost: ObservableObject {
             let cookies = normalizedLoopbackCookies(rawCookies)
             return (cleanBaseURL, cookies, http.statusCode)
         } catch {
-            return (cleanBaseURL, [], -1)
+            let rawCode = (error as? URLError)?.errorCode ?? (error as NSError).code
+            return (cleanBaseURL, [], rawCode < 0 ? rawCode : -1)
         }
     }
 
@@ -470,6 +472,12 @@ public final class LocalAgentHost: ObservableObject {
 
             if !isAuthenticated {
                 let reason = (resolvedInfo["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "token-not-issued"
+                var probeStatus = 0
+                if resolvedInfo["listening"] as? Bool == true {
+                    let directProbe = await Self.performLoopbackTokenExchange(from: cleanBaseURL, cleanBaseURL: cleanBaseURL)
+                    probeStatus = directProbe.statusCode
+                }
+                self.lastLoopbackExchangeStatus = probeStatus
                 return LoopbackWebSession(
                     port: resolvedPort,
                     origin: cleanBaseURL,
@@ -477,13 +485,14 @@ public final class LocalAgentHost: ObservableObject {
                     cookies: [],
                     cookieHeader: nil,
                     authenticated: false,
-                    exchangeStatusCode: 0,
+                    exchangeStatusCode: probeStatus,
                     runtimeGeneration: gen,
                     authReason: reason
                 )
             }
 
             let exchanged = await Self.performLoopbackTokenExchange(from: entryURL, cleanBaseURL: cleanBaseURL)
+            self.lastLoopbackExchangeStatus = exchanged.statusCode
             let cookieHeader: String? = exchanged.cookies.isEmpty
                 ? nil
                 : exchanged.cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
