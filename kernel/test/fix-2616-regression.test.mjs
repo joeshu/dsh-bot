@@ -314,10 +314,10 @@ test('Fix2616-8: Legacy flat builtins.json migrates to autoEnabledOnce, never to
   }
 })
 
-test('Fix2616-7: Version lock 2.6.16/70 preserved and all modified Swift files have balanced braces', () => {
+test('Fix2616-7: Version lock 2.6.17/71 preserved and all modified Swift files have balanced braces', () => {
   const projectYml = fs.readFileSync(path.join(REPO_ROOT, 'ios/project.yml'), 'utf8')
-  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.16"'))
-  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "70"'))
+  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.17"'))
+  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "71"'))
 
   for (const rel of [
     'ios/Sources/Runtime/AgentModels.swift',
