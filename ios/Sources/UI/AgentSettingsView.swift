@@ -47,6 +47,44 @@ public struct SettingsAndExploreTabView: View {
 
                 TriEngineDashboardSection(host: host)
 
+                Section {
+                    NavigationLink {
+                        AppSelfCheckView(host: host, initialMode: .routine)
+                    } label: {
+                        settingsRow(
+                            icon: "checkmark.shield.fill",
+                            color: DSTheme.success,
+                            title: "普通自检",
+                            subtitle: "本地检查引擎、Web 工作台、插件、iSH、内存、权限与网络（不调用模型）",
+                            badge: "本地",
+                            badgeColor: DSTheme.success
+                        )
+                    }
+
+                    NavigationLink {
+                        AppSelfCheckView(host: host, initialMode: .aiModels)
+                    } label: {
+                        settingsRow(
+                            icon: "cpu.fill",
+                            color: DSTheme.brand,
+                            title: "AI 模型自检",
+                            subtitle: "仅探测你已配置的端点与模型（极小提示词、首字延迟、流式与清洗）",
+                            badge: "模型",
+                            badgeColor: DSTheme.brand
+                        )
+                    }
+
+                    NavigationLink {
+                        AppSelfCheckView(host: host, initialMode: .all)
+                    } label: {
+                        Label("运行全部自检（普通 + AI 模型）", systemImage: "stethoscope")
+                    }
+                } header: {
+                    Text("应用自检")
+                } footer: {
+                    Text("按需手动触发，绝不启动自动运行、不后台定时、不弹窗申请权限，并支持一键复制脱敏 Markdown 诊断报告。")
+                }
+
                 Section("高频核心配置") {
                     NavigationLink {
                         ProviderSettingsView(host: host)
