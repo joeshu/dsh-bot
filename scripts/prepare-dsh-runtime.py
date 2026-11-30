@@ -52,6 +52,7 @@ FILES = {
     "diagnostics-telemetry-store.mjs": SOURCE / "diagnostics-telemetry-store.mjs",
     "plugin-dev-kit.mjs": SOURCE / "plugin-dev-kit.mjs",
     "backup-restore-manager.mjs": SOURCE / "backup-restore-manager.mjs",
+    "selfcheck-evaluators.mjs": SOURCE / "selfcheck-evaluators.mjs",
 }
 UPSTREAM_COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
 IOS_PROFILE_BUNDLE = "@dsbot/dsh-ios-profile"

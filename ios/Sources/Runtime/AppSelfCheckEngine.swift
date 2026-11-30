@@ -75,6 +75,15 @@ public struct SelfCheckModelTarget: Identifiable, Equatable, Sendable {
     public let profileName: String
     public let apiBaseURL: String
     public let modelId: String
+    public let isDefault: Bool
+
+    public init(id: String, profileName: String, apiBaseURL: String, modelId: String, isDefault: Bool = false) {
+        self.id = id
+        self.profileName = profileName
+        self.apiBaseURL = apiBaseURL
+        self.modelId = modelId
+        self.isDefault = isDefault
+    }
 }
 
 /// Strictly redacts API URLs, Bearer tokens, `sk-*` keys, Cookie values, and non-loopback IPv4 literals
@@ -111,6 +120,14 @@ public enum SelfCheckRedactor {
             let range = NSRange(text.startIndex..., in: text)
             text = cookieRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1[REDACTED]")
         }
+        if let macUserRx = try? NSRegularExpression(pattern: "/Users/[^/\s]+", options: []) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = macUserRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "/Users/[REDACTED]")
+        }
+        if let linuxUserRx = try? NSRegularExpression(pattern: "/home/[^/\s]+", options: []) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = linuxUserRx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "/home/[REDACTED]")
+        }
         return text
     }
 }
@@ -130,11 +147,26 @@ public final class AppSelfCheckStore: ObservableObject {
 
     private var activeTask: Task<Void, Never>?
 
+    public static let fixedProbePrompt = "你好"
+    static let expandedCategoryKeys: Set<String> = ["ENV", "CFG", "FEAT", "TOOL", "HEALTH"]
+
+    // Read-only in-memory context shared with expanded checks (cleared on every run)
+    var lastHostNetworkServerDate: Date?
+    var lastWebWorkbenchFailed: Bool = false
+    var lastISHReady: Bool = true
+    var lastISHMissingTools: [String] = []
+    var lastWorkspaceWritable: Bool = true
+    var expandedDiagCache: [String: Any] = [:]
+    var timedOutCheckCount: Int = 0
+    var exceptionCheckCount: Int = 0
+    var roundStartDate: Date = Date()
+
     public init() {}
 
     public var passCount: Int { items.filter { $0.status == .pass }.count }
     public var warnCount: Int { items.filter { $0.status == .warn }.count }
     public var failCount: Int { items.filter { $0.status == .fail }.count }
+    public var expandedCheckCount: Int { items.filter { Self.expandedCategoryKeys.contains($0.category) }.count }
 
     public func cancel() {
         activeTask?.cancel()
@@ -160,6 +192,16 @@ public final class AppSelfCheckStore: ObservableObject {
 
             var planSteps: [() async -> Void] = []
 
+            self.lastHostNetworkServerDate = nil
+            self.lastWebWorkbenchFailed = false
+            self.lastISHReady = true
+            self.lastISHMissingTools = []
+            self.lastWorkspaceWritable = true
+            self.expandedDiagCache = [:]
+            self.timedOutCheckCount = 0
+            self.exceptionCheckCount = 0
+            self.roundStartDate = Date()
+
             if mode == .routine || mode == .all {
                 planSteps.append(contentsOf: [
                     { await self.checkEngineAndRuntime(host: host) },
@@ -171,6 +213,40 @@ public final class AppSelfCheckStore: ObservableObject {
                     { await self.checkPermissionsReadOnly() },
                     { await self.checkRedteamAndApprovals(host: host) },
                     { await self.checkHostNetworkEgress() },
+                    // Fetch single consolidated read-only kernel diagnostics snapshot for expanded checks
+                    { await self.prefetchExpandedDiagnostics(host: host) },
+                    // Group A: ENV (E01-E05)
+                    { await self.runExpandedWithBudget(id: "E01", category: "ENV", title: "E01 系统与设备") { await self.checkE01SystemAndDevice() } },
+                    { await self.runExpandedWithBudget(id: "E02", category: "ENV", title: "E02 网络环境") { await self.checkE02NetworkEnvironment() } },
+                    { await self.runExpandedWithBudget(id: "E03", category: "ENV", title: "E03 时间与区域") { await self.checkE03TimeAndLocale() } },
+                    { await self.runExpandedWithBudget(id: "E04", category: "ENV", title: "E04 热与性能状态") { await self.checkE04ThermalAndPerformance() } },
+                    { await self.runExpandedWithBudget(id: "E05", category: "ENV", title: "E05 沙盒根基") { await self.checkE05SandboxFoundation(host: host) } },
+                    // Group B: CFG (C01-C06)
+                    { await self.runExpandedWithBudget(id: "C01", category: "CFG", title: "C01 模型配置") { await self.checkC01ModelConfiguration(host: host) } },
+                    { await self.runExpandedWithBudget(id: "C02", category: "CFG", title: "C02 路由与成本") { await self.checkC02RoutingAndCost(host: host) } },
+                    { await self.runExpandedWithBudget(id: "C03", category: "CFG", title: "C03 审批与护栏") { await self.checkC03ApprovalAndGuardrails(host: host) } },
+                    { await self.runExpandedWithBudget(id: "C04", category: "CFG", title: "C04 开关一致性") { await self.checkC04SwitchConsistency(host: host) } },
+                    { await self.runExpandedWithBudget(id: "C05", category: "CFG", title: "C05 引擎配置") { await self.checkC05EngineConfiguration(host: host) } },
+                    { await self.runExpandedWithBudget(id: "C06", category: "CFG", title: "C06 备份与数据") { await self.checkC06BackupAndDatabase(host: host) } },
+                    // Group C: FEAT (F01-F08)
+                    { await self.runExpandedWithBudget(id: "F01", category: "FEAT", title: "F01 聊天") { await self.checkF01ChatFeature(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F02", category: "FEAT", title: "F02 终端 / iSH") { await self.checkF02TerminalHistory(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F03", category: "FEAT", title: "F03 Web 工作台") { await self.checkF03WebWorkbenchState(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F04", category: "FEAT", title: "F04 文件") { await self.checkF04FileChannel() } },
+                    { await self.runExpandedWithBudget(id: "F05", category: "FEAT", title: "F05 插件生态") { await self.checkF05PluginEcosystem(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F06", category: "FEAT", title: "F06 自动化 / 定时任务") { await self.checkF06AutomationScheduler(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F07", category: "FEAT", title: "F07 知识库 / RAG") { await self.checkF07KnowledgeRAG(host: host) } },
+                    { await self.runExpandedWithBudget(id: "F08", category: "FEAT", title: "F08 诊断与遥测") { await self.checkF08DiagnosticsTelemetry(host: host) } },
+                    // Group D: TOOL (T01-T05)
+                    { await self.runExpandedWithBudget(id: "T01", category: "TOOL", title: "T01 工具注册表") { await self.checkT01ToolRegistry() } },
+                    { await self.runExpandedWithBudget(id: "T02", category: "TOOL", title: "T02 工具可用性") { await self.checkT02ToolAvailability() } },
+                    { await self.runExpandedWithBudget(id: "T03", category: "TOOL", title: "T03 Python 执行") { await self.checkT03PythonExecution() } },
+                    { await self.runExpandedWithBudget(id: "T04", category: "TOOL", title: "T04 红队工具") { await self.checkT04RedteamTools(host: host) } },
+                    { await self.runExpandedWithBudget(id: "T05", category: "TOOL", title: "T05 外部工具") { await self.checkT05ExternalTools(host: host) } },
+                    // Group E: HEALTH (H01-H03)
+                    { await self.runExpandedWithBudget(id: "H01", category: "HEALTH", title: "H01 版本") { await self.checkH01VersionUpdate() } },
+                    { await self.runExpandedWithBudget(id: "H02", category: "HEALTH", title: "H02 引擎重启建议") { await self.checkH02RestartAdvice() } },
+                    { await self.checkH03SelfCheckHealth() },
                 ])
             }
 
@@ -314,6 +390,7 @@ public final class AppSelfCheckStore: ObservableObject {
             // Ephemeral non-redirect GET probe (reads status & Set-Cookie presence without mutating WKWebView jar)
             let (statusCode, cookieCount) = await Self.probeLoopbackAuth(url: entryURL)
             let ok = authenticated && (200...399).contains(statusCode) && cookieCount > 0
+            self.lastWebWorkbenchFailed = !ok
             appendResult(SelfCheckItemResult(
                 id: "web_workbench",
                 category: "routine",
@@ -423,6 +500,7 @@ public final class AppSelfCheckStore: ObservableObject {
         } catch {
             writable = false
         }
+        self.lastWorkspaceWritable = writable
 
         let keyOK = await host.hasSavedAPIKey()
         let dbBytes = host.sqliteDatabaseSizeBytes()
@@ -476,6 +554,8 @@ public final class AppSelfCheckStore: ObservableObject {
             for t in ["curl", "python3", "nmap"] {
                 if out.contains("TOOL_\(t)=0") { missingTools.append(t) }
             }
+            self.lastISHReady = true
+            self.lastISHMissingTools = missingTools
             let status: SelfCheckStatus = (hasResolv && netOK) ? .pass : .warn
             let missingNote = missingTools.isEmpty ? "基础工具齐全" : "缺 \(missingTools.joined(separator: "/"))"
             appendResult(SelfCheckItemResult(
@@ -488,6 +568,7 @@ public final class AppSelfCheckStore: ObservableObject {
                 durationMs: elapsedMs(since: start)
             ))
         } catch {
+            self.lastISHReady = false
             appendResult(SelfCheckItemResult(
                 id: "ish_terminal",
                 category: "routine",
@@ -499,6 +580,7 @@ public final class AppSelfCheckStore: ObservableObject {
             ))
         }
         #else
+        self.lastISHReady = false
         appendResult(SelfCheckItemResult(
             id: "ish_terminal",
             category: "routine",
@@ -627,7 +709,14 @@ public final class AppSelfCheckStore: ObservableObject {
 
         do {
             let (_, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let httpResp = resp as? HTTPURLResponse
+            let code = httpResp?.statusCode ?? 0
+            if let dateHeader = httpResp?.value(forHTTPHeaderField: "Date") {
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                self.lastHostNetworkServerDate = df.date(from: dateHeader)
+            }
             let ok = (200...399).contains(code)
             let ms = elapsedMs(since: start)
             appendResult(SelfCheckItemResult(
@@ -654,27 +743,47 @@ public final class AppSelfCheckStore: ObservableObject {
 
     // MARK: - B. AI Model Self-Check (User-Configured Models Only, Zero Hardcoding)
 
-    private func discoverConfiguredModels(host: LocalAgentHost) -> [SelfCheckModelTarget] {
+    func discoverConfiguredModels(host: LocalAgentHost) -> [SelfCheckModelTarget] {
         var targets: [SelfCheckModelTarget] = []
         var seen = Set<String>()
 
-        // 1. Active endpoint + main bot model (or first fetched model)
+        // 1. Active endpoint default model (M01: marked isDefault = true)
         let activeBase = host.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeModel = (host.bots.first(where: \.isMain)?.model ?? host.bots.first?.model ?? host.models.first ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeProfileLabel = host.usesOfficialModels ? "DeepSeek 官方（当前）" : "当前自定义端点"
         if !activeBase.isEmpty, !activeModel.isEmpty {
             let key = "\(activeBase)|\(activeModel)"
             if seen.insert(key).inserted {
                 targets.append(SelfCheckModelTarget(
                     id: key,
-                    profileName: host.usesOfficialModels ? "DeepSeek 官方（当前）" : "当前自定义端点",
+                    profileName: activeProfileLabel,
                     apiBaseURL: activeBase,
-                    modelId: activeModel
+                    modelId: activeModel,
+                    isDefault: true
                 ))
             }
         }
 
-        // 2. Saved multi-endpoint provider profiles
+        // 2. All other distinct bot-configured models on the active endpoint
+        if !activeBase.isEmpty {
+            for bot in host.bots {
+                let m = bot.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !m.isEmpty else { continue }
+                let key = "\(activeBase)|\(m)"
+                if seen.insert(key).inserted {
+                    targets.append(SelfCheckModelTarget(
+                        id: key,
+                        profileName: activeProfileLabel,
+                        apiBaseURL: activeBase,
+                        modelId: m,
+                        isDefault: false
+                    ))
+                }
+            }
+        }
+
+        // 3. All saved multi-endpoint provider profiles
         for profile in ProviderProfileStore.shared.profiles {
             let base = profile.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = profile.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -685,7 +794,8 @@ public final class AppSelfCheckStore: ObservableObject {
                     id: key,
                     profileName: profile.name,
                     apiBaseURL: base,
-                    modelId: model
+                    modelId: model,
+                    isDefault: targets.isEmpty
                 ))
             }
         }
@@ -729,25 +839,27 @@ public final class AppSelfCheckStore: ObservableObject {
         let endpoint = provider.endpoint("chat/completions")
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        let failSeverity: SelfCheckStatus = target.isDefault ? .fail : .warn
+        req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
+        // M03: Fixed short probe prompt (identical across all models, zero user history)
         let payload: [String: Any] = [
             "model": target.modelId,
             "stream": true,
             "max_tokens": 16,
             "temperature": 0,
             "messages": [
-                ["role": "user", "content": "Reply with OK only."],
+                ["role": "user", "content": Self.fixedProbePrompt],
             ],
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 15
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
@@ -776,14 +888,15 @@ public final class AppSelfCheckStore: ObservableObject {
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanSnippet = SelfCheckRedactor.redactText(String(rawSnippet.prefix(180)))
+                let reasonTag = (http.statusCode == 401 || http.statusCode == 403) ? "key 或权限问题" : "上游请求失败"
                 appendResult(SelfCheckItemResult(
                     id: "model_\(target.id)",
                     category: "aiModels",
                     title: "模型：\(target.modelId)",
-                    status: .fail,
-                    evidence: "\(safeHost) · HTTP \(http.statusCode) · \(cleanSnippet)",
-                    fixHint: http.statusCode == 401
-                        ? "API Key 无效或已过期，请在 Keychain 中重新保存。"
+                    status: failSeverity,
+                    evidence: "\(safeHost) · HTTP \(http.statusCode) · \(reasonTag) · \(cleanSnippet)",
+                    fixHint: (http.statusCode == 401 || http.statusCode == 403)
+                        ? "key 或权限问题：请在「模型服务与 Keychain 凭据」重新核对 API Key 与模型权限。"
                         : "请检查模型 ID 与中继兼容协议（未重试，防止配额浪费）。",
                     durationMs: elapsedMs(since: start)
                 ))
@@ -858,16 +971,32 @@ public final class AppSelfCheckStore: ObservableObject {
                     durationMs: totalMs
                 ))
             } else if nonEmptyContentChars > 0 {
+                let actualTTFT = ttftMs ?? totalMs
                 let thinkingNote = sawRawThinkingBlock
                     ? "检出裸 thinking 块"
                     : (sawReasoningContent ? "含 reasoning_content（无裸 thinking 块）" : "未检出 thinking 块")
+                let modelStatus: SelfCheckStatus
+                let modelHint: String
+                if actualTTFT > 15_000 {
+                    modelStatus = failSeverity
+                    modelHint = "网络或上游慢：首字延迟超过 15 秒预算，请检查网络或切换更快的上游端点。"
+                } else if actualTTFT > 5_000 {
+                    modelStatus = .warn
+                    modelHint = "首字延迟超过 5 秒预算（\(actualTTFT) ms），上游响应偏慢。"
+                } else if sawRawThinkingBlock {
+                    modelStatus = .warn
+                    modelHint = "模型响应体包含裸 thinking 内容块，请确认上游兼容层格式。"
+                } else {
+                    modelStatus = .pass
+                    modelHint = ""
+                }
                 appendResult(SelfCheckItemResult(
                     id: "model_\(target.id)",
                     category: "aiModels",
                     title: "模型：\(target.modelId)",
-                    status: sawRawThinkingBlock ? .warn : .pass,
-                    evidence: "\(safeHost) · HTTP \(http.statusCode) · 首字 \(ttftMs ?? totalMs) ms · 总耗时 \(totalMs) ms · 流式=\(isSSE ? "SSE" : "JSON") · 有效内容 \(nonEmptyContentChars) 字 · \(thinkingNote)",
-                    fixHint: sawRawThinkingBlock ? "模型响应体包含裸 thinking 内容块，请确认上游兼容层格式。" : "",
+                    status: modelStatus,
+                    evidence: "\(safeHost) · HTTP \(http.statusCode) · 首字 \(actualTTFT) ms · 总耗时 \(totalMs) ms · 流式=\(isSSE ? "SSE" : "JSON") · 有效内容 \(nonEmptyContentChars) 字 · \(thinkingNote)",
+                    fixHint: modelHint,
                     durationMs: totalMs
                 ))
             } else {
@@ -875,20 +1004,24 @@ public final class AppSelfCheckStore: ObservableObject {
                     id: "model_\(target.id)",
                     category: "aiModels",
                     title: "模型：\(target.modelId)",
-                    status: .fail,
-                    evidence: "\(safeHost) · HTTP \(http.statusCode) 但未解析出有效文本内容（已解析 \(parsedChunks) 个 JSON 块）",
-                    fixHint: "端点返回 HTTP 200 但缺少有效 choices[].delta.content / message.content，请检查中继是否为 OpenAI 兼容格式。",
+                    status: failSeverity,
+                    evidence: "\(safeHost) · HTTP \(http.statusCode) · 上游返回空内容（已解析 \(parsedChunks) 个 JSON 块）",
+                    fixHint: "上游返回空内容：端点返回 HTTP 200 但缺少有效 choices[].delta.content / message.content，请检查中继是否为 OpenAI 兼容格式。",
                     durationMs: totalMs
                 ))
             }
         } catch {
+            let isTimeout = (error as? URLError)?.code == .timedOut || elapsedMs(since: start) >= 15_000
+            let reasonTag = isTimeout ? "网络或上游慢（15s 超时）" : "探测异常"
             appendResult(SelfCheckItemResult(
                 id: "model_\(target.id)",
                 category: "aiModels",
                 title: "模型：\(target.modelId)",
-                status: .fail,
-                evidence: "\(safeHost) · 探测异常（30s 超时保护）：\(SelfCheckRedactor.redactText(error.localizedDescription))",
-                fixHint: "检查模型服务端点是否可达、TLS 证书与 API Key 配置。",
+                status: failSeverity,
+                evidence: "\(safeHost) · \(reasonTag)：\(SelfCheckRedactor.redactText(error.localizedDescription))",
+                fixHint: isTimeout
+                    ? "网络或上游慢：15 秒内未收到响应，请检查网络连接或上游服务负载。"
+                    : "检查模型服务端点是否可达、TLS 证书与 API Key 配置。",
                 durationMs: elapsedMs(since: start)
             ))
         }
@@ -910,28 +1043,43 @@ public final class AppSelfCheckStore: ObservableObject {
             "- **模式**：\(lastRunMode.rawValue)",
             "- **时间**：\(stamp)",
             "- **汇总**：通过 \(passCount) · 警告 \(warnCount) · 失败 \(failCount)",
-            "",
-            "## 检查明细",
+            "- **新增检查**：\(expandedCheckCount) 项",
             "",
         ]
-        for item in items {
-            let tag = item.status == .pass ? "PASS" : (item.status == .warn ? "WARN" : (item.status == .fail ? "FAIL" : "INFO"))
-            let msSuffix = item.durationMs.map { " (\($0) ms)" } ?? ""
-            lines.append("- **[\(tag)] \(item.title)**\(msSuffix)：\(SelfCheckRedactor.redactText(item.evidence))")
-            if !item.fixHint.isEmpty {
-                lines.append("  - 修复建议：\(SelfCheckRedactor.redactText(item.fixHint))")
+        let sections: [(key: String, heading: String)] = [
+            ("routine", "## 核心检查（S01–S09）"),
+            ("ENV", "## 环境（E01–E05）"),
+            ("CFG", "## 配置（C01–C06）"),
+            ("FEAT", "## 功能（F01–F08）"),
+            ("TOOL", "## 工具（T01–T05）"),
+            ("HEALTH", "## 健康与更新（H01–H03）"),
+            ("aiModels", "## 模型（M10）"),
+        ]
+        for sec in sections {
+            let groupItems = items.filter { $0.category == sec.key }
+            guard !groupItems.isEmpty else { continue }
+            lines.append(sec.heading)
+            lines.append("")
+            for item in groupItems {
+                let tag = item.status == .pass ? "PASS" : (item.status == .warn ? "WARN" : (item.status == .fail ? "FAIL" : "INFO"))
+                let msSuffix = item.durationMs.map { " (\($0) ms)" } ?? ""
+                lines.append("- **[\(tag)] \(item.title)**\(msSuffix)：\(SelfCheckRedactor.redactText(item.evidence))")
+                if !item.fixHint.isEmpty {
+                    lines.append("  - 修复建议：\(SelfCheckRedactor.redactText(item.fixHint))")
+                }
             }
+            lines.append("")
         }
         return lines.joined(separator: "\n") + "\n"
     }
 
     // MARK: - Helpers
 
-    private func appendResult(_ item: SelfCheckItemResult) {
+    func appendResult(_ item: SelfCheckItemResult) {
         items.append(item)
     }
 
-    private func elapsedMs(since start: Date) -> Int {
+    func elapsedMs(since start: Date) -> Int {
         max(0, Int(Date().timeIntervalSince(start) * 1_000))
     }
 

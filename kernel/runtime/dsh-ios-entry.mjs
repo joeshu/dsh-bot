@@ -13,6 +13,7 @@ import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs
 import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
 import { enableBuiltins } from './ios-host-package/builtins.mjs'
 import { PINS as BUILTIN_PINS } from './ios-host-package/pins.mjs'
+import { buildSelfCheckDiagnostics } from './selfcheck-evaluators.mjs'
 import {
   cancelAllIOSPythonExecutions,
   cancelIOSPythonExecution,
@@ -1831,6 +1832,25 @@ const runtimeInfo = () => ({
 })
 rpc.handle('agent.info', async () => runtimeInfo())
 rpc.handle('web.ui.info', async () => webUiInfo())
+rpc.handle('selfcheck.diagnostics', async () => buildSelfCheckDiagnostics({
+  dshHome: DSH_HOME,
+  installAnchor: INSTALL_ANCHOR,
+  profileDir: PROFILE_DIR,
+  liveConfig,
+  nativeToolNames: NATIVE_TOOL_NAMES,
+  developerToolNames: DEVELOPER_TOOL_NAMES,
+  toolDefinitions: typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : [],
+  persistence: runtime.persistence,
+  diagnosticsStore: batch3Diagnostics,
+  knowledgeStore: batch2Knowledge,
+  providerRouter: batch1ProviderRouter,
+  costTracker: batch1CostTracker,
+  automationStore: batch2Automation,
+  backupStore: batch3Backup,
+  terminalStore: batch2Terminal,
+  activePlugins: runtime.activePlugins ?? [],
+  profileLayers: runtime.profile?.layers ?? [],
+}))
 // v4 two-stage services -------------------------------------------------
 // wireV4Services() is called from boot() (Stage A) AFTER `ctx` is assigned
 // by runV4Profile(). It must NOT run at module top-level: `ctx` is still

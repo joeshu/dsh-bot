@@ -89,9 +89,23 @@ public struct AppSelfCheckView: View {
             }
 
             if !store.items.isEmpty {
-                Section("检查结果（\(store.items.count) 项）") {
-                    ForEach(store.items) { item in
-                        resultRow(item)
+                let sections: [(key: String, title: String)] = [
+                    ("routine", "核心检查（S01–S09）"),
+                    ("ENV", "环境（E01–E05）"),
+                    ("CFG", "配置（C01–C06）"),
+                    ("FEAT", "功能（F01–F08）"),
+                    ("TOOL", "工具（T01–T05）"),
+                    ("HEALTH", "健康与更新（H01–H03）"),
+                    ("aiModels", "模型探针（M10）"),
+                ]
+                ForEach(sections, id: \.key) { sec in
+                    let groupItems = store.items.filter { $0.category == sec.key }
+                    if !groupItems.isEmpty {
+                        Section("\(sec.title) · \(groupItems.count) 项") {
+                            ForEach(groupItems) { item in
+                                resultRow(item)
+                            }
+                        }
                     }
                 }
             } else if !store.isRunning {

@@ -274,6 +274,7 @@ class IPARegressionTests(unittest.TestCase):
             archive.writestr(base + "DSHRuntime/diagnostics-telemetry-store.mjs", b"// diagnostics-telemetry-store.mjs")
             archive.writestr(base + "DSHRuntime/plugin-dev-kit.mjs", b"// plugin-dev-kit.mjs")
             archive.writestr(base + "DSHRuntime/backup-restore-manager.mjs", b"// backup-restore-manager.mjs")
+            archive.writestr(base + "DSHRuntime/selfcheck-evaluators.mjs", b"// selfcheck-evaluators.mjs")
             archive.writestr(base + "DSHRuntime/v4-profile-boot.mjs", v4_boot_bytes)
             archive.writestr(base + "DSHRuntime/v4-llm-hooks.mjs", b"export function wireV4LLMHooks() {}")
             archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js", app_boot_bytes)
