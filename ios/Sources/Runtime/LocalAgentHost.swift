@@ -313,19 +313,74 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
-    public func triggerManualMemoryEvict() async {
+    public struct ManualMemoryEvictResult: Sendable, Equatable {
+        public let rpcSucceeded: Bool
+        public let hibernatedSessions: Int
+        public let evictedCapabilities: Int
+        public let beforeMB: Double
+        public let afterMB: Double
+        public let summaryText: String
+    }
+
+    @discardableResult
+    public func triggerManualMemoryEvict() async -> ManualMemoryEvictResult {
+        let beforeSnap = MemoryGovernor.shared.refreshSnapshot()
         _ = apkOverlayManager.evictZeroRefOverlays()
-        trimMemoryCachesForPressure(tier: MemoryGovernor.shared.tier)
+        trimMemoryCachesForPressure(tier: beforeSnap.tier)
+
+        var rpcSucceeded = false
+        var hibernatedCount = 0
+        var evictedCapsCount = 0
+
         if let rpcChannel = channel {
-            _ = try? await rpcChannel.request(
+            if let resp = try? await rpcChannel.request(
                 "runtime.memory.evict",
                 params: [
                     "tier": "urgent",
                     "preserveSessionIds": Array(activeTurnsBySession.keys)
                 ],
                 timeoutSeconds: 5
+            ) {
+                rpcSucceeded = (resp["ok"] as? Bool) ?? true
+                if let list = resp["hibernatedSessions"] as? [Any] {
+                    hibernatedCount = list.count
+                } else if let n = resp["hibernatedSessions"] as? Int {
+                    hibernatedCount = n
+                }
+                if let list = resp["evictedCapabilities"] as? [Any] {
+                    evictedCapsCount = list.count
+                } else if let n = resp["evictedCapabilities"] as? Int {
+                    evictedCapsCount = n
+                }
+            }
+        }
+
+        let afterSnap = MemoryGovernor.shared.refreshSnapshot()
+        let summary: String
+        if rpcSucceeded {
+            summary = String(
+                format: "已休眠 %d 个后台 Fiber · 回收 %d 项空闲能力 · 内存 %.0f → %.0f MB",
+                hibernatedCount,
+                evictedCapsCount,
+                beforeSnap.physFootprintMB,
+                afterSnap.physFootprintMB
+            )
+        } else {
+            summary = String(
+                format: "已清理本地渲染缓存（DSH 引擎未就绪，未执行 Fiber 休眠）· 内存 %.0f → %.0f MB",
+                beforeSnap.physFootprintMB,
+                afterSnap.physFootprintMB
             )
         }
+
+        return ManualMemoryEvictResult(
+            rpcSucceeded: rpcSucceeded,
+            hibernatedSessions: hibernatedCount,
+            evictedCapabilities: evictedCapsCount,
+            beforeMB: beforeSnap.physFootprintMB,
+            afterMB: afterSnap.physFootprintMB,
+            summaryText: summary
+        )
     }
 
     public func unmountSessionTool(sessionId: String, name: String) async -> String {

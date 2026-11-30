@@ -4,10 +4,15 @@
  *
  * - Never intercepts official DeepSeek endpoints (api.deepseek.com) or loopback.
  * - Injects Authorization: Bearer <key> alongside x-api-key for custom gateways.
+ * - Sanitizes outgoing wire payloads at the request boundary so `thinking` blocks
+ *   never leak into `messages[].content` and `role` is strictly validated.
  * - Tries native Anthropic POST /messages first; if the server returns 404/405/501
  *   (or path-unsupported 400), caches the origin as OpenAI-compatible and translates
  *   the request/SSE stream seamlessly via POST /chat/completions.
  */
+
+const ALLOWED_OPENAI_ROLES = new Set(['system', 'user', 'assistant', 'tool'])
+const THINKING_BLOCK_TYPES = new Set(['thinking', 'redacted_thinking', 'reasoning'])
 
 function extractTextFromBlocks(content) {
   if (typeof content === 'string') return content
@@ -18,33 +23,84 @@ function extractTextFromBlocks(content) {
     .join('\n')
 }
 
-export function anthropicToOpenAiRequest(body) {
-  const messages = []
+function extractThinkingText(block) {
+  if (!block || typeof block !== 'object') return ''
+  if (typeof block.thinking === 'string' && block.thinking.length > 0) return block.thinking
+  if (typeof block.reasoning_content === 'string' && block.reasoning_content.length > 0) return block.reasoning_content
+  if (typeof block.reasoning === 'string' && block.reasoning.length > 0) return block.reasoning
+  return ''
+}
 
-  const systemText = extractTextFromBlocks(body.system)
-  if (systemText) {
-    messages.push({ role: 'system', content: systemText })
-  }
+function isThinkingBlock(block) {
+  return Boolean(block && typeof block === 'object' && THINKING_BLOCK_TYPES.has(String(block.type || '').toLowerCase()))
+}
 
-  for (const msg of Array.isArray(body.messages) ? body.messages : []) {
-    if (!msg || !msg.role) continue
-    if (typeof msg.content === 'string') {
-      messages.push({ role: msg.role, content: msg.content })
+function normalizeRole(role) {
+  if (typeof role !== 'string') return null
+  const r = role.trim().toLowerCase()
+  return ALLOWED_OPENAI_ROLES.has(r) ? r : null
+}
+
+/**
+ * Sanitizes an OpenAI Chat Completions `messages` array at the wire boundary:
+ * - Enforces `role` strictly in `system | user | assistant | tool` (invalid roles dropped).
+ * - Strips any `{ type: 'thinking' | 'redacted_thinking' | 'reasoning' }` blocks from `content`
+ *   on every role; for `assistant`, moves extracted thinking text to top-level `reasoning_content`.
+ * - Ensures `content` is always a string (or `null` only for assistant tool-call turns without text,
+ *   or an array of strictly `{ type: 'text' }` / `{ type: 'image_url' }` parts for multimodal user turns).
+ */
+export function sanitizeOpenAiMessages(rawMessages) {
+  const out = []
+  for (const msg of Array.isArray(rawMessages) ? rawMessages : []) {
+    if (!msg || typeof msg !== 'object') continue
+    const role = normalizeRole(msg.role)
+    if (!role) continue
+
+    if (role === 'system') {
+      const text = typeof msg.content === 'string'
+        ? msg.content
+        : extractTextFromBlocks(msg.content)
+      if (text) out.push({ role: 'system', content: text })
       continue
     }
-    if (!Array.isArray(msg.content)) continue
 
-    if (msg.role === 'user') {
+    if (role === 'tool') {
+      const text = typeof msg.content === 'string'
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? msg.content
+            .filter((b) => b && !isThinkingBlock(b))
+            .map((b) => (typeof b === 'string' ? b : (typeof b.text === 'string' ? b.text : JSON.stringify(b))))
+            .join('\n')
+          : (msg.content == null ? '' : String(msg.content))
+      const entry = { role: 'tool', content: text }
+      if (msg.tool_call_id !== undefined && msg.tool_call_id !== null) {
+        entry.tool_call_id = String(msg.tool_call_id)
+      }
+      out.push(entry)
+      continue
+    }
+
+    if (role === 'user') {
+      if (typeof msg.content === 'string') {
+        out.push({ role: 'user', content: msg.content })
+        continue
+      }
+      if (!Array.isArray(msg.content)) continue
+
       const toolResults = msg.content.filter((b) => b && b.type === 'tool_result')
-      const nonToolBlocks = msg.content.filter((b) => b && b.type !== 'tool_result')
+      const nonToolBlocks = msg.content.filter((b) => b && b.type !== 'tool_result' && !isThinkingBlock(b))
 
       for (const tr of toolResults) {
         const text = typeof tr.content === 'string'
           ? tr.content
           : Array.isArray(tr.content)
-            ? tr.content.map((c) => (typeof c === 'string' ? c : c?.text ?? JSON.stringify(c))).join('\n')
+            ? tr.content
+              .filter((c) => c && !isThinkingBlock(c))
+              .map((c) => (typeof c === 'string' ? c : (typeof c?.text === 'string' ? c.text : JSON.stringify(c))))
+              .join('\n')
             : JSON.stringify(tr.content ?? '')
-        messages.push({
+        out.push({
           role: 'tool',
           tool_call_id: String(tr.tool_use_id ?? ''),
           content: text,
@@ -52,18 +108,20 @@ export function anthropicToOpenAiRequest(body) {
       }
 
       if (nonToolBlocks.length > 0) {
-        const hasImage = nonToolBlocks.some((b) => b.type === 'image')
+        const hasImage = nonToolBlocks.some((b) => b.type === 'image' || b.type === 'image_url')
         if (!hasImage) {
           const joined = nonToolBlocks
             .filter((b) => b.type === 'text' && typeof b.text === 'string')
             .map((b) => b.text)
             .join('\n')
-          if (joined) messages.push({ role: 'user', content: joined })
+          if (joined) out.push({ role: 'user', content: joined })
         } else {
           const parts = []
           for (const b of nonToolBlocks) {
             if (b.type === 'text' && typeof b.text === 'string') {
               parts.push({ type: 'text', text: b.text })
+            } else if (b.type === 'image_url' && b.image_url?.url) {
+              parts.push({ type: 'image_url', image_url: { url: String(b.image_url.url) } })
             } else if (b.type === 'image' && b.source?.type === 'base64' && b.source?.data) {
               const media = b.source.media_type || 'image/png'
               parts.push({
@@ -72,42 +130,132 @@ export function anthropicToOpenAiRequest(body) {
               })
             }
           }
-          if (parts.length > 0) messages.push({ role: 'user', content: parts })
+          if (parts.length > 0) out.push({ role: 'user', content: parts })
         }
       }
       continue
     }
 
-    if (msg.role === 'assistant') {
+    if (role === 'assistant') {
       const textParts = []
       const thinkingParts = []
-      const toolCalls = []
-      for (const b of msg.content) {
-        if (!b) continue
-        if (b.type === 'text' && typeof b.text === 'string') {
-          textParts.push(b.text)
-        } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
-          thinkingParts.push(b.thinking)
-        } else if (b.type === 'tool_use') {
-          toolCalls.push({
-            id: String(b.id ?? `call_${toolCalls.length}`),
-            type: 'function',
-            function: {
-              name: String(b.name ?? ''),
-              arguments: typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {}),
-            },
-          })
+      const toolCalls = Array.isArray(msg.tool_calls) ? [...msg.tool_calls] : []
+
+      if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0) {
+        thinkingParts.push(msg.reasoning_content)
+      } else if (typeof msg.reasoning === 'string' && msg.reasoning.length > 0) {
+        thinkingParts.push(msg.reasoning)
+      }
+
+      if (typeof msg.content === 'string') {
+        if (msg.content.length > 0) textParts.push(msg.content)
+      } else if (Array.isArray(msg.content)) {
+        for (const b of msg.content) {
+          if (!b || typeof b !== 'object') continue
+          if (b.type === 'text' && typeof b.text === 'string') {
+            textParts.push(b.text)
+          } else if (isThinkingBlock(b)) {
+            const thought = extractThinkingText(b)
+            if (thought) thinkingParts.push(thought)
+          } else if (b.type === 'tool_use') {
+            toolCalls.push({
+              id: String(b.id ?? `call_${toolCalls.length}`),
+              type: 'function',
+              function: {
+                name: String(b.name ?? ''),
+                arguments: typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {}),
+              },
+            })
+          }
         }
       }
+
       const entry = {
         role: 'assistant',
         content: textParts.length > 0 ? textParts.join('') : (toolCalls.length > 0 ? null : ''),
       }
       if (thinkingParts.length > 0) entry.reasoning_content = thinkingParts.join('\n')
       if (toolCalls.length > 0) entry.tool_calls = toolCalls
-      messages.push(entry)
+      if (entry.content !== '' || entry.reasoning_content || entry.tool_calls) {
+        out.push(entry)
+      }
     }
   }
+  return out
+}
+
+/**
+ * Sanitizes an outgoing Anthropic Messages API request body for custom relays:
+ * - Only allows `user` and `assistant` roles in `messages` (strictly drops invalid roles).
+ * - Strips any `thinking` / `redacted_thinking` / `reasoning` blocks from `messages[].content`
+ *   on non-assistant turns, and strips malformed/empty thinking blocks on assistant turns
+ *   (moving thinking out of wire content for custom relays that validate via OpenAI schemas).
+ */
+export function sanitizeAnthropicRequestBody(anthropicBody) {
+  if (!anthropicBody || typeof anthropicBody !== 'object') return anthropicBody
+  if (!Array.isArray(anthropicBody.messages)) return anthropicBody
+
+  const cleanedMessages = []
+  for (const msg of anthropicBody.messages) {
+    if (!msg || typeof msg !== 'object') continue
+    const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : ''
+    if (role !== 'user' && role !== 'assistant') continue
+
+    if (typeof msg.content === 'string') {
+      cleanedMessages.push({ ...msg, role, content: msg.content })
+      continue
+    }
+    if (!Array.isArray(msg.content)) continue
+
+    const cleanedBlocks = []
+    for (const block of msg.content) {
+      if (!block || typeof block !== 'object') continue
+      if (isThinkingBlock(block)) continue
+      if (block.type === 'text') {
+        if (typeof block.text === 'string') cleanedBlocks.push(block)
+        continue
+      }
+      if (role === 'user' && (block.type === 'image' || block.type === 'tool_result')) {
+        if (block.type === 'tool_result' && Array.isArray(block.content)) {
+          cleanedBlocks.push({
+            ...block,
+            content: block.content.filter((c) => !isThinkingBlock(c)),
+          })
+        } else {
+          cleanedBlocks.push(block)
+        }
+        continue
+      }
+      if (role === 'assistant' && block.type === 'tool_use') {
+        cleanedBlocks.push(block)
+      }
+    }
+
+    if (cleanedBlocks.length === 0) continue
+    // If only plain text blocks remain, emit clean string content to maximize custom relay compatibility
+    if (cleanedBlocks.every((b) => b.type === 'text')) {
+      cleanedMessages.push({
+        ...msg,
+        role,
+        content: cleanedBlocks.map((b) => b.text).join('\n'),
+      })
+    } else {
+      cleanedMessages.push({ ...msg, role, content: cleanedBlocks })
+    }
+  }
+
+  return { ...anthropicBody, messages: cleanedMessages }
+}
+
+export function anthropicToOpenAiRequest(body) {
+  const messages = []
+
+  const systemText = extractTextFromBlocks(body?.system)
+  if (systemText) {
+    messages.push({ role: 'system', content: systemText })
+  }
+
+  messages.push(...sanitizeOpenAiMessages(body?.messages))
 
   const out = {
     model: body.model,
@@ -420,6 +568,26 @@ export function installCustomEndpointCompatFetch({ getProviderBaseURL, isOfficia
       })
     }
 
+    // Direct OpenAI /chat/completions POSTs to custom endpoints: sanitize wire messages at boundary
+    if (parsedUrl.pathname.endsWith('/chat/completions')) {
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined))
+      const apiKey = headers.get('x-api-key')
+      if (apiKey && !headers.has('authorization')) {
+        headers.set('authorization', `Bearer ${apiKey}`)
+      }
+      let nextBody = init?.body
+      if (typeof nextBody === 'string') {
+        try {
+          const parsedBody = JSON.parse(nextBody)
+          if (parsedBody && Array.isArray(parsedBody.messages)) {
+            parsedBody.messages = sanitizeOpenAiMessages(parsedBody.messages)
+            nextBody = JSON.stringify(parsedBody)
+          }
+        } catch {}
+      }
+      return await baseFetch(input, { ...init, headers, body: nextBody })
+    }
+
     // Only intercept Anthropic Messages POSTs targeting the active custom endpoint origin
     if (!parsedUrl.pathname.endsWith('/messages')) {
       return await baseFetch(input, init)
@@ -470,7 +638,17 @@ export function installCustomEndpointCompatFetch({ getProviderBaseURL, isOfficia
       if (fallback) return fallback
     }
 
-    const primaryResp = await baseFetch(input, { ...init, headers })
+    // Sanitize primary Anthropic /messages payload before sending to custom relays so
+    // thinking content blocks and invalid roles never trigger relay-side 400 validation errors.
+    let primaryBody = init?.body
+    if (bodyText) {
+      try {
+        const parsedAnthropic = JSON.parse(bodyText)
+        primaryBody = JSON.stringify(sanitizeAnthropicRequestBody(parsedAnthropic))
+      } catch {}
+    }
+
+    const primaryResp = await baseFetch(input, { ...init, headers, body: primaryBody })
     if (primaryResp.ok) {
       const ct = (primaryResp.headers.get('content-type') || '').toLowerCase()
       if (ct.includes('text/event-stream') && primaryResp.body) {

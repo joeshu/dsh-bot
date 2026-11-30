@@ -130,8 +130,8 @@ test('Plugin-Route-4: ImageGen.swift, ImageGenSettingsView.swift, and PluginPins
   assert.ok(settings.includes('store.models('));
   assert.ok(settings.includes('store.signIn('));
 
-  // Version lock 2.6.12 / 66 untouched
+  // Version lock 2.6.13 / 67 untouched
   const projectYml = fs.readFileSync(path.join(repoRoot, 'ios/project.yml'), 'utf8');
-  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.12"'));
-  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "66"'));
+  assert.ok(projectYml.includes('MARKETING_VERSION: "2.6.13"'));
+  assert.ok(projectYml.includes('CURRENT_PROJECT_VERSION: "67"'));
 });

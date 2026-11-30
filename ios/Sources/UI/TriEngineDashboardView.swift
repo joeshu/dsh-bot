@@ -75,10 +75,10 @@ public struct TriEngineDashboardSection: View {
                     ) {
                         Task {
                             isEvicting = true
-                            await host.triggerManualMemoryEvict()
+                            let result = await host.triggerManualMemoryEvict()
                             isEvicting = false
-                            lastEvictNote = "已触发四级内存回收并释放空闲缓存"
-                            DSHaptics.notify(.success)
+                            lastEvictNote = result.summaryText
+                            DSHaptics.notify(result.rpcSucceeded ? .success : .warning)
                         }
                     }
                     Spacer()
@@ -95,14 +95,20 @@ public struct TriEngineDashboardSection: View {
         }
     }
 
+    /// Computes live memory utilization ratios from active arbiter leases and real OS
+    /// `MemoryGovernor` telemetry (never falls back to fabricated static percentages).
     private func engineRatio(_ kind: EngineKind, ceiling: Double) -> Double {
+        let safeCeiling = max(1.0, ceiling)
         let granted = Double(arbiter.grantedMB(for: kind))
-        if granted > 0 { return min(1.0, max(0.15, granted / ceiling)) }
+        if granted > 0 {
+            return min(1.0, max(0.01, granted / safeCeiling))
+        }
         switch kind {
-        case .nodeWorker: return host.state == .ready ? 0.35 : 0.08
-        case .ishArm64: return 0.12
-        case .pyodideWasm: return 0.08
-        case .nodeSupervisor: return 0.15
+        case .nodeWorker:
+            guard host.state == .ready, memoryGovernor.snapshot.physFootprintMB > 0 else { return 0.0 }
+            return min(1.0, max(0.01, memoryGovernor.snapshot.physFootprintMB / safeCeiling))
+        case .ishArm64, .pyodideWasm, .nodeSupervisor:
+            return 0.0
         }
     }
 

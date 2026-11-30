@@ -226,7 +226,11 @@ public struct SettingsAndExploreTabView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .modifier(SettingsBottomScrollClearance())
             .navigationTitle("设置")
+            .onAppear {
+                memoryGovernor.refreshSnapshot()
+            }
             .task {
                 keyConfigured = await host.hasSavedAPIKey()
                 memoryGovernor.refreshSnapshot()
@@ -251,12 +255,21 @@ public struct SettingsAndExploreTabView: View {
                     .foregroundStyle(color)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
             }
-            Spacer(minLength: 4)
+            .layoutPriority(1)
+            Spacer(minLength: 6)
             if let badge {
                 DSStatusBadge(badge, color: badgeColor)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.vertical, 2)
@@ -741,6 +754,20 @@ public struct RuntimeDiagnosticsAndBackupView: View {
         .navigationTitle("系统诊断与备份")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { memoryGovernor.refreshSnapshot() }
+    }
+}
+
+/// Ensures the bottom rows of the Settings list scroll cleanly above the iOS 26 floating
+/// Liquid Glass Tab Bar and optional GlobalBotPulseBar without text clipping or overlap.
+private struct SettingsBottomScrollClearance: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.contentMargins(.bottom, 88, for: .scrollContent)
+        } else {
+            content.safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: 76)
+            }
+        }
     }
 }
 

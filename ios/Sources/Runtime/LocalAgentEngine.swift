@@ -581,11 +581,10 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
             if let custom = params["systemPrompt"] as? String, !custom.isEmpty { prompt += "\n\n" + custom }
             let pinned = await store.pinnedMemoriesSummary(botId: sessionId)
             if !pinned.isEmpty { prompt += "\n\nPinned user memory:\n" + pinned }
-            let historical = ((params["history"] as? [[String: Any]]) ?? []).map { message -> [String: Any] in
-                var message = message
-                if !provider.isDeepSeek || !toolsEnabled { message.removeValue(forKey: "reasoning_content") }
-                return message
-            }
+            let historical = Self.sanitizeHistoricalMessages(
+                (params["history"] as? [[String: Any]]) ?? [],
+                allowReasoningContent: provider.isDeepSeek && toolsEnabled
+            )
             var messages = [["role": "system", "content": prompt] as [String: Any]] + historical
             var transcript: [ProviderMessage] = []
             var usedIDs = Set<String>()
@@ -635,6 +634,50 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { status = "aborted" }
             else { terminal["error"] = error.localizedDescription }
         }
+    }
+
+    /// Wire-boundary sanitizer matching `ios-openai-compat-adapter.mjs`:
+    /// enforces `role` in `system|user|assistant|tool`, strips any `thinking` content blocks
+    /// from `content`, and flattens non-image arrays to plain strings.
+    private static func sanitizeHistoricalMessages(
+        _ rawMessages: [[String: Any]],
+        allowReasoningContent: Bool
+    ) -> [[String: Any]] {
+        let allowedRoles: Set<String> = ["system", "user", "assistant", "tool"]
+        let thinkingTypes: Set<String> = ["thinking", "redacted_thinking", "reasoning"]
+        var cleaned: [[String: Any]] = []
+        for raw in rawMessages {
+            guard let rawRole = raw["role"] as? String else { continue }
+            let role = rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard allowedRoles.contains(role) else { continue }
+            var msg = raw
+            msg["role"] = role
+            if let blocks = msg["content"] as? [[String: Any]] {
+                var textPieces: [String] = []
+                var thoughtPieces: [String] = []
+                for block in blocks {
+                    let bType = (block["type"] as? String ?? "").lowercased()
+                    if thinkingTypes.contains(bType) {
+                        if let t = (block["thinking"] as? String) ?? (block["reasoning_content"] as? String), !t.isEmpty {
+                            thoughtPieces.append(t)
+                        }
+                        continue
+                    }
+                    if bType == "text", let text = block["text"] as? String {
+                        textPieces.append(text)
+                    }
+                }
+                msg["content"] = textPieces.joined(separator: "\n")
+                if role == "assistant", !thoughtPieces.isEmpty, msg["reasoning_content"] == nil {
+                    msg["reasoning_content"] = thoughtPieces.joined(separator: "\n")
+                }
+            }
+            if !allowReasoningContent || role != "assistant" {
+                msg.removeValue(forKey: "reasoning_content")
+            }
+            cleaned.append(msg)
+        }
+        return cleaned
     }
 
     private func completion(provider: ModelProvider, key: String, fields: [String: Any],

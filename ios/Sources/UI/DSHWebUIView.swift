@@ -44,6 +44,9 @@ public struct DSHWebUIView: View {
     @State private var reloadToken = UUID()
     @State private var recoveryTimestamps: [Date] = []
     @State private var isRecovering = false
+    @State private var authRecoveryAttempts: Int = 0
+    @State private var isRecoveringAuth = false
+    private let maxAuthRetries: Int = 2
     @State private var webBackgroundColor: Color?
     @State private var webIsDark: Bool?
     @State private var showAgentBrowser = false
@@ -311,6 +314,12 @@ public struct DSHWebUIView: View {
                     loadProgress = 0
                     errorMessage = reason
                 },
+                onAuthFailure: { statusCode in
+                    handleAuthFailure(statusCode: statusCode)
+                },
+                onAuthSuccess: {
+                    authRecoveryAttempts = 0
+                },
                 onProcessTerminate: { reason in
                     handleBoundedRecovery(reason: reason)
                 }
@@ -327,7 +336,8 @@ public struct DSHWebUIView: View {
                     .foregroundStyle(.secondary)
                 Button("重试加载") {
                     recoveryTimestamps.removeAll()
-                    Task { await loadWebUIInfo() }
+                    authRecoveryAttempts = 0
+                    Task { await loadWebUIInfo(forceReload: true) }
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -364,6 +374,43 @@ public struct DSHWebUIView: View {
             launchURL = nil
             loadProgress = 0
             errorMessage = reason
+        }
+    }
+
+    /// Dedicated bounded HTTP 401 auth recovery (strictly decoupled from WebContent process crash recovery).
+    /// Always requests a fresh token from `web.ui.info`; on attempt 1 re-exchanges normalized cookies,
+    /// on attempt 2 navigates directly to the fresh tokenized URL so WKWebView's Network Process
+    /// commits `Set-Cookie` atomically on the 303 redirect; stops cleanly after `maxAuthRetries`.
+    private func handleAuthFailure(statusCode: Int) {
+        guard !isRecoveringAuth else { return }
+        authRecoveryAttempts += 1
+        webDiag = "鉴权恢复#\(authRecoveryAttempts)/\(maxAuthRetries): HTTP \(statusCode)"
+        if authRecoveryAttempts <= maxAuthRetries {
+            let directTokenFallback = authRecoveryAttempts >= 2
+            isRecoveringAuth = true
+            Task {
+                defer { isRecoveringAuth = false }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await loadWebUIInfo(forceReload: true, preferDirectTokenNavigation: directTokenFallback)
+            }
+        } else {
+            launchURL = nil
+            authCookies = []
+            loadProgress = 0
+            errorMessage = "本机 Web 工作台认证连续 \(maxAuthRetries) 次未通过（HTTP \(statusCode)），已停止自动重试。请点击「重试加载」重新获取凭据或重启 DSH 引擎。"
+        }
+    }
+
+    /// Normalizes exchanged cookies for `http://127.0.0.1:<port>/` so `WKHTTPCookieStore` never drops
+    /// a loopback session cookie due to `Secure` flag or domain/path mismatch.
+    private static func normalizedLoopbackCookies(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
+        cookies.compactMap { cookie in
+            var props = cookie.properties ?? [:]
+            props[.domain] = "127.0.0.1"
+            props[.path] = "/"
+            props.removeValue(forKey: .secure)
+            props.removeValue(forKey: .port)
+            return HTTPCookie(properties: props) ?? cookie
         }
     }
 
@@ -405,9 +452,11 @@ public struct DSHWebUIView: View {
                     stringHeaders[ks] = vs
                 }
             }
-            let cookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: cleanBaseURL)
+            let rawCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: cleanBaseURL)
+            let cookies = normalizedLoopbackCookies(rawCookies)
             guard !cookies.isEmpty else {
-                return (http.statusCode == 200 ? cleanBaseURL : authURL, [], http.statusCode)
+                // Do not return an already-consumed `authURL` when a 3xx redirect lacked parseable cookies.
+                return (http.statusCode == 200 ? cleanBaseURL : cleanBaseURL, [], http.statusCode)
             }
             return (cleanBaseURL, cookies, http.statusCode)
         } catch {
@@ -415,7 +464,11 @@ public struct DSHWebUIView: View {
         }
     }
 
-    private func loadWebUIInfo(preserveIfSamePort: Bool = false, forceReload: Bool = false) async {
+    private func loadWebUIInfo(
+        preserveIfSamePort: Bool = false,
+        forceReload: Bool = false,
+        preferDirectTokenNavigation: Bool = false
+    ) async {
         let generation = host.runtimeGeneration
         if !preserveIfSamePort {
             errorMessage = nil
@@ -446,9 +499,51 @@ public struct DSHWebUIView: View {
             let cleanBaseURL = (info["baseUrl"] as? String).flatMap(URL.init(string:))
                 ?? URL(string: "http://127.0.0.1:\(port)/")
                 ?? parsed
+            let authenticated = (info["authenticated"] as? Bool) ?? (parsed.query?.contains("token=") == true)
+
+            if preferDirectTokenNavigation && authenticated {
+                errorMessage = nil
+                allowedPort = port
+                authCookies = []
+                webDiag = "P:\(port) A:1 direct-tok"
+                launchURL = parsed
+                if forceReload {
+                    reloadToken = UUID()
+                }
+                return
+            }
+
             let exchanged = await Self.exchangeTokenCookie(from: parsed, cleanBaseURL: cleanBaseURL)
             guard !Task.isCancelled, generation == host.runtimeGeneration else { return }
-            let authenticated = (info["authenticated"] as? Bool) ?? (parsed.query?.contains("token=") == true)
+
+            if exchanged.statusCode == 401 || exchanged.statusCode == 403 {
+                launchURL = nil
+                authCookies = []
+                loadProgress = 0
+                webDiag = "P:\(port) A:\(authenticated ? 1 : 0) S:\(exchanged.statusCode) exchange-denied"
+                errorMessage = "本机 Web 工作台凭据换取被拒绝（HTTP \(exchanged.statusCode)），请点击「重试加载」重新获取凭据。"
+                return
+            }
+
+            // If exchange returned 3xx without parseable Set-Cookie, fetch a fresh tokenized URL
+            // and let WKWebView perform the token->cookie 303 handshake natively in its Network Process.
+            if (300...399).contains(exchanged.statusCode) && exchanged.cookies.isEmpty && authenticated {
+                if let freshInfo = try? await rpc.request("web.ui.info", timeoutSeconds: 10),
+                   let freshRaw = freshInfo["url"] as? String,
+                   let freshParsed = URL(string: freshRaw),
+                   freshParsed.host == "127.0.0.1", freshParsed.port == port {
+                    errorMessage = nil
+                    allowedPort = port
+                    authCookies = []
+                    webDiag = "P:\(port) A:1 S:\(exchanged.statusCode) C:0 -> direct-tok"
+                    launchURL = freshParsed
+                    if forceReload {
+                        reloadToken = UUID()
+                    }
+                    return
+                }
+            }
+
             errorMessage = nil
             allowedPort = port
             authCookies = exchanged.cookies
@@ -486,6 +581,8 @@ private struct LoopbackWebView: UIViewRepresentable {
     let onThemeChanged: (Color, Bool) -> Void
     let onNativeAction: (String) -> Void
     let onDisconnect: (String) -> Void
+    let onAuthFailure: (Int) -> Void
+    let onAuthSuccess: () -> Void
     let onProcessTerminate: (String) -> Void
 
     private static func sessionSeedScript(sessionId: String?) -> String? {
@@ -520,6 +617,8 @@ private struct LoopbackWebView: UIViewRepresentable {
             onThemeChanged: onThemeChanged,
             onNativeAction: onNativeAction,
             onDisconnect: onDisconnect,
+            onAuthFailure: onAuthFailure,
+            onAuthSuccess: onAuthSuccess,
             onProcessTerminate: onProcessTerminate
         )
     }
@@ -797,27 +896,55 @@ private struct LoopbackWebView: UIViewRepresentable {
         ))
     }
 
-    private func loadAuthenticated(_ targetURL: URL, cookies: [HTTPCookie], into webView: WKWebView) {
-        var request = URLRequest(url: targetURL)
-        request.httpShouldHandleCookies = true
-        if !cookies.isEmpty {
-            let headerFields = HTTPCookie.requestHeaderFields(with: cookies)
-            for (key, value) in headerFields {
-                request.setValue(value, forHTTPHeaderField: key)
+    /// Removes stale `127.0.0.1` / `localhost` cookies left over from earlier random ports
+    /// (RFC 6265 cookies are host-scoped, not port-scoped) before loading or committing fresh cookies.
+    private func clearLoopbackCookies(in store: WKHTTPCookieStore, completion: @escaping () -> Void) {
+        store.getAllCookies { existing in
+            let stale = existing.filter {
+                let d = $0.domain.lowercased()
+                return d == "127.0.0.1" || d == "localhost" || d == ".localhost"
             }
-            let store = webView.configuration.websiteDataStore.httpCookieStore
+            guard !stale.isEmpty else {
+                completion()
+                return
+            }
             let group = DispatchGroup()
-            for cookie in cookies {
+            for cookie in stale {
                 group.enter()
-                store.setCookie(cookie) {
+                store.delete(cookie) {
                     group.leave()
                 }
             }
-            group.notify(queue: .main) { [weak webView] in
-                webView?.load(request)
+            group.notify(queue: .main) {
+                completion()
             }
-        } else {
-            webView.load(request)
+        }
+    }
+
+    private func loadAuthenticated(_ targetURL: URL, cookies: [HTTPCookie], into webView: WKWebView) {
+        var request = URLRequest(url: targetURL)
+        request.httpShouldHandleCookies = true
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        clearLoopbackCookies(in: store) { [weak webView] in
+            guard let webView else { return }
+            if !cookies.isEmpty {
+                let headerFields = HTTPCookie.requestHeaderFields(with: cookies)
+                for (key, value) in headerFields {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                let group = DispatchGroup()
+                for cookie in cookies {
+                    group.enter()
+                    store.setCookie(cookie) {
+                        group.leave()
+                    }
+                }
+                group.notify(queue: .main) { [weak webView] in
+                    webView?.load(request)
+                }
+            } else {
+                webView.load(request)
+            }
         }
     }
 
@@ -851,6 +978,8 @@ private struct LoopbackWebView: UIViewRepresentable {
         context.coordinator.onThemeChanged = onThemeChanged
         context.coordinator.onNativeAction = onNativeAction
         context.coordinator.onDisconnect = onDisconnect
+        context.coordinator.onAuthFailure = onAuthFailure
+        context.coordinator.onAuthSuccess = onAuthSuccess
         context.coordinator.onProcessTerminate = onProcessTerminate
         if context.coordinator.viewportMode != viewportMode || context.coordinator.textScalePercent != textScalePercent {
             context.coordinator.viewportMode = viewportMode
@@ -885,6 +1014,8 @@ private struct LoopbackWebView: UIViewRepresentable {
         var onThemeChanged: (Color, Bool) -> Void
         var onNativeAction: (String) -> Void
         var onDisconnect: (String) -> Void
+        var onAuthFailure: (Int) -> Void
+        var onAuthSuccess: () -> Void
         var onProcessTerminate: (String) -> Void
         private var progressObservation: NSKeyValueObservation?
         private var memoryTrimObserver: NSObjectProtocol?
@@ -898,6 +1029,8 @@ private struct LoopbackWebView: UIViewRepresentable {
             onThemeChanged: @escaping (Color, Bool) -> Void,
             onNativeAction: @escaping (String) -> Void,
             onDisconnect: @escaping (String) -> Void,
+            onAuthFailure: @escaping (Int) -> Void,
+            onAuthSuccess: @escaping () -> Void,
             onProcessTerminate: @escaping (String) -> Void
         ) {
             self.allowedPort = allowedPort
@@ -907,6 +1040,8 @@ private struct LoopbackWebView: UIViewRepresentable {
             self.onThemeChanged = onThemeChanged
             self.onNativeAction = onNativeAction
             self.onDisconnect = onDisconnect
+            self.onAuthFailure = onAuthFailure
+            self.onAuthSuccess = onAuthSuccess
             self.onProcessTerminate = onProcessTerminate
         }
 
@@ -990,6 +1125,7 @@ private struct LoopbackWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             applyViewport(to: webView)
             onProgress(1.0)
+            onAuthSuccess()
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -1135,7 +1271,7 @@ private struct LoopbackWebView: UIViewRepresentable {
             if let http = navigationResponse.response as? HTTPURLResponse {
                 if navigationResponse.isForMainFrame && http.statusCode == 401 {
                     decisionHandler(.cancel)
-                    onProcessTerminate("本机 Web 工作台认证未通过（HTTP 401），请点击重试加载。")
+                    onAuthFailure(http.statusCode)
                     return
                 }
                 if let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
