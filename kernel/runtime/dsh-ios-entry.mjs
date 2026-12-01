@@ -713,8 +713,7 @@ function fullToolResultText(message, error) {
 
 const NATIVE_TOOL_NAMES = [
   'js_eval', 'node_exec', 'node_job_start', 'python_exec', 'python_job_start', 'python_pkg',
-  'device_status', 'memory_save', 'memory_list', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
-  'workspace_list', 'workspace_read', 'workspace_write', 'workspace_search', 'workspace_edit',
+  'device_status', 'ios_runtime_inspect', 'memory_save', 'memory_list', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
   'terminal_exec', 'terminal_session', 'terminal_job_start', 'git_workspace',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_history', 'schedule_edit',
   'job_output', 'job_list', 'job_kill',
@@ -908,7 +907,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
             '- **`js_eval`**: Ultra-fast zero-IO QuickJS (16 MiB, 2s) for tiny math/regex/JSON snippets.',
             '- **`node_exec` / `node_job_start`**: Isolated Node.js 24 Worker (64 MiB, ESM + native TypeScript `language:"ts"`, `openSQLite()` via `node:sqlite`, WebCrypto, scoped `workspace` API on `files/`). Prefer for CSV/JSON/SQLite analysis and generating interactive HTML/SVG charts into `files/`.',
             '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`$WORKSPACE`), AST final-expression auto-printing, stateful session REPL (`stateful:true` by default, `reset:true` to clear), and persistent pure-Python wheel installs via `python_pkg`.',
-            '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: ARM64 Alpine Linux guest PTY mounted at `/workspace` (same `files/` dir). Use `terminal_exec` (supports `cwd`, `env`, tabs) for one-shot commands, `terminal_session` for persistent `cd`/env/interactive stdin, and `terminal_job_start` for >180s tasks with live streaming `job_output`.',
+            '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: ARM64 Alpine Linux guest PTY mounted at `/workspace` (same `files/` dir). Use `terminal_exec` (supports `cwd`, `env`, tabs) for one-shot commands, `terminal_session` for persistent `cd`/env/interactive stdin, and `terminal_job_start` for >180s tasks with live streaming `job_output`. Note: inside iSH guest, prefer `nslookup`/`getent hosts`/`curl` over `dig` (raw UDP blocked), and pass `-sT -n` to `nmap` (netlink limited).',
           ].join('\n'),
         })
       } catch {}
@@ -2111,7 +2110,42 @@ rpc.handle('selfcheck.diagnostics', async () => {
   let toolDefs = []
   let toolDefsError = ''
   try {
-    toolDefs = typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : []
+    const byName = new Map()
+    const rootDefs = typeof ctx?.tools?.definitions === 'function' ? ctx.tools.definitions() : []
+    for (const def of rootDefs) {
+      if (def?.name) byName.set(def.name, def)
+    }
+    // Include tools mounted on active agent contexts (per-session tools like python_exec, node_exec,
+    // schedule_*, job_*, and preset developer tools are registered on child agentCtx rather than root ctx).
+    if (runtime?.agents instanceof Map) {
+      for (const entry of runtime.agents.values()) {
+        try {
+          const agentDefs = typeof entry?.agent?.ctx?.tools?.definitions === 'function'
+            ? entry.agent.ctx.tools.definitions()
+            : []
+          for (const def of agentDefs) {
+            if (def?.name && !byName.has(def.name)) byName.set(def.name, def)
+          }
+        } catch {}
+      }
+    }
+    // Also account for verified session-scoped tool factories & presets even before the first chat turn.
+    const sessionFactories = [
+      [typeof mountIOSPythonTool === 'function', ['python_exec']],
+      [typeof mountIOSPythonJobTool === 'function', ['python_job_start']],
+      [typeof mountIOSPythonPkgTool === 'function', ['python_pkg']],
+      [typeof mountIOSNodeTools === 'function', ['node_exec', 'node_job_start']],
+      [typeof mountIOSTerminalJobTool === 'function', ['terminal_job_start']],
+      [typeof mountIOSScheduleTools === 'function', ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_history', 'schedule_edit']],
+      [typeof ctx?.agentPresets?.mount === 'function', [...DEVELOPER_TOOL_NAMES, 'job_output', 'job_list', 'job_kill']],
+    ]
+    for (const [ready, names] of sessionFactories) {
+      if (!ready) continue
+      for (const n of names) {
+        if (!byName.has(n)) byName.set(n, { name: n, scope: 'session' })
+      }
+    }
+    toolDefs = [...byName.values()]
   } catch (err) {
     toolDefsError = err instanceof Error ? err.message : String(err)
   }

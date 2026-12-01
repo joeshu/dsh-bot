@@ -67,11 +67,18 @@ export class TerminalHistoryStore {
         tab_id TEXT NOT NULL,
         command TEXT NOT NULL,
         cwd TEXT NOT NULL DEFAULT '/workspace',
+        exit_code INTEGER,
         is_favorite INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_term_hist_time ON terminal_command_history(created_at DESC);
     `)
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(terminal_command_history)').all()
+      if (Array.isArray(cols) && !cols.some((c) => c?.name === 'exit_code')) {
+        this.db.exec('ALTER TABLE terminal_command_history ADD COLUMN exit_code INTEGER')
+      }
+    } catch {}
   }
 
   #fallbackPath() {
@@ -141,22 +148,24 @@ export class TerminalHistoryStore {
     return this.state.tabs.length < before
   }
 
-  recordCommand({ tabId = 'default', command, cwd = '/workspace', isFavorite = false }) {
+  recordCommand({ tabId = 'default', command, cwd = '/workspace', exitCode = null, isFavorite = false }) {
     const clean = String(command ?? '').trim()
     if (!clean) throw new Error('Command cannot be empty')
+    const normalizedExitCode = Number.isInteger(exitCode) ? exitCode : null
     const rec = {
       id: randomUUID(),
       tabId: String(tabId),
       command: clean,
       cwd: String(cwd || '/workspace'),
+      exitCode: normalizedExitCode,
       isFavorite: Boolean(isFavorite),
       createdAt: Date.now(),
     }
     if (this.db) {
       this.db.prepare(`
-        INSERT INTO terminal_command_history (id, tab_id, command, cwd, is_favorite, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(rec.id, rec.tabId, rec.command, rec.cwd, rec.isFavorite ? 1 : 0, rec.createdAt)
+        INSERT INTO terminal_command_history (id, tab_id, command, cwd, exit_code, is_favorite, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(rec.id, rec.tabId, rec.command, rec.cwd, rec.exitCode, rec.isFavorite ? 1 : 0, rec.createdAt)
     } else {
       this.state.history.push(rec)
       this.#saveFallbackState()
@@ -174,7 +183,7 @@ export class TerminalHistoryStore {
         where.push('LOWER(command) LIKE ?')
         params.push(`%${q}%`)
       }
-      const sql = `SELECT id, tab_id AS tabId, command, cwd, is_favorite AS isFavorite, created_at AS createdAt
+      const sql = `SELECT id, tab_id AS tabId, command, cwd, exit_code AS exitCode, is_favorite AS isFavorite, created_at AS createdAt
         FROM terminal_command_history ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY created_at DESC LIMIT ?`
       params.push(limit)

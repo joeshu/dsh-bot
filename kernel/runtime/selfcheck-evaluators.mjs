@@ -567,14 +567,18 @@ export function evaluateExpandedCheck(id, input = {}) {
       if (input.snapshotMissing === true) {
         return { id, group: 'TOOL', status: 'warn', evidence: '无法读取工具注册表快照', fixHint: '确认 DSH 引擎已就绪后重试。' }
       }
+      const expected = Number(input.coreExpected ?? 0)
       const missing = Array.isArray(input.coreMissing) ? input.coreMissing : []
       if (missing.length > 0) {
-        return { id, group: 'TOOL', status: 'fail', evidence: `核心 51 项缺失 ${missing.length} 项：${missing.slice(0, 6).join('、')}`, fixHint: '内核工具注册不完整，请重启引擎或重装完整 IPA。' }
+        const preview = missing.length > 6
+          ? `${missing.slice(0, 6).join('、')} 等共 ${missing.length} 项`
+          : missing.join('、')
+        return { id, group: 'TOOL', status: 'fail', evidence: `核心 ${expected || missing.length} 项缺失 ${missing.length} 项：${preview}`, fixHint: '内核工具注册不完整，请重启引擎或重装完整 IPA。' }
       }
       if (Number(input.total ?? 0) === 0) {
         return { id, group: 'TOOL', status: 'warn', evidence: '注册工具总数 0（无法读取）', fixHint: '核对核心工具注册表。' }
       }
-      return { id, group: 'TOOL', status: 'pass', evidence: `工具总数 ${input.total} · 核心 51 项齐全`, fixHint: '' }
+      return { id, group: 'TOOL', status: 'pass', evidence: `工具总数 ${input.total} · 核心 ${expected > 0 ? `${expected} 项` : ''}齐全`, fixHint: '' }
     }
     case 'T02': {
       if (input.snapshotMissing === true || !Array.isArray(input.modules) || input.modules.length === 0) {

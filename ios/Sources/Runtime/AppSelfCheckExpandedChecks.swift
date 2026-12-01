@@ -867,10 +867,17 @@ extension AppSelfCheckStore {
         let reg = expandedDiagCache["toolRegistry"] as? [String: Any]
         let total = reg?["total"] as? Int ?? 0
         let corePresent = reg?["corePresent"] as? Int ?? 0
-        let coreExpected = reg?["coreExpected"] as? Int ?? 51
+        let coreExpected = reg?["coreExpected"] as? Int ?? 0
         let coreMissing = reg?["coreMissing"] as? [String] ?? []
+        let missingSummary: String = {
+            if coreMissing.isEmpty { return "无" }
+            if coreMissing.count > 6 {
+                return "\(coreMissing.prefix(6).joined(separator: "、")) 等共 \(coreMissing.count) 项"
+            }
+            return coreMissing.joined(separator: "、")
+        }()
         // F6: definitions() 抛错时快照里有 sectionErrors.toolRegistry（字符串），
-        // 此时 coreMissing=51 是“读不到”不是“缺 51 个”——判 WARN 不判 FAIL。
+        // 此时 coreMissing 是“读不到”不是“缺工具”——判 WARN 不判 FAIL。
         let sectionErrors = expandedDiagCache["sectionErrors"] as? [String: Any]
         let registryReadError = sectionErrors?["toolRegistry"] as? String
         let status: SelfCheckStatus = !(registryReadError ?? "").isEmpty ? .warn : (!coreMissing.isEmpty ? .fail : (total == 0 ? .warn : .pass))
@@ -879,7 +886,7 @@ extension AppSelfCheckStore {
             category: "TOOL",
             title: "T01 工具注册表",
             status: status,
-            evidence: "注册总数 \(total) · 核心 \(corePresent)/\(coreExpected) · 缺失=\(coreMissing.isEmpty ? "无" : coreMissing.prefix(6).joined(separator: "、"))\(registryReadError.map { " · 读取失败：\($0)" } ?? "")",
+            evidence: "注册总数 \(total) · 核心 \(corePresent)/\(coreExpected) · 缺失=\(missingSummary)\(registryReadError.map { " · 读取失败：\($0)" } ?? "")",
             fixHint: !(registryReadError ?? "").isEmpty ? "工具注册表无法读取（\(registryReadError ?? "")），请重启 DSH 引擎后重跑自检。" : (coreMissing.isEmpty ? "" : "核心工具存在缺失，请重启 DSH 引擎或重新安装完整构建。"),
             durationMs: elapsedMs(since: start)
         ))
@@ -1079,36 +1086,70 @@ extension AppSelfCheckStore {
         currentStepLabel = "H01 检查版本更新…"
         let start = Date()
         let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
-        guard let url = URL(string: "https://api.github.com/repos/joeshu/dsh-bot/releases/latest") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 4
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let endpoints = [
+            "https://api.github.com/repos/joeshu/dsh-bot/releases/latest",
+            "https://api.github.com/repos/joeshu/dsh-bot/releases?per_page=1"
+        ]
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4
         cfg.timeoutIntervalForResource = 4
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 
-        do {
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let tag = obj["tag_name"] as? String {
-                let cleanLatest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-                let hasUpdate = cleanLatest != currentVer && !cleanLatest.isEmpty
-                appendExpandedResultOnce(SelfCheckItemResult(
-                    id: "H01",
-                    category: "HEALTH",
-                    title: "H01 版本",
-                    status: hasUpdate ? .warn : .pass,
-                    evidence: "当前版本 \(currentVer) · GitHub 最新 release \(cleanLatest)",
-                    fixHint: hasUpdate ? "检测到新版本 \(cleanLatest)，可前往 GitHub Releases 更新 IPA。" : "",
-                    durationMs: elapsedMs(since: start)
-                ))
-                return
-            }
-        } catch {}
+        var rateLimitedCode: Int?
+        for endpoint in endpoints {
+            guard let url = URL(string: endpoint) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("DS-Bot-iOS/\(currentVer)", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 403 || code == 429 {
+                    rateLimitedCode = code
+                    break
+                }
+                if code == 200 {
+                    let tag: String? = {
+                        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                            return obj["tag_name"] as? String
+                        }
+                        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                            return arr.first?["tag_name"] as? String
+                        }
+                        return nil
+                    }()
+                    if let tag, !tag.isEmpty {
+                        let cleanLatest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                        let hasUpdate = cleanLatest != currentVer && !cleanLatest.isEmpty
+                        appendExpandedResultOnce(SelfCheckItemResult(
+                            id: "H01",
+                            category: "HEALTH",
+                            title: "H01 版本",
+                            status: hasUpdate ? .warn : .pass,
+                            evidence: "当前版本 \(currentVer) · GitHub 最新 release \(cleanLatest)",
+                            fixHint: hasUpdate ? "检测到新版本 \(cleanLatest)，可前往 GitHub Releases 更新 IPA。" : "",
+                            durationMs: elapsedMs(since: start)
+                        ))
+                        return
+                    }
+                }
+            } catch {}
+        }
+
+        if let rlCode = rateLimitedCode {
+            appendExpandedResultOnce(SelfCheckItemResult(
+                id: "H01",
+                category: "HEALTH",
+                title: "H01 版本",
+                status: .warn,
+                evidence: "当前版本 \(currentVer) · GitHub API 匿名配额受限（HTTP \(rlCode)，网络可达）",
+                fixHint: "当前出口 IP 的 GitHub 匿名 API 配额已用尽（非离线），可切换网络或稍后重试，不影响本机使用。",
+                durationMs: elapsedMs(since: start)
+            ))
+            return
+        }
 
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "H01",
