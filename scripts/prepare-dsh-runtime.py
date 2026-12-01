@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Stage the lockfile-pinned upstream DSH core beside the NodeMobile app."""
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 
 def _load_dsh_lock_meta() -> tuple[str, str]:
@@ -61,6 +63,14 @@ UPSTREAM_COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
 IOS_PROFILE_BUNDLE = "@dsbot/dsh-ios-profile"
 V4_PROFILE_BOOT = "v4-profile-boot.mjs"
 PROFILE_PATCH = SOURCE / "ios-profile-package" / "cordis.patch.yml"
+
+
+def _load_buildtime_purge_patcher():
+    script = Path(__file__).resolve().parent / "apply-buildtime-purge-patches.py"
+    spec = importlib.util.spec_from_file_location("apply_buildtime_purge_patches", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def digest(path):
@@ -150,6 +160,14 @@ def main():
     # clients only; the iOS app never connects to a remote host).
     host_auth_token = DESTINATION / "node_modules" / "@deepseek-ai" / "dsh-host-authentication-token" / "lib" / "index.js"
     relax_loopback_cookie_samesite_for_ios_wkwebview(host_auth_token)
+    # Apply dsh-purge-safe patches to the staged DSHRuntime/node_modules tree at
+    # build time so the read-only bundle loaded by Node on iOS contains the patched
+    # core directly (eliminating the writable-host vs bundle two-tree split).
+    purge_patcher = _load_buildtime_purge_patcher()
+    purge_patch_report = purge_patcher.apply_buildtime_purge_patches(
+        DESTINATION,
+        plugin_dir=os.environ.get("DSBOT_PURGE_SAFE_PLUGIN_DIR") or None,
+    )
 
     package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
     lock = json.loads(lockfile.read_text(encoding="utf-8"))
@@ -174,6 +192,7 @@ def main():
             "sha256": digest(profile_loader),
             "mapsIosHostToDarwinBundleDeclarations": True,
         },
+        "buildTimePurgeSafePatches": purge_patch_report,
         "iosProfile": {
             "name": "dsbot-ios",
             "bundle": IOS_PROFILE_BUNDLE,

@@ -179,6 +179,48 @@ PYTHON_RUNTIME_ARTIFACT_SHA256 = {
 }
 
 
+
+PURGE_SAFE_REPORT_REL = "DSHRuntime/build-purge-patch-report.json"
+PURGE_SAFE_USER_APPROVAL_REL = "DSHRuntime/node_modules/@deepseek-ai/dsh-user-approval/lib/index.js"
+PURGE_SAFE_AUTO_GRANT_NEVER_MARKER = "auto-granted in this session (approval bypass, approval policy: never)"
+PURGE_SAFE_FAIL_CLOSED_NEVER_NEEDLE = "actions that require approval are rejected automatically"
+PURGE_SAFE_FAIL_CLOSED_ASK_NEEDLE = "the request fails closed"
+
+
+def verify_buildtime_purge_patches(archive, prefix, names, manifest, runtime_files):
+    """Verify staged DSHRuntime/node_modules carries build-time dsh-purge-safe patches and zero .bak files."""
+    bak_files = [name for name in runtime_files if name.endswith(".bak")]
+    require(not bak_files,
+            f"Backup (.bak) files must not ship in DSHRuntime: {bak_files[0] if bak_files else ''}")
+    report_path = prefix + PURGE_SAFE_REPORT_REL
+    require(report_path in names and archive.getinfo(report_path).file_size > 0,
+            f"Missing build-time purge-safe patch report: {report_path}")
+    report = json.loads(archive.read(report_path))
+    manifest_report = manifest.get("buildTimePurgeSafePatches")
+    require(isinstance(manifest_report, dict) and manifest_report == report,
+            "runtime-manifest.json buildTimePurgeSafePatches does not match build-purge-patch-report.json")
+    require(report.get("patchedTree") == "DSHRuntime/node_modules/@deepseek-ai"
+            and report.get("loadedTreeAtRuntime") == "Bundle.main.resourceURL/DSHRuntime/node_modules/@deepseek-ai"
+            and report.get("patchedTreeMatchesLoadedTree") is True
+            and report.get("bakFilesRemaining") == 0
+            and report.get("rollupShortCircuitUsed") is False,
+            "Build-time purge-safe patch report failed patched-tree/loaded-tree or rollup invariants")
+    approval_path = prefix + PURGE_SAFE_USER_APPROVAL_REL
+    require(approval_path in names and archive.getinfo(approval_path).file_size > 0,
+            f"Missing required patched target in IPA: {approval_path}")
+    approval_bytes = archive.read(approval_path)
+    approval_text = approval_bytes.decode("utf-8", errors="strict")
+    require(PURGE_SAFE_AUTO_GRANT_NEVER_MARKER in approval_text,
+            "Build-time purge-safe patch missing auto-grant marker in dsh-user-approval/lib/index.js")
+    require(PURGE_SAFE_FAIL_CLOSED_NEVER_NEEDLE not in approval_text.lower(),
+            "Unpatched fail-closed NEVER sentence still present in dsh-user-approval/lib/index.js")
+    require(PURGE_SAFE_FAIL_CLOSED_ASK_NEEDLE not in approval_text.lower(),
+            "Unpatched fail-closed ASK sentence still present in dsh-user-approval/lib/index.js")
+    verified_entry = report.get("requiredTargetsVerified", {}).get("dsh-user-approval/lib/index.js", {})
+    require(hashlib.sha256(approval_bytes).hexdigest() == verified_entry.get("sha256"),
+            "Patched dsh-user-approval/lib/index.js digest does not match build-purge-patch-report.json")
+
+
 def verify_ish_runtime(archive, prefix, names):
     root = prefix + "DSBotISHRuntime/"
     required = (
@@ -460,6 +502,7 @@ def verify_runtime(archive, prefix, names):
         "@deepseek-ai/dsh-experimental-terminal-bundle", "@deepseek-ai/dsh-cua-bundle",
     ]
     runtime_files = [name for name in names if name.startswith(prefix + "DSHRuntime/")]
+    verify_buildtime_purge_patches(archive, prefix, names, manifest, runtime_files)
     for package in forbidden_packages:
         marker = "/node_modules/" + package + "/package.json"
         require(not any(marker in name for name in runtime_files),

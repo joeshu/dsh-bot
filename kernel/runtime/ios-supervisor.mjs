@@ -51,6 +51,7 @@ function launch() {
   const thread = new Worker(new URL('./dsh-ios-entry.mjs', import.meta.url), {
     argv: args,
     workerData: { supervised: true, safeMode, recoveringRevision, lastBootError: safeMode ? lastBootError : '' },
+    trackUnmanagedFds: false,
     resourceLimits: {
       maxOldGenerationSizeMb: workerHeapMB,
       maxYoungGenerationSizeMb: 128,

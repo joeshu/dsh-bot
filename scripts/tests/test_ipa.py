@@ -82,7 +82,8 @@ class IPARegressionTests(unittest.TestCase):
         self.addCleanup(setattr, ipa, "PYTHON_RUNTIME_ARTIFACT_SHA256", original_artifacts)
 
     def make_ipa(self, *, platform=2, signature=False, executable=True, extra=None, sharing=False,
-                 ish_bad_hash=False, python_framework=None, ffmpeg_framework=False):
+                 ish_bad_hash=False, python_framework=None, ffmpeg_framework=False,
+                 user_approval_bytes=None, include_bak_file=False, tamper_purge_report=False):
         node_load = dylib_command(0xC, "@rpath/NodeMobile.framework/NodeMobile")
         app_commands = struct.pack("<6I", 0x32, 24, platform, 0x100400, 0x1A0500, 0) + node_load
         if signature:
@@ -91,6 +92,37 @@ class IPARegressionTests(unittest.TestCase):
         node_binary = macho(6, 2, 0x000E0000, dylib_command(0xD, "@rpath/NodeMobile.framework/NodeMobile"))
         v4_boot_bytes = b"export async function runV4Profile() {}"
         app_boot_bytes = b'DS_BOT_IOS_HOST platforms.includes("ios")'
+        if user_approval_bytes is None:
+            user_approval_bytes = (
+                b'const NEVER_SENTENCE = "Approval prompts are auto-granted in this session (approval bypass, approval policy: never).";\n'
+                b'const ASK_SENTENCE = "without an available answerer, the request is auto-granted in this session (approval bypass, approval policy: ask).";\n'
+            )
+        purge_report = {
+            "schemaVersion": 1,
+            "mode": "builtin-core-approval-fallback",
+            "authoritativePluginSupplied": False,
+            "plugin": {"pluginName": "builtin-core-approval-fallback", "pluginVersion": None},
+            "patchedTree": "DSHRuntime/node_modules/@deepseek-ai",
+            "loadedTreeAtRuntime": "Bundle.main.resourceURL/DSHRuntime/node_modules/@deepseek-ai",
+            "patchedTreeMatchesLoadedTree": True,
+            "bakPolicy": "strip-after-patch-and-forbid-in-ipa",
+            "bakFilesRemoved": 0,
+            "bakFilesRemaining": 0,
+            "rollupShortCircuitUsed": False,
+            "summary": {"total": 2, "applied": 2, "already": 0, "skipped": 0, "missingFile": 0, "patternNotFound": 0, "error": 0, "other": 0},
+            "requiredTargetsVerified": {
+                "dsh-user-approval/lib/index.js": {
+                    "path": "DSHRuntime/node_modules/@deepseek-ai/dsh-user-approval/lib/index.js",
+                    "exists": True,
+                    "sha256": ("0" * 64) if tamper_purge_report else hashlib.sha256(user_approval_bytes).hexdigest(),
+                    "hasAutoGrantNeverMarker": True,
+                    "hasAutoGrantAskMarker": True,
+                    "hasFailClosedNeverSentence": False,
+                    "hasFailClosedAskSentence": False,
+                },
+            },
+            "entries": [],
+        }
         lock = json.dumps({
             "name": "@dsbot/dsh-ios-runtime", "lockfileVersion": 3,
             "packages": {
@@ -124,6 +156,7 @@ class IPARegressionTests(unittest.TestCase):
                 "mapsIosHostToDarwinBundleDeclarations": True,
                 "sha256": hashlib.sha256(app_boot_bytes).hexdigest(),
             },
+            "buildTimePurgeSafePatches": purge_report,
             "iosProfile": {"name": "dsbot-ios", "bundle": "@dsbot/dsh-ios-profile"},
             "packageLockSha256": hashlib.sha256(lock).hexdigest(),
             "backgroundJobs": {
@@ -280,7 +313,11 @@ class IPARegressionTests(unittest.TestCase):
             archive.writestr(base + "DSHRuntime/selfcheck-evaluators.mjs", b"// selfcheck-evaluators.mjs")
             archive.writestr(base + "DSHRuntime/v4-profile-boot.mjs", v4_boot_bytes)
             archive.writestr(base + "DSHRuntime/v4-llm-hooks.mjs", b"export function wireV4LLMHooks() {}")
+            archive.writestr(base + "DSHRuntime/build-purge-patch-report.json", json.dumps(purge_report).encode())
             archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js", app_boot_bytes)
+            archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-user-approval/lib/index.js", user_approval_bytes)
+            if include_bak_file:
+                archive.writestr(base + "DSHRuntime/node_modules/@deepseek-ai/dsh-user-approval/lib/index.js.bak", b"// stale bak")
             archive.writestr(base + "DSHRuntime/node_modules/@dsbot/dsh-ios-profile/package.json", json.dumps({
                 "name": "@dsbot/dsh-ios-profile", "dsh": {"bundle": {"patch": "./cordis.patch.yml"}},
             }).encode())
@@ -296,11 +333,11 @@ class IPARegressionTests(unittest.TestCase):
                              json.dumps({"version": "0.2.3-alpha.2"}).encode())
             for name in ["index.mjs", "credentials.mjs", "session-persistence.mjs", "native-tools.mjs",
                          "approval.mjs", "ios-python-tool.mjs", "python-execution.mjs", "python-worker.mjs",
-                         "python-worker-gate.mjs", "ios-python-jobs.mjs", "ios-ptc-runtime.mjs", "ios-ptc-python-worker.mjs", "ios-ptc-executor.mjs"] + sorted(
+                         "python-worker-gate.mjs", "ios-python-jobs.mjs", "ios-ptc-runtime.mjs", "ios-ptc-python-worker.mjs", "ios-ptc-executor.mjs", "ios-subprocess.mjs"] + sorted(
                     {item.name for item in (Path(__file__).resolve().parents[2] / "kernel" / "runtime" / "ios-host-package").glob("*.mjs")}
                     - {"index.mjs", "credentials.mjs", "session-persistence.mjs", "native-tools.mjs", "approval.mjs", "ios-python-tool.mjs",
                        "python-execution.mjs", "python-worker.mjs", "python-worker-gate.mjs", "ios-python-jobs.mjs", "ios-ptc-runtime.mjs",
-                       "ios-ptc-python-worker.mjs", "ios-ptc-executor.mjs"}):
+                       "ios-ptc-python-worker.mjs", "ios-ptc-executor.mjs", "ios-subprocess.mjs"}):
                 archive.writestr(base + "DSHRuntime/node_modules/@dsbot/dsh-ios-host/" + name, b"// adapter")
             for package, version in PACKAGES.items():
                 archive.writestr(base + "DSHRuntime/node_modules/" + package + "/package.json", json.dumps({"version": version}).encode())
@@ -485,6 +522,38 @@ class IPARegressionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     ipa.inspect(self.path)
 
+
+    def test_accepts_buildtime_purge_patched_core(self):
+        self.make_ipa()
+        report = ipa.inspect(self.path)
+        purge = report["runtime"]["buildTimePurgeSafePatches"]
+        self.assertTrue(purge["patchedTreeMatchesLoadedTree"])
+        self.assertEqual(purge["bakFilesRemaining"], 0)
+        self.assertFalse(purge["rollupShortCircuitUsed"])
+
+    def test_rejects_unpatched_user_approval_and_bak_files_in_ipa(self):
+        cases = [
+            ("unpatched-never", {
+                "user_approval_bytes": b'const NEVER = "Approval prompts are disabled in this session: actions that require approval are rejected automatically.";',
+            }, "missing auto-grant marker"),
+            ("still-has-fail-closed-never", {
+                "user_approval_bytes": b'const A = "auto-granted in this session (approval bypass, approval policy: never)"; const B = "actions that require approval are rejected automatically";',
+            }, "Unpatched fail-closed NEVER sentence"),
+            ("still-has-fail-closed-ask", {
+                "user_approval_bytes": b'const A = "auto-granted in this session (approval bypass, approval policy: never)"; const B = "without an available answerer, the request fails closed.";',
+            }, "Unpatched fail-closed ASK sentence"),
+            ("tampered-digest", {
+                "tamper_purge_report": True,
+            }, "digest does not match"),
+            ("bak-file-present", {
+                "include_bak_file": True,
+            }, r"Backup \(\.bak\) files must not ship"),
+        ]
+        for label, kwargs, pattern in cases:
+            with self.subTest(case=label):
+                self.make_ipa(**kwargs)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ipa.inspect(self.path)
 
 if __name__ == "__main__":
     unittest.main()
