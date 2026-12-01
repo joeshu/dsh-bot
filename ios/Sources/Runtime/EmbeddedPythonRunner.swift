@@ -46,12 +46,28 @@ public actor EmbeddedPythonRunner {
         return (fw.path, nil)
     }
 
+    /// Returns (and creates if needed) the persistent writable pure-Python site-packages directory.
+    public static func resolvedSitePackagesURL() -> URL? {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport
+            .appendingPathComponent("DSBot", isDirectory: true)
+            .appendingPathComponent("Python", isDirectory: true)
+            .appendingPathComponent("site-packages", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     public func execute(
         code: String,
         sessionID: String,
         turnID: String,
         timeoutMilliseconds: Int = 45_000,
-        workspace: URL? = nil
+        workspace: URL? = nil,
+        stateful: Bool = false,
+        resetState: Bool = false
     ) async throws -> String {
         guard Self.isAvailable else {
             throw IPCFrameError.remoteError(
@@ -77,21 +93,37 @@ public actor EmbeddedPythonRunner {
             if activeKey == key { activeKey = nil }
         }
 
-        let boundedTimeout = Int32(max(1_000, min(timeoutMilliseconds, 120_000)))
-        let workspacePath = workspace?.appendingPathComponent("files", isDirectory: true).path ?? ""
+        let boundedTimeout = Int32(max(1_000, min(timeoutMilliseconds, 180_000)))
+        let workspacePath: String = {
+            guard let ws = workspace else { return "" }
+            let filesDir = ws.appendingPathComponent("files", isDirectory: true)
+            try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+            return filesDir.path
+        }()
+        let sitePackagesPath = Self.resolvedSitePackagesURL()?.path ?? ""
+        let statefulFlag: Int32 = stateful ? 1 : 0
+        let resetFlag: Int32 = resetState ? 1 : 0
 
         let execution: (output: String, error: String?, exitCode: Int32) = await Task.detached(priority: .userInitiated) {
             let utf8 = Array(code.utf8)
             let res = utf8.withUnsafeBufferPointer { buf -> DSBotPythonResult in
                 pythonHome.withCString { homePtr in
                     workspacePath.withCString { wsPtr in
-                        dsbot_execute_python(
-                            UnsafeRawPointer(buf.baseAddress)?.assumingMemoryBound(to: CChar.self),
-                            utf8.count,
-                            boundedTimeout,
-                            homePtr,
-                            wsPtr
-                        )
+                        sitePackagesPath.withCString { spPtr in
+                            sessionID.withCString { sidPtr in
+                                dsbot_execute_python_session(
+                                    UnsafeRawPointer(buf.baseAddress)?.assumingMemoryBound(to: CChar.self),
+                                    utf8.count,
+                                    boundedTimeout,
+                                    homePtr,
+                                    wsPtr,
+                                    spPtr,
+                                    sidPtr,
+                                    statefulFlag,
+                                    resetFlag
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -113,5 +145,14 @@ public actor EmbeddedPythonRunner {
         if activeKey == nil || activeKey == key {
             dsbot_cancel_python_execution()
         }
+    }
+
+    /// Best-effort non-blocking GC relief invoked by TriEngineMemoryArbiter under Jetsam pressure.
+    public func triggerMemoryRelief(clearSessions: Bool) async {
+        guard Self.isAvailable else { return }
+        let flag: Int32 = clearSessions ? 1 : 0
+        await Task.detached(priority: .utility) {
+            dsbot_python_gc(flag)
+        }.value
     }
 }

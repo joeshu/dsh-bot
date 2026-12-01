@@ -38,9 +38,10 @@ public struct CodeEditorPreviewSheet: View {
     }
     private var ext: String { fileURL.pathExtension.lowercased() }
     private var isImage: Bool { activeRenderer == .image }
+    private var isWebPreview: Bool { activeRenderer == .webPreview }
     private var isPDF: Bool { activeRenderer == .pdf }
     private var isQuickLook: Bool { activeRenderer == .quickLook }
-    private var isEditableText: Bool { activeRenderer == .text || activeRenderer == .markdown }
+    private var isEditableText: Bool { activeRenderer == .text || activeRenderer == .markdown || activeRenderer == .webPreview }
 
     #if canImport(UIKit)
     public init(
@@ -99,6 +100,13 @@ public struct CodeEditorPreviewSheet: View {
                         } else {
                             Text("无法解码图片文件").foregroundStyle(.secondary).padding()
                         }
+                        #endif
+                    } else if isWebPreview && !isEditing {
+                        #if canImport(WebKit) && canImport(UIKit)
+                        DSBotSandboxedWebPreviewView(url: fileURL)
+                            .ignoresSafeArea(edges: .bottom)
+                        #else
+                        Text("SVG/HTML 可视化预览仅支持 iOS 设备").foregroundStyle(.secondary).padding()
                         #endif
                     } else if isPDF {
                         #if canImport(PDFKit) && canImport(UIKit)

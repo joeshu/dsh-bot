@@ -35,18 +35,66 @@ static PyThreadState *g_py_main_tstate = NULL;
 static atomic_ulong g_active_worker_tid = 0;
 
 static const char *SANDBOX_RUNNER_PY =
-    "import io, sys, traceback\n"
-    "def __dsbot_run(code_str, max_chars=32000):\n"
+    "import ast, gc, io, os, sys, traceback\n"
+    "__dsbot_sessions = {}\n"
+    "__dsbot_session_order = []\n"
+    "__DSBOT_MAX_SESSIONS = 3\n"
+    "def __dsbot_gc(clear_sessions=False):\n"
+    "    if clear_sessions:\n"
+    "        __dsbot_sessions.clear()\n"
+    "        __dsbot_session_order.clear()\n"
+    "    gc.collect()\n"
+    "def __dsbot_run(code_str, workspace_dir='', site_packages_dir='', session_id='', stateful=False, reset_state=False, max_chars=32000):\n"
+    "    if site_packages_dir and os.path.isdir(site_packages_dir):\n"
+    "        if site_packages_dir not in sys.path:\n"
+    "            sys.path.insert(0, site_packages_dir)\n"
+    "    if workspace_dir and os.path.isdir(workspace_dir):\n"
+    "        os.environ['WORKSPACE'] = workspace_dir\n"
+    "        os.environ['DSH_WORKSPACE'] = workspace_dir\n"
+    "        try:\n"
+    "            os.chdir(workspace_dir)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "        if workspace_dir not in sys.path:\n"
+    "            sys.path.append(workspace_dir)\n"
+    "    if session_id and reset_state:\n"
+    "        __dsbot_sessions.pop(session_id, None)\n"
+    "        if session_id in __dsbot_session_order:\n"
+    "            __dsbot_session_order.remove(session_id)\n"
+    "    if stateful and session_id:\n"
+    "        ns = __dsbot_sessions.get(session_id)\n"
+    "        if ns is None:\n"
+    "            while len(__dsbot_session_order) >= __DSBOT_MAX_SESSIONS:\n"
+    "                evicted = __dsbot_session_order.pop(0)\n"
+    "                __dsbot_sessions.pop(evicted, None)\n"
+    "            ns = {'__name__': '__main__', '__builtins__': __builtins__}\n"
+    "            __dsbot_sessions[session_id] = ns\n"
+    "            __dsbot_session_order.append(session_id)\n"
+    "        else:\n"
+    "            if session_id in __dsbot_session_order:\n"
+    "                __dsbot_session_order.remove(session_id)\n"
+    "            __dsbot_session_order.append(session_id)\n"
+    "    else:\n"
+    "        ns = {'__name__': '__main__', '__builtins__': __builtins__}\n"
+    "    if workspace_dir:\n"
+    "        ns['WORKSPACE'] = workspace_dir\n"
     "    buf = io.StringIO()\n"
     "    old_out, old_err = sys.stdout, sys.stderr\n"
     "    sys.stdout = buf\n"
     "    sys.stderr = buf\n"
-    "    # Isolated fresh namespace per invocation (matches python_exec contract)\n"
-    "    ns = {'__name__': '__main__', '__builtins__': __builtins__}\n"
     "    err_text = ''\n"
     "    try:\n"
-    "        compiled = compile(code_str, '<dsbot-python>', 'exec')\n"
-    "        exec(compiled, ns, ns)\n"
+    "        tree = ast.parse(code_str, filename='<dsbot-python>', mode='exec')\n"
+    "        last_expr = None\n"
+    "        if tree.body and isinstance(tree.body[-1], ast.Expr):\n"
+    "            last_expr = ast.Expression(body=tree.body.pop().value)\n"
+    "            ast.fix_missing_locations(last_expr)\n"
+    "        if tree.body:\n"
+    "            exec(compile(tree, '<dsbot-python>', 'exec'), ns, ns)\n"
+    "        if last_expr is not None:\n"
+    "            val = eval(compile(last_expr, '<dsbot-python>', 'eval'), ns, ns)\n"
+    "            if val is not None:\n"
+    "                print(repr(val))\n"
     "    except KeyboardInterrupt:\n"
     "        err_text = 'Local Python execution was cancelled or timed out.'\n"
     "    except BaseException:\n"
@@ -182,14 +230,37 @@ void dsbot_cancel_python_execution(void) {
     }
 }
 
-DSBotPythonResult dsbot_execute_python(
+void dsbot_python_gc(int clear_sessions) {
+    if (!g_py_initialized) return;
+    if (pthread_mutex_trylock(&g_py_mutex) != 0) return;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *main_mod = PyImport_AddModule("__main__");
+    PyObject *main_dict = main_mod ? PyModule_GetDict(main_mod) : NULL;
+    PyObject *gc_fn = main_dict ? PyDict_GetItemString(main_dict, "__dsbot_gc") : NULL;
+    if (gc_fn && PyCallable_Check(gc_fn)) {
+        PyObject *arg = clear_sessions ? Py_True : Py_False;
+        PyObject *ret = PyObject_CallFunctionObjArgs(gc_fn, arg, NULL);
+        if (!ret) {
+            PyErr_Clear();
+        } else {
+            Py_DECREF(ret);
+        }
+    }
+    PyGILState_Release(gstate);
+    pthread_mutex_unlock(&g_py_mutex);
+}
+
+DSBotPythonResult dsbot_execute_python_session(
     const char *code,
     size_t length,
     int timeout_ms,
     const char *python_home,
-    const char *workspace_dir
+    const char *workspace_dir,
+    const char *site_packages_dir,
+    const char *session_id,
+    int stateful,
+    int reset_state
 ) {
-    (void)workspace_dir;
     DSBotPythonResult result = {0};
     if (!code || length == 0 || length > 65536 || timeout_ms <= 0) {
         result.error = strdup("Python source must be non-empty and within 64 KiB.");
@@ -228,13 +299,27 @@ DSBotPythonResult dsbot_execute_python(
         result.exit_code = 1;
     } else {
         PyObject *py_code = PyUnicode_FromStringAndSize(code, (Py_ssize_t)length);
-        if (!py_code) {
+        PyObject *py_ws = PyUnicode_FromString(workspace_dir ? workspace_dir : "");
+        PyObject *py_sp = PyUnicode_FromString(site_packages_dir ? site_packages_dir : "");
+        PyObject *py_sid = PyUnicode_FromString(session_id ? session_id : "");
+        PyObject *py_stateful = stateful ? Py_True : Py_False;
+        PyObject *py_reset = reset_state ? Py_True : Py_False;
+        if (!py_code || !py_ws || !py_sp || !py_sid) {
+            Py_XDECREF(py_code);
+            Py_XDECREF(py_ws);
+            Py_XDECREF(py_sp);
+            Py_XDECREF(py_sid);
             PyErr_Clear();
-            result.error = strdup("Invalid UTF-8 in Python source code.");
+            result.error = strdup("Invalid UTF-8 in Python execution arguments.");
             result.exit_code = 2;
         } else {
-            PyObject *ret = PyObject_CallFunctionObjArgs(runner, py_code, NULL);
+            PyObject *ret = PyObject_CallFunctionObjArgs(
+                runner, py_code, py_ws, py_sp, py_sid, py_stateful, py_reset, NULL
+            );
             Py_DECREF(py_code);
+            Py_DECREF(py_ws);
+            Py_DECREF(py_sp);
+            Py_DECREF(py_sid);
             if (!ret) {
                 PyErr_Clear();
                 result.error = strdup("Embedded Python execution aborted unexpectedly.");
@@ -268,10 +353,49 @@ DSBotPythonResult dsbot_execute_python(
     return result;
 }
 
+DSBotPythonResult dsbot_execute_python(
+    const char *code,
+    size_t length,
+    int timeout_ms,
+    const char *python_home,
+    const char *workspace_dir
+) {
+    return dsbot_execute_python_session(
+        code, length, timeout_ms, python_home, workspace_dir, "", "", 0, 0
+    );
+}
+
 #else
 
 void dsbot_cancel_python_execution(void) {
     atomic_store(&g_py_cancel_requested, 1);
+}
+
+void dsbot_python_gc(int clear_sessions) {
+    (void)clear_sessions;
+}
+
+DSBotPythonResult dsbot_execute_python_session(
+    const char *code,
+    size_t length,
+    int timeout_ms,
+    const char *python_home,
+    const char *workspace_dir,
+    const char *site_packages_dir,
+    const char *session_id,
+    int stateful,
+    int reset_state
+) {
+    (void)code; (void)length; (void)timeout_ms; (void)python_home;
+    (void)workspace_dir; (void)site_packages_dir; (void)session_id;
+    (void)stateful; (void)reset_state;
+    DSBotPythonResult result = {0};
+    result.error = strdup(
+        "Native Python.xcframework is not linked in this build (DSBOT_PYTHON_NATIVE_ENABLED=0). "
+        "Run scripts/prepare-python-xcframework.py and build with DSBOT_PYTHON_NATIVE_ENABLED=1."
+    );
+    result.exit_code = 127;
+    return result;
 }
 
 DSBotPythonResult dsbot_execute_python(
@@ -281,14 +405,9 @@ DSBotPythonResult dsbot_execute_python(
     const char *python_home,
     const char *workspace_dir
 ) {
-    (void)code; (void)length; (void)timeout_ms; (void)python_home; (void)workspace_dir;
-    DSBotPythonResult result = {0};
-    result.error = strdup(
-        "Native Python.xcframework is not linked in this build (DSBOT_PYTHON_NATIVE_ENABLED=0). "
-        "Run scripts/prepare-python-xcframework.py and build with DSBOT_PYTHON_NATIVE_ENABLED=1."
+    return dsbot_execute_python_session(
+        code, length, timeout_ms, python_home, workspace_dir, "", "", 0, 0
     );
-    result.exit_code = 127;
-    return result;
 }
 
 #endif

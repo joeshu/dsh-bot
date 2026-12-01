@@ -107,7 +107,7 @@ public struct TriEngineDashboardSection: View {
         case .nodeWorker:
             guard host.state == .ready, memoryGovernor.snapshot.physFootprintMB > 0 else { return 0.0 }
             return min(1.0, max(0.01, memoryGovernor.snapshot.physFootprintMB / safeCeiling))
-        case .ishArm64, .pyodideWasm, .nodeSupervisor:
+        case .ishArm64, .pyodideWasm, .nativePython, .jsSandboxWorker, .nodeSupervisor:
             return 0.0
         }
     }

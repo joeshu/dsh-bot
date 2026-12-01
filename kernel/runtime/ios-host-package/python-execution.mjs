@@ -14,7 +14,7 @@ function executionKey(botId, turnId) {
   return `${botId}\u0000${turnId}`
 }
 
-export async function executeIOSPython({ code, botId, turnId, signal }) {
+export async function executeIOSPython({ code, botId, turnId, signal, timeoutMs = EXECUTION_TIMEOUT_MS, stateful = true, reset = false }) {
   if (typeof code !== 'string' || !code.trim() || code.length > MAX_CODE_CHARACTERS
       || Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES || code.includes('\u0000')) {
     throw new TypeError('Python code must be non-empty, contain no NUL, and fit within 16,000 characters.')
@@ -25,6 +25,9 @@ export async function executeIOSPython({ code, botId, turnId, signal }) {
   if (signal?.aborted) {
     throw new Error('Local Python execution was aborted.')
   }
+  const boundedTimeoutMs = Number.isFinite(Number(timeoutMs))
+    ? Math.max(5_000, Math.min(180_000, Math.floor(Number(timeoutMs))))
+    : EXECUTION_TIMEOUT_MS
 
   const key = executionKey(botId, turnId)
   const releaseWorkerSlot = await acquireIOSPythonWorker({ timeoutMs: 30_000 })
@@ -56,8 +59,10 @@ export async function executeIOSPython({ code, botId, turnId, signal }) {
           code,
           botId,
           turnId,
-          timeoutMs: EXECUTION_TIMEOUT_MS,
-        }, EXECUTION_TIMEOUT_MS + 10_000, signal)
+          timeoutMs: boundedTimeoutMs,
+          stateful: Boolean(stateful),
+          reset: Boolean(reset),
+        }, boundedTimeoutMs + 10_000, signal)
         return { output: String(res?.output ?? '').slice(0, MAX_OUTPUT_CHARACTERS) }
       } finally {
         releaseWorkerSlot()

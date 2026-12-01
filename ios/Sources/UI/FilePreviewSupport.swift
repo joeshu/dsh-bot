@@ -9,6 +9,9 @@ import SwiftUI
 #if canImport(QuickLook)
 import QuickLook
 #endif
+#if canImport(WebKit)
+import WebKit
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -18,6 +21,7 @@ public enum DSBotFileRenderer: Hashable, Sendable {
     case text
     case markdown
     case image
+    case webPreview
     case pdf
     case quickLook
 
@@ -26,6 +30,7 @@ public enum DSBotFileRenderer: Hashable, Sendable {
         case .text: return "纯文本"
         case .markdown: return "Markdown"
         case .image: return "图片"
+        case .webPreview: return "可视化"
         case .pdf: return "PDF"
         case .quickLook: return "快速查看"
         }
@@ -33,6 +38,10 @@ public enum DSBotFileRenderer: Hashable, Sendable {
 
     private static let images: Set<String> = [
         "png", "jpg", "jpeg", "webp", "bmp", "ico", "heic", "heif", "tiff", "tif", "avif", "gif"
+    ]
+
+    private static let webArtifacts: Set<String> = [
+        "svg", "html", "htm"
     ]
 
     /// Office documents and binary media formats handled by system QuickLook (`QLPreviewController`).
@@ -57,12 +66,74 @@ public enum DSBotFileRenderer: Hashable, Sendable {
     public static func candidates(for name: String) -> [DSBotFileRenderer] {
         let ext = (name as NSString).pathExtension.lowercased()
         if ext == "md" || ext == "markdown" { return [.markdown, .text] }
+        if webArtifacts.contains(ext) { return [.webPreview, .text] }
         if images.contains(ext) { return [.image] }
         if ext == "pdf" { return [.pdf, .quickLook] }
         if officeAndBinary.contains(ext) { return [.quickLook] }
         return [.text]
     }
 }
+
+#if canImport(WebKit) && canImport(UIKit)
+/// Offline sandboxed WKWebView for rendering locally generated `.svg` and `.html` charts/reports
+/// without allowing external network navigation.
+public struct DSBotSandboxedWebPreviewView: UIViewRepresentable {
+    public let url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(rootDir: url.deletingLastPathComponent())
+    }
+
+    public func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = .systemBackground
+        context.coordinator.lastLoadedURL = url
+        webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        return webView
+    }
+
+    public func updateUIView(_ webView: WKWebView, context: Context) {
+        if context.coordinator.lastLoadedURL != url {
+            context.coordinator.lastLoadedURL = url
+            webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        }
+    }
+
+    public final class Coordinator: NSObject, WKNavigationDelegate {
+        let rootDir: URL
+        var lastLoadedURL: URL?
+
+        init(rootDir: URL) {
+            self.rootDir = rootDir
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let target = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            let scheme = (target.scheme ?? "").lowercased()
+            if scheme == "file" || scheme == "about" || scheme == "data" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+    }
+}
+#endif
 
 #if canImport(QuickLook) && canImport(UIKit)
 /// System Quick Look viewer embedded inside a SwiftUI sheet: Word, Excel, PowerPoint,

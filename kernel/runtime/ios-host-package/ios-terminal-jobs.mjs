@@ -26,17 +26,41 @@ function renderJob(value) {
   }]
 }
 
-function createTerminalBackgroundJob(job, { command, timeoutSeconds, bridgeCtx }) {
+const activeChunkSinks = new Map()
+
+export function dispatchTerminalJobChunk(params) {
+  const turnId = String(params?.turnId ?? '')
+  if (!turnId) return false
+  const sink = activeChunkSinks.get(turnId)
+  if (!sink) return false
+  const text = String(params?.chunk ?? '')
+  if (!text) return false
+  try {
+    sink(text, params?.channel === 'stderr' ? 'stderr' : 'stdout')
+    return true
+  } catch {
+    return false
+  }
+}
+
+function createTerminalBackgroundJob(job, { command, timeoutSeconds, cwd, env, bridgeCtx }) {
   const { rpc } = iosHost()
   if (!rpc || typeof rpc.request !== 'function') {
     throw new Error('iOS terminal background job bridge is unavailable.')
   }
   const jobTurnId = `termjob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const ac = new AbortController()
+  let receivedChunks = false
+  activeChunkSinks.set(jobTurnId, (chunk, channel) => {
+    receivedChunks = true
+    job.append(chunk, { channel })
+  })
   job.updateProgress(`Alpine ARM64 后台终端执行中（超时上限 ${timeoutSeconds}s）`)
 
   const done = rpc.request('native.terminal.execute_background', {
     command,
+    ...(cwd ? { cwd } : {}),
+    ...(env ? { env } : {}),
     botId: bridgeCtx.botId,
     sessionId: bridgeCtx.webSessionId ?? bridgeCtx.botId,
     webSessionId: bridgeCtx.webSessionId,
@@ -44,9 +68,13 @@ function createTerminalBackgroundJob(job, { command, timeoutSeconds, bridgeCtx }
     turnId: jobTurnId,
     timeoutSeconds,
   }, (timeoutSeconds + 20) * 1_000, ac.signal).then((res) => {
-    const text = String(res?.output ?? '')
-    if (text) job.append(text, { channel: 'stdout' })
     const exitCode = Number.isInteger(res?.exitCode) ? res.exitCode : 0
+    if (!receivedChunks) {
+      const text = String(res?.output ?? '')
+      if (text) job.append(text, { channel: 'stdout' })
+    } else {
+      job.append(`\n[exit ${exitCode}]${res?.truncated ? '\n[输出已截断，最多显示 128 KiB]' : ''}`, { channel: 'stdout' })
+    }
     return {
       status: exitCode === 0 ? 'completed' : 'failed',
       detail: `Alpine terminal job exited with code ${exitCode}.`,
@@ -56,11 +84,14 @@ function createTerminalBackgroundJob(job, { command, timeoutSeconds, bridgeCtx }
     const msg = error?.message ?? String(error)
     job.append(msg, { channel: 'stderr' })
     return { status: 'failed', detail: msg }
+  }).finally(() => {
+    activeChunkSinks.delete(jobTurnId)
   })
 
   return {
     cancel() {
       ac.abort()
+      activeChunkSinks.delete(jobTurnId)
       void rpc.request('native.terminal.cancel_background', {
         botId: bridgeCtx.botId,
         sessionId: bridgeCtx.webSessionId ?? bridgeCtx.botId,
@@ -74,11 +105,13 @@ function createTerminalBackgroundJob(job, { command, timeoutSeconds, bridgeCtx }
 export function mountIOSTerminalJobTool(ctx) {
   const remove = ctx.tools.register(defineTool({
     name: 'terminal_job_start',
-    description: 'Start a long-running ARM64 Alpine Linux shell command as a bounded background job (10–600 seconds, up to 128 KiB retained output). Ideal for package installs (`apk add`), port scans (`nmap`), template scans, or binary downloads that exceed single-turn execution time. Use job_output to collect output, job_list to inspect, and job_kill to cancel.',
+    description: 'Start a long-running ARM64 Alpine Linux shell command as a bounded background job (10–600 seconds, up to 128 KiB retained output with live streaming logs via job_output). Supports optional `cwd` (relative to /workspace) and `env`. Ideal for package installs (`apk add`), scans, builds, or downloads.',
     parameters: {
       description: { type: 'string', required: true, description: 'Short purpose shown in the job list, up to 160 characters.' },
       command: { type: 'string', required: true, description: 'POSIX shell command to run inside the Alpine Linux guest (up to 8,000 characters).' },
       timeoutSeconds: { type: 'number', description: 'Optional timeout in seconds (10–600, default 300).' },
+      cwd: { type: 'string', description: 'Optional working directory relative to /workspace.' },
+      env: { type: 'json', description: 'Optional object of custom environment variables (e.g. {"FOO":"bar"}).' },
     },
     output: { schema: outputSchema, render: (_args, value) => renderJob(value) },
     async execute(args, exec) {
@@ -108,6 +141,10 @@ export function mountIOSTerminalJobTool(ctx) {
         ? Math.max(MIN_TIMEOUT_SECONDS, Math.min(MAX_TIMEOUT_SECONDS, Math.floor(rawTimeout)))
         : DEFAULT_TIMEOUT_SECONDS
       const label = args.description.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 160)
+      const cwd = typeof args?.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined
+      const env = args?.env && typeof args.env === 'object' && !Array.isArray(args.env)
+        ? Object.fromEntries(Object.entries(args.env).map(([k, v]) => [String(k), String(v ?? '')]))
+        : undefined
 
       const approvalService = getOptionalService(ctx, 'approval')
       if (!approvalService || typeof approvalService.request !== 'function') {
@@ -142,6 +179,8 @@ export function mountIOSTerminalJobTool(ctx) {
         run: (job) => createTerminalBackgroundJob(job, {
           command: args.command,
           timeoutSeconds,
+          cwd,
+          env,
           bridgeCtx,
         }),
       })

@@ -433,13 +433,82 @@ function apply(context) {
     }),
     defineTool({
       ...common, name: 'terminal_exec',
-      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY (default 120s timeout, configurable 5–180s; up to 64 KiB output). For long-running tasks (>180s, such as large apk installs or full scans), use `terminal_job_start`. Available in native Bot sessions, subagents, and Web Workbench sessions. Host iOS DNS is synced into /etc/resolv.conf and TCP/UDP sockets forward through the iPhone network stack. Workspace files are mounted at /workspace.',
+      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY (default 120s timeout, configurable 5–180s; up to 64 KiB output). Supports tabs, optional `cwd` (relative to /workspace), and optional `env`. For stateful multi-turn shell sessions (`cd`, env vars, interactive stdin), use `terminal_session`. For long-running tasks (>180s), use `terminal_job_start`. Workspace files are mounted at /workspace.',
       parameters: {
         command: { type: 'string', required: true, description: 'A POSIX shell command, up to 8,000 characters / 32 KiB, with each line at most 3.5 KiB.' },
         timeoutSeconds: { type: 'number', description: 'Optional command timeout in seconds (5–180, default 120).' },
+        cwd: { type: 'string', description: 'Optional working directory relative to /workspace (e.g. "project/src").' },
+        env: { type: 'json', description: 'Optional map of custom environment variables (e.g. {"DEBUG":"1"}).' },
       },
       timeoutMs: 210_000,
       execute: (args, exec) => bridge('terminal_exec', args, exec),
+    }),
+    defineTool({
+      ...common, name: 'terminal_session',
+      description: 'Manage a persistent, stateful ARM64 Alpine Linux PTY shell session across turns so `cd`, environment variables, interactive prompts (stdin), and multi-step workflows persist. Actions: "open" (returns terminalId), "exec" (run command and capture exit code while keeping shell alive), "send" (send raw stdin e.g. "y\\n" or "\\u0003"), "read" (drain buffered output), "close", "list".',
+      parameters: {
+        action: { type: 'string', required: true, enum: ['open', 'exec', 'send', 'read', 'close', 'list'], description: 'Session lifecycle action.' },
+        terminalId: { type: 'string', description: 'Target terminalId returned by action="open" (required for exec/send/read/close).' },
+        command: { type: 'string', description: 'Shell command to run when action="exec".' },
+        input: { type: 'string', description: 'Raw stdin text to send when action="send" (e.g. "y\\n").' },
+        cwd: { type: 'string', description: 'Optional initial working directory relative to /workspace when action="open".' },
+        env: { type: 'json', description: 'Optional initial environment variables when action="open".' },
+        timeoutSeconds: { type: 'number', description: 'Optional timeout in seconds for action="exec" (3–180, default 60).' },
+        waitMs: { type: 'number', description: 'Optional wait milliseconds after action="send" (50–10000, default 500).' },
+      },
+      timeoutMs: 200_000,
+      async execute(args, exec) {
+        const { rpc, runtime } = iosHost()
+        const bridgeCtx = resolveSessionBridgeContext(context, runtime, exec?.agent?.session)
+        if (!bridgeCtx) {
+          throw new Error('terminal_session requires an active iOS Bot, subagent, or Web Workbench session.')
+        }
+        if (isPrivateSession(runtime, bridgeCtx.rootSessionId)) {
+          throw new Error('私密会话已禁止使用持久化终端会话。')
+        }
+        if (bridgeCtx.permissionMode === 'readOnly') {
+          throw new Error('只读保护模式已拦截 terminal_session。')
+        }
+        const action = String(args?.action ?? '').trim().toLowerCase()
+        const mutating = action === 'open' || action === 'exec' || action === 'send'
+        const approvalService = getOptionalService(context, 'approval')
+        const needsApproval = mutating && bridgeCtx.permissionMode !== 'autoReview'
+        if (needsApproval && approvalService && typeof approvalService.request === 'function') {
+          const detail = action === 'exec' ? String(args?.command ?? '') : (action === 'send' ? String(args?.input ?? '') : `open(${args?.cwd ?? '/workspace'})`)
+          const outcome = await approvalService.request({
+            agent: exec.agent,
+            toolName: 'terminal_session',
+            ...(exec.callId ? { callId: exec.callId } : {}),
+            reason: `terminal_session.${action}: ${detail.slice(0, 500)}`,
+            displayReason: `允许在持久化 Alpine 终端执行 ${action}？\n${detail.slice(0, 2000)}`,
+            signal: exec.signal,
+          })
+          if (outcome !== 'allowed-once' && outcome !== 'allowed-session') {
+            throw new Error(`User did not approve terminal_session.${action}`)
+          }
+        }
+        const res = await rpc.request('native.terminal.session', {
+          ...args,
+          action,
+          botId: bridgeCtx.botId,
+          webSessionId: bridgeCtx.webSessionId,
+          turnId: bridgeCtx.turnId,
+        }, 190_000, exec.signal)
+        if (action === 'open') {
+          return { output: `已开启持久化 Alpine 终端会话：${res?.terminalId ?? ''}\n提示：后续调用传入 terminalId="${res?.terminalId ?? ''}" 即可在同一会话中执行命令或发送输入。` }
+        }
+        if (action === 'exec') {
+          const header = res?.timedOut ? '[timedOut]' : `[exit ${res?.exitCode ?? 0}]`
+          return { output: `${header}\n${String(res?.output ?? '')}` }
+        }
+        if (action === 'list') {
+          return { output: JSON.stringify(res?.sessions ?? [], null, 2) }
+        }
+        if (action === 'close') {
+          return { output: res?.closed ? `已关闭终端会话 ${args?.terminalId ?? ''}` : `未找到终端会话 ${args?.terminalId ?? ''}` }
+        }
+        return { output: String(res?.output ?? '') }
+      },
     }),
     defineTool({
       ...common, name: 'git_workspace',

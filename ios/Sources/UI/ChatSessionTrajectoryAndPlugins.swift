@@ -1298,6 +1298,7 @@ struct SessionSkillsSheet: View {
 struct MessageWorkspaceFileCards: View {
     let text: String
     let workspace: URL
+    @State private var previewFile: ResolvedFile?
 
     private struct ResolvedFile: Identifiable {
         let id: String
@@ -1342,40 +1343,60 @@ struct MessageWorkspaceFileCards: View {
         if !files.isEmpty {
             VStack(spacing: 6) {
                 ForEach(files) { file in
-                    Button {
-                        shareFile(file.url)
-                    } label: {
-                        HStack(spacing: 10) {
-                            fileBadge(for: file.fileName)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(file.fileName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text("\(file.relativePath) · \(ByteCountFormatter.string(fromByteCount: file.byteCount, countStyle: .file))")
-                                    .font(.caption2)
+                    HStack(spacing: 10) {
+                        Button {
+                            previewFile = file
+                        } label: {
+                            HStack(spacing: 10) {
+                                fileBadge(for: file.fileName)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(file.fileName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("\(file.relativePath) · \(ByteCountFormatter.string(fromByteCount: file.byteCount, countStyle: .file))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "eye")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
                             }
-                            Spacer()
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            shareFile(file.url)
+                        } label: {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .padding(6)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(DSTheme.surfaceSecondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.75)
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(DSTheme.surfaceSecondary)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.75)
+                    )
                 }
             }
             .padding(.top, 4)
+            .sheet(item: $previewFile) { file in
+                CodeEditorPreviewSheet(
+                    fileURL: file.url,
+                    fileName: file.fileName,
+                    onSaved: {}
+                )
+            }
         }
     }
 
@@ -1386,7 +1407,8 @@ struct MessageWorkspaceFileCards: View {
             switch ext {
             case "MD", "TXT": return .blue
             case "PY", "JS", "TS", "SWIFT", "JSON": return .indigo
-            case "JPG", "JPEG", "PNG", "WEBP": return .teal
+            case "JPG", "JPEG", "PNG", "WEBP", "GIF": return .teal
+            case "SVG", "HTML", "HTM": return .purple
             case "PDF": return .red
             case "ZIP", "IPA", "TGZ": return .orange
             default: return .secondary

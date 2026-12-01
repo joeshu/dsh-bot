@@ -21,7 +21,9 @@ import {
   mountIOSPythonTool,
 } from '@dsbot/dsh-ios-host/ios-python-tool'
 import { mountIOSPythonJobTool } from '@dsbot/dsh-ios-host/ios-python-jobs'
-import { mountIOSTerminalJobTool } from '@dsbot/dsh-ios-host/ios-terminal-jobs'
+import { mountIOSPythonPkgTool } from '@dsbot/dsh-ios-host/ios-python-pkg-tool'
+import { mountIOSNodeTools, terminateAllActiveNodeWorkers } from '@dsbot/dsh-ios-host/ios-node-tool'
+import { mountIOSTerminalJobTool, dispatchTerminalJobChunk } from '@dsbot/dsh-ios-host/ios-terminal-jobs'
 import { mountIOSScheduleTools, iosSchedulePublicTask, iosScheduleTaskVisible } from '@dsbot/dsh-ios-host/ios-schedule-tools'
 import { isIOSPrivateSessionId } from '@dsbot/dsh-ios-host/private-session-access'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
@@ -710,9 +712,10 @@ function fullToolResultText(message, error) {
 }
 
 const NATIVE_TOOL_NAMES = [
-  'js_eval', 'python_exec', 'python_job_start', 'device_status', 'memory_save', 'memory_list', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
+  'js_eval', 'node_exec', 'node_job_start', 'python_exec', 'python_job_start', 'python_pkg',
+  'device_status', 'memory_save', 'memory_list', 'group_todo_add', 'web_fetch', 'web_search', 'remote_mcp_list', 'remote_mcp_call',
   'workspace_list', 'workspace_read', 'workspace_write', 'workspace_search', 'workspace_edit',
-  'terminal_exec', 'git_workspace',
+  'terminal_exec', 'terminal_session', 'terminal_job_start', 'git_workspace',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_history', 'schedule_edit',
   'job_output', 'job_list', 'job_kill',
   'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_select', 'browser_press_key', 'browser_scroll', 'browser_screenshot',
@@ -883,14 +886,33 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       ctx?.logger?.warn?.(`Preset hydration skipped for "${agentPreset}": ${String(error)}`)
     })
     if (agentPreset !== 'minimal') {
-      if (agentPreset !== 'ptc-python') mountIOSPythonTool(agentCtx)
+      if (agentPreset !== 'ptc-python') {
+        mountIOSPythonTool(agentCtx)
+        mountIOSPythonPkgTool(agentCtx)
+      }
       if (agentPreset === 'standard' || agentPreset === 'cordis' || agentPreset === 'redteam') {
         mountIOSPythonJobTool(agentCtx)
         mountIOSTerminalJobTool(agentCtx)
+        mountIOSNodeTools(agentCtx)
       }
       mountIOSScheduleTools(agentCtx)
     }
     await ctx.agentPresets.mount(agentCtx, agentPreset)
+    if (agentPreset !== 'minimal' && typeof agentCtx.systemPrompt?.section === 'function') {
+      try {
+        agentCtx.systemPrompt.section({
+          name: 'dsbot-ios-runtime-guide',
+          order: 840,
+          text: [
+            '## Local Execution Engine Routing (Shared Workspace: `files/`)',
+            '- **`js_eval`**: Ultra-fast zero-IO QuickJS (16 MiB, 2s) for tiny math/regex/JSON snippets.',
+            '- **`node_exec` / `node_job_start`**: Isolated Node.js 24 Worker (64 MiB, ESM + native TypeScript `language:"ts"`, `openSQLite()` via `node:sqlite`, WebCrypto, scoped `workspace` API on `files/`). Prefer for CSV/JSON/SQLite analysis and generating interactive HTML/SVG charts into `files/`.',
+            '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`$WORKSPACE`), AST final-expression auto-printing, stateful session REPL (`stateful:true` by default, `reset:true` to clear), and persistent pure-Python wheel installs via `python_pkg`.',
+            '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: ARM64 Alpine Linux guest PTY mounted at `/workspace` (same `files/` dir). Use `terminal_exec` (supports `cwd`, `env`, tabs) for one-shot commands, `terminal_session` for persistent `cd`/env/interactive stdin, and `terminal_job_start` for >180s tasks with live streaming `job_output`.',
+          ].join('\n'),
+        })
+      } catch {}
+    }
     let personaDisposer
     let pinnedMemoriesDisposer
     let rulesDisposer
@@ -1062,7 +1084,12 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       const deny = enabled ? [...normalizedDisabledTools] : [...DISABLED_TOOL_NAMES].filter((name) => globalToolNames.has(name))
       if (!isGroupSession && !deny.includes('group_todo_add')) deny.push('group_todo_add')
       if (agentPreset === 'minimal') {
-        for (const restricted of ['workspace_write', 'workspace_edit', 'terminal_exec', 'git_workspace', 'js_eval', 'python_exec', 'python_job_start']) {
+        for (const restricted of [
+          'workspace_write', 'workspace_edit',
+          'terminal_exec', 'terminal_session', 'terminal_job_start', 'git_workspace',
+          'js_eval', 'node_exec', 'node_job_start',
+          'python_exec', 'python_job_start', 'python_pkg',
+        ]) {
           if (globalToolNames.has(restricted) && !deny.includes(restricted)) deny.push(restricted)
         }
       }
@@ -1782,10 +1809,12 @@ async function boot() {
     if (presetId !== 'minimal') {
       if (presetId !== 'ptc-python') {
         try { mountIOSPythonTool(agentCtx) } catch {}
+        try { mountIOSPythonPkgTool(agentCtx) } catch {}
       }
       if (!isPrivateBotOrThread(botIdFromSession(sid)) && ['standard', 'cordis', 'redteam'].includes(presetId)) {
         try { mountIOSPythonJobTool(agentCtx) } catch {}
         try { mountIOSTerminalJobTool(agentCtx) } catch {}
+        try { mountIOSNodeTools(agentCtx) } catch {}
       }
       try { mountIOSScheduleTools(agentCtx) } catch {}
     }
@@ -1809,7 +1838,13 @@ async function boot() {
         const blockedTools = new Set(Array.isArray(policy.disabledTools) ? policy.disabledTools : [])
         if (!policy.isGroup) blockedTools.add('group_todo_add')
         if (policy.permissionMode === 'readOnly') {
-          for (const writeTool of ['write', 'edit', 'delete', 'terminal_exec', 'python_exec', 'python_job_start', 'schedule_create', 'schedule_edit', 'schedule_delete']) {
+          for (const writeTool of [
+            'write', 'edit', 'delete',
+            'terminal_exec', 'terminal_session', 'terminal_job_start',
+            'python_exec', 'python_job_start', 'python_pkg',
+            'node_exec', 'node_job_start',
+            'schedule_create', 'schedule_edit', 'schedule_delete',
+          ]) {
             blockedTools.add(writeTool)
           }
         }
@@ -2573,9 +2608,16 @@ rpc.handle('session.skills.distill', async (params = {}) => {
   return { skills: v4SkillDistiller.distill(trajectories) }
 })
 
+rpc.handle('job.chunk', async (params = {}) => {
+  return { ok: dispatchTerminalJobChunk(params) }
+})
+
 rpc.handle('runtime.memory.evict', async (params = {}) => {
   requireV4Services()
   const force = params.tier === 'urgent' || params.tier === 'critical'
+  const terminatedNodeWorkers = (force || params.terminateJsSandboxWorkers)
+    ? terminateAllActiveNodeWorkers(`Jetsam ${String(params.tier ?? 'urgent')}`)
+    : 0
   const hibernated = await v4Lifecycle.hibernateIdle({
     idleMs: Number(params.idleMs) || 120_000,
     force,
@@ -2585,7 +2627,13 @@ rpc.handle('runtime.memory.evict', async (params = {}) => {
   if (typeof globalThis.gc === 'function' && force) {
     try { globalThis.gc() } catch {}
   }
-  return { ok: true, hibernatedSessions: hibernated, evictedCapabilities: evictedCaps, stats: v4Lifecycle.getStats() }
+  return {
+    ok: true,
+    terminatedNodeWorkers,
+    hibernatedSessions: hibernated,
+    evictedCapabilities: evictedCaps,
+    stats: v4Lifecycle.getStats(),
+  }
 })
 
 rpc.handle('session.tools.search', async (params = {}) => {

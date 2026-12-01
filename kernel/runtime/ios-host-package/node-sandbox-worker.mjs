@@ -1,0 +1,222 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import util from 'node:util'
+import { stripTypeScriptTypes } from 'node:module'
+import { DatabaseSync } from 'node:sqlite'
+import { parentPort, workerData } from 'node:worker_threads'
+
+const {
+  code = '',
+  language = 'js',
+  workspaceDir = '',
+  readOnly = false,
+  allowNetwork = false,
+  maxOutputChars = 48_000,
+} = workerData ?? {}
+
+// 1. Harden process surface so untrusted/generated scripts cannot kill the host iOS app
+//    or leak host API keys.
+const safeEnv = {
+  NODE_ENV: process.env.NODE_ENV || 'production',
+  TZ: process.env.TZ || 'UTC',
+  LANG: process.env.LANG || 'C.UTF-8',
+  DSH_WORKSPACE: workspaceDir,
+  WORKSPACE: workspaceDir,
+}
+for (const key of Object.keys(process.env)) {
+  if (!(key in safeEnv)) {
+    try { delete process.env[key] } catch {}
+  }
+}
+Object.assign(process.env, safeEnv)
+
+const blockedProcessError = (name) => () => {
+  throw new Error(`process.${name}() is disabled inside the Node.js sandbox worker.`)
+}
+for (const fn of ['exit', 'kill', 'abort', 'dlopen', 'chdir', 'umask', 'setuid', 'setgid']) {
+  try {
+    Object.defineProperty(process, fn, { value: blockedProcessError(fn), configurable: false, writable: false })
+  } catch {}
+}
+
+if (!allowNetwork) {
+  try {
+    Object.defineProperty(globalThis, 'fetch', {
+      value: () => Promise.reject(new Error('Network fetch() is disabled in offline node_exec mode. Pass allowNetwork: true (requires approval) or use web_fetch.')),
+      configurable: false,
+      writable: false,
+    })
+  } catch {}
+}
+
+// 2. Scoped workspace filesystem helper (strictly jailed to files/ directory)
+const resolvedRoot = workspaceDir ? path.resolve(workspaceDir) : ''
+const realRoot = resolvedRoot && fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot
+
+function resolveWorkspacePath(relPath = '.') {
+  if (!realRoot) throw new Error('Workspace directory is unavailable.')
+  const raw = String(relPath ?? '.').trim() || '.'
+  const cleaned = raw.startsWith('files/') ? raw.slice('files/'.length) : raw
+  if (path.isAbsolute(cleaned) || cleaned.includes('\u0000')) {
+    throw new Error(`Workspace path must be relative to files/: ${raw}`)
+  }
+  const candidate = path.resolve(realRoot, cleaned)
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    throw new Error(`Path escapes workspace files/ sandbox: ${raw}`)
+  }
+  if (fs.existsSync(candidate)) {
+    const realTarget = fs.realpathSync(candidate)
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      throw new Error(`Symlink escapes workspace files/ sandbox: ${raw}`)
+    }
+  }
+  return candidate
+}
+
+function assertWritable() {
+  if (readOnly) throw new Error('Workspace writes are disabled in read-only mode.')
+}
+
+const workspace = Object.freeze({
+  root: realRoot,
+  resolve: resolveWorkspacePath,
+  exists: (p) => fs.existsSync(resolveWorkspacePath(p)),
+  list: (dir = '.') => {
+    const target = resolveWorkspacePath(dir)
+    return fs.readdirSync(target, { withFileTypes: true }).map((e) => ({
+      name: e.name,
+      type: e.isDirectory() ? 'dir' : 'file',
+    }))
+  },
+  readText: (p, encoding = 'utf8') => fs.readFileSync(resolveWorkspacePath(p), encoding),
+  readBytes: (p) => fs.readFileSync(resolveWorkspacePath(p)),
+  readJSON: (p) => JSON.parse(fs.readFileSync(resolveWorkspacePath(p), 'utf8')),
+  mkdir: (p) => {
+    assertWritable()
+    fs.mkdirSync(resolveWorkspacePath(p), { recursive: true })
+  },
+  writeText: (p, content) => {
+    assertWritable()
+    const target = resolveWorkspacePath(p)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, String(content ?? ''), 'utf8')
+    return `files/${path.relative(realRoot, target).split(path.sep).join('/')}`
+  },
+  writeBytes: (p, buf) => {
+    assertWritable()
+    const target = resolveWorkspacePath(p)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, Buffer.isBuffer(buf) ? buf : Buffer.from(buf))
+    return `files/${path.relative(realRoot, target).split(path.sep).join('/')}`
+  },
+  writeJSON: (p, value, indent = 2) => {
+    return workspace.writeText(p, JSON.stringify(value, null, indent))
+  },
+  remove: (p) => {
+    assertWritable()
+    const target = resolveWorkspacePath(p)
+    if (target === realRoot) throw new Error('Cannot remove workspace root.')
+    fs.rmSync(target, { recursive: true, force: true })
+  },
+})
+
+function openSQLite(dbPath = ':memory:') {
+  if (dbPath === ':memory:') return new DatabaseSync(':memory:')
+  const target = resolveWorkspacePath(dbPath)
+  if (readOnly) return new DatabaseSync(target, { readOnly: true })
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  return new DatabaseSync(target)
+}
+
+// 3. Output capture with live streaming chunks
+let totalChars = 0
+let truncated = false
+const outputParts = []
+
+function appendChunk(channel, text) {
+  if (!text) return
+  if (totalChars >= maxOutputChars) {
+    truncated = true
+    return
+  }
+  const remaining = maxOutputChars - totalChars
+  const slice = text.length > remaining ? text.slice(0, remaining) : text
+  if (text.length > remaining) truncated = true
+  totalChars += slice.length
+  outputParts.push(slice)
+  parentPort?.postMessage({ type: 'chunk', channel, text: slice })
+}
+
+function formatArgs(args) {
+  return args.map((a) => (typeof a === 'string' ? a : util.inspect(a, { depth: 4, maxArrayLength: 100, breakLength: 100 }))).join(' ')
+}
+
+const sandboxConsole = {
+  log: (...args) => appendChunk('stdout', `${formatArgs(args)}\n`),
+  info: (...args) => appendChunk('stdout', `${formatArgs(args)}\n`),
+  debug: (...args) => appendChunk('stdout', `${formatArgs(args)}\n`),
+  warn: (...args) => appendChunk('stderr', `[warn] ${formatArgs(args)}\n`),
+  error: (...args) => appendChunk('stderr', `[error] ${formatArgs(args)}\n`),
+  table: (data) => appendChunk('stdout', `${util.inspect(data, { depth: 4, maxArrayLength: 100 })}\n`),
+}
+
+// 4. Transpile TypeScript (Node 24 native stripTypeScriptTypes) & run async script
+async function run() {
+  let executableCode = String(code ?? '')
+  if (language === 'ts' || language === 'typescript') {
+    if (typeof stripTypeScriptTypes !== 'function') {
+      throw new Error('Node 24 stripTypeScriptTypes is unavailable in this runtime.')
+    }
+    const wrapped = `async function __dsbot_ts_main() {\n${executableCode}\n}\n`
+    const stripped = stripTypeScriptTypes(wrapped, { mode: 'strip' })
+    executableCode = `${stripped}\nreturn await __dsbot_ts_main();`
+  }
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  const fn = new AsyncFunction(
+    'console',
+    'workspace',
+    'openSQLite',
+    'DatabaseSync',
+    'crypto',
+    'Buffer',
+    'URL',
+    'TextEncoder',
+    'TextDecoder',
+    '"use strict";\n' + executableCode
+  )
+
+  const returnValue = await fn(
+    sandboxConsole,
+    workspace,
+    openSQLite,
+    DatabaseSync,
+    globalThis.crypto,
+    Buffer,
+    URL,
+    TextEncoder,
+    TextDecoder
+  )
+
+  if (returnValue !== undefined) {
+    const rendered = typeof returnValue === 'string'
+      ? returnValue
+      : util.inspect(returnValue, { depth: 5, maxArrayLength: 100, breakLength: 100 })
+    appendChunk('stdout', `${rendered}\n`)
+  }
+
+  let finalOutput = outputParts.join('')
+  if (truncated) {
+    finalOutput += `\n[输出已截断至 ${maxOutputChars.toLocaleString()} 字符]`
+  }
+  parentPort?.postMessage({ type: 'completed', output: finalOutput || '(无输出)' })
+}
+
+run().catch((err) => {
+  const stack = err?.stack || err?.message || String(err)
+  parentPort?.postMessage({
+    type: 'completed',
+    output: outputParts.join(''),
+    error: { message: stack },
+  })
+})

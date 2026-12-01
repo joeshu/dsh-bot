@@ -5,6 +5,8 @@ public enum EngineKind: String, Sendable, CaseIterable {
     case nodeSupervisor
     case nodeWorker
     case pyodideWasm
+    case nativePython
+    case jsSandboxWorker
     case ishArm64
 }
 
@@ -47,6 +49,8 @@ public struct MemoryLease: Sendable, Equatable, Identifiable {
 
 public enum EvictionAction: Sendable, Equatable {
     case recycleIdlePyodide
+    case gcNativePython(clearSessions: Bool)
+    case terminateJsSandboxWorkers
     case hibernateIdleSessionFibers(preserveForegroundOnly: Bool)
     case flushIshCaches
     case triggerNodeIncrementalGC
@@ -55,7 +59,7 @@ public enum EvictionAction: Sendable, Equatable {
 }
 
 /// P0-3: Active single-process tri-engine memory arbiter coordinating
-/// NodeMobile V8, Pyodide WASM, and iSH ARM64 against iOS Jetsam limits.
+/// NodeMobile V8 (DSH + JS Sandbox), Route C Native Python, and iSH ARM64 against iOS Jetsam limits.
 @MainActor
 public final class TriEngineMemoryArbiter: ObservableObject {
     public static let shared = TriEngineMemoryArbiter()
@@ -63,7 +67,7 @@ public final class TriEngineMemoryArbiter: ObservableObject {
     @Published public private(set) var activeLeases: [UUID: MemoryLease] = [:]
     @Published public private(set) var lastEvictionActions: [EvictionAction] = []
 
-    /// Callback bridged to Node RPC (`runtime.memory.evict`) & iSH / Pyodide runtimes.
+    /// Callback bridged to Node RPC (`runtime.memory.evict`) & iSH / Native Python runtimes.
     public var onEvictionActions: (([EvictionAction]) async -> Void)?
 
     private let budget: MemoryGovernor.TriEngineMemoryBudget
@@ -82,8 +86,8 @@ public final class TriEngineMemoryArbiter: ObservableObject {
         activeLeases.values.filter { $0.engine == engine }.reduce(0) { $0 + $1.grantedMB }
     }
 
-    /// Requests an active memory lease before launching Pyodide WASM, opening
-    /// an iSH PTY/Pipe, or loading heavy session plugins.
+    /// Requests an active memory lease before launching Native Python, JS Sandbox Worker,
+    /// opening an iSH PTY/Pipe, or loading heavy session plugins.
     public func requestLease(
         engine: EngineKind,
         sessionId: String,
@@ -151,11 +155,14 @@ public final class TriEngineMemoryArbiter: ObservableObject {
         case .warning:
             actions = [
                 .recycleIdlePyodide,
+                .gcNativePython(clearSessions: false),
                 .hibernateIdleSessionFibers(preserveForegroundOnly: false)
             ]
         case .urgent:
             actions = [
                 .recycleIdlePyodide,
+                .gcNativePython(clearSessions: true),
+                .terminateJsSandboxWorkers,
                 .hibernateIdleSessionFibers(preserveForegroundOnly: true),
                 .flushIshCaches,
                 .triggerNodeIncrementalGC,
@@ -164,6 +171,8 @@ public final class TriEngineMemoryArbiter: ObservableObject {
         case .critical:
             actions = [
                 .recycleIdlePyodide,
+                .gcNativePython(clearSessions: true),
+                .terminateJsSandboxWorkers,
                 .hibernateIdleSessionFibers(preserveForegroundOnly: true),
                 .flushIshCaches,
                 .triggerNodeIncrementalGC,
@@ -182,7 +191,8 @@ public final class TriEngineMemoryArbiter: ObservableObject {
         switch engine {
         case .nodeSupervisor: return budget.supervisorOldSpaceMB
         case .nodeWorker: return budget.workerHeapMB
-        case .pyodideWasm: return budget.pyodideMaxMB
+        case .pyodideWasm, .nativePython: return budget.pyodideMaxMB
+        case .jsSandboxWorker: return 64
         case .ishArm64: return budget.ishMaxSessions * 64
         }
     }

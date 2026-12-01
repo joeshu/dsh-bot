@@ -2976,14 +2976,21 @@ public final class LocalAgentHost: ObservableObject {
                         "runtime.memory.evict",
                         params: [
                             "tier": tier,
-                            "preserveSessionIds": Array(self.activeTurnsBySession.keys)
+                            "preserveSessionIds": Array(self.activeTurnsBySession.keys),
+                            "terminateJsSandboxWorkers": actions.contains(.terminateJsSandboxWorkers)
                         ],
                         timeoutSeconds: 3
                     )
                 }
+                if actions.contains(.gcNativePython(clearSessions: true)) {
+                    await EmbeddedPythonRunner.shared.triggerMemoryRelief(clearSessions: true)
+                } else if actions.contains(.gcNativePython(clearSessions: false)) {
+                    await EmbeddedPythonRunner.shared.triggerMemoryRelief(clearSessions: false)
+                }
                 if actions.contains(.flushIshCaches) {
                     _ = self.apkOverlayManager.evictZeroRefOverlays()
                     await ARM64GuestPTYWebTerminal.shared.closeAll()
+                    await ARM64GuestPTYAgentSessions.shared.pruneIdleSessions(forceAll: true)
                 }
                 if actions.contains(.abortNonPrimaryTurns) {
                     let primaryId = self.visibleChatSessionId
@@ -2996,7 +3003,9 @@ public final class LocalAgentHost: ObservableObject {
                 guard let self else { return }
                 Task { @MainActor in
                     self.trimMemoryCachesForPressure()
+                    await EmbeddedPythonRunner.shared.triggerMemoryRelief(clearSessions: true)
                     await ARM64GuestPTYWebTerminal.shared.closeAll()
+                    await ARM64GuestPTYAgentSessions.shared.pruneIdleSessions(forceAll: true)
                     await LinuxPTYRuntimeRegistry.shared.stop()
                     if !self.activeTurnsBySession.isEmpty {
                         self.lastStreamError = "系统内存紧张，已安全暂停当前生成以保护进度。"
@@ -4125,15 +4134,23 @@ public final class LocalAgentHost: ObservableObject {
             let botId = params["botId"] as? String ?? "main"
             let turnId = params["turnId"] as? String ?? UUID().uuidString
             let timeoutMs = params["timeoutMs"] as? Int ?? 45_000
+            let stateful = params["stateful"] as? Bool ?? false
+            let resetState = params["reset"] as? Bool ?? false
             let ws = await MainActor.run { self.workspace }
             let output = try await EmbeddedPythonRunner.shared.execute(
                 code: code,
                 sessionID: botId,
                 turnID: turnId,
                 timeoutMilliseconds: timeoutMs,
-                workspace: ws
+                workspace: ws,
+                stateful: stateful,
+                resetState: resetState
             )
             return ["output": output]
+        }
+        await rpc.registerHandler(method: "native.python.site_packages") { _ in
+            let path = EmbeddedPythonRunner.resolvedSitePackagesURL()?.path ?? ""
+            return ["path": path, "available": EmbeddedPythonRunner.isAvailable]
         }
         await rpc.registerHandler(method: "native.python.cancel") { params in
             let botId = params["botId"] as? String ?? ""
@@ -4441,6 +4458,8 @@ public final class LocalAgentHost: ObservableObject {
             let turnId = params["turnId"] as? String ?? "termjob_\(UUID().uuidString)"
             let rawTimeout = (params["timeoutSeconds"] as? NSNumber)?.uint64Value ?? 300
             let effectiveTimeout = min(max(10, rawTimeout), ARM64GuestPTYCommandRunner.maxBackgroundTimeoutSeconds)
+            let cwd = params["cwd"] as? String
+            let env = params["env"] as? [String: String]
             let sessionID = try await MainActor.run {
                 try self.authorizedTerminalSessionID(botId: botId, turnId: turnId, webSessionId: webSessionId, allowBackground: true)
             }
@@ -4453,13 +4472,26 @@ public final class LocalAgentHost: ObservableObject {
                 sessionID: sessionID,
                 turnID: turnId,
                 timeoutSeconds: effectiveTimeout,
-                allowBackgroundTimeout: true
+                allowBackgroundTimeout: true,
+                cwd: cwd,
+                environment: env,
+                maxOutputBytes: ARM64GuestPTYCommandRunner.backgroundOutputBytes,
+                onOutputChunk: { chunk in
+                    Task {
+                        try? await rpc.notify("job.chunk", params: [
+                            "turnId": turnId,
+                            "channel": "stdout",
+                            "chunk": chunk,
+                        ])
+                    }
+                }
             )
-            let truncation = result.truncated ? "\n[输出已截断，最多显示 64 KiB]" : ""
+            let truncation = result.truncated ? "\n[输出已截断，最多显示 128 KiB]" : ""
             return [
                 "exitCode": result.exitCode,
                 "output": "[exit \(result.exitCode)]\n\(result.output)\(truncation)",
                 "truncated": result.truncated,
+                "streamed": true,
             ]
         }
         await rpc.registerHandler(method: "native.terminal.cancel_background") { params in
@@ -4467,6 +4499,58 @@ public final class LocalAgentHost: ObservableObject {
             let turnId = params["turnId"] as? String ?? ""
             await ARM64GuestPTYCommandRunner.shared.cancel(sessionID: sessionID, turnID: turnId)
             return ["cancelled": true]
+        }
+        await rpc.registerHandler(method: "native.terminal.session") { [weak self] params in
+            guard let self else { throw IPCFrameError.channelClosed }
+            let action = (params["action"] as? String ?? "").lowercased()
+            let botId = params["botId"] as? String ?? "main"
+            let webSessionId = params["webSessionId"] as? String
+            let turnId = params["turnId"] as? String ?? "termsess_\(UUID().uuidString)"
+            let sessionID = try await MainActor.run {
+                try self.authorizedTerminalSessionID(botId: botId, turnId: turnId, webSessionId: webSessionId, allowBackground: true)
+            }
+            switch action {
+            case "open":
+                try await MainActor.run { try self.requireTerminalMemoryAdmission() }
+                try await LinuxPTYRuntimeRegistry.shared.validateBundledResources()
+                let cwd = params["cwd"] as? String
+                let env = params["env"] as? [String: String]
+                let tid = try await ARM64GuestPTYAgentSessions.shared.open(sessionID: sessionID, cwd: cwd, environment: env)
+                return ["terminalId": tid, "status": "open"]
+            case "exec":
+                let tid = params["terminalId"] as? String ?? ""
+                let command = params["command"] as? String ?? ""
+                let timeout = (params["timeoutSeconds"] as? NSNumber)?.uint64Value ?? 60
+                let res = try await ARM64GuestPTYAgentSessions.shared.exec(terminalID: tid, command: command, timeoutSeconds: timeout)
+                return ["terminalId": tid, "output": res.output, "exitCode": res.exitCode, "timedOut": res.timedOut]
+            case "send":
+                let tid = params["terminalId"] as? String ?? ""
+                let input = params["input"] as? String ?? ""
+                let waitMs = (params["waitMs"] as? NSNumber)?.intValue ?? 500
+                let out = try await ARM64GuestPTYAgentSessions.shared.send(terminalID: tid, input: input, waitMilliseconds: waitMs)
+                return ["terminalId": tid, "output": out]
+            case "read":
+                let tid = params["terminalId"] as? String ?? ""
+                let res = try await ARM64GuestPTYAgentSessions.shared.read(terminalID: tid)
+                return ["terminalId": tid, "output": res.output, "alive": res.alive]
+            case "close":
+                let tid = params["terminalId"] as? String ?? ""
+                let closed = await ARM64GuestPTYAgentSessions.shared.close(terminalID: tid)
+                return ["terminalId": tid, "closed": closed]
+            case "list":
+                let items = await ARM64GuestPTYAgentSessions.shared.list().map { info -> [String: Any] in
+                    [
+                        "terminalId": info.terminalID,
+                        "sessionId": info.sessionID,
+                        "alive": info.alive,
+                        "createdAt": ISO8601DateFormatter().string(from: info.createdAt),
+                        "lastUsedAt": ISO8601DateFormatter().string(from: info.lastUsedAt),
+                    ]
+                }
+                return ["sessions": items]
+            default:
+                throw IPCFrameError.remoteError(code: -32602, message: "Unsupported terminal_session action '\(action)'.")
+            }
         }
         await rpc.registerHandler(method: "native.tool.execute") { [weak self] params in
             guard let self, let name = params["name"] as? String else { throw IPCFrameError.invalidJSON }
@@ -4506,6 +4590,11 @@ public final class LocalAgentHost: ObservableObject {
                 }
             }
             let requestedTerminalTimeout = (arguments["timeoutSeconds"] as? NSNumber)?.uint64Value ?? 120
+            let requestedTerminalCwd = arguments["cwd"] as? String
+            let requestedTerminalEnv = arguments["env"] as? [String: String]
+            let requestedPythonTimeoutMs = Int(((arguments["timeoutSeconds"] as? NSNumber)?.doubleValue ?? 45.0) * 1000.0)
+            let requestedPythonStateful = (arguments["stateful"] as? Bool) ?? true
+            let requestedPythonReset = (arguments["reset"] as? Bool) ?? false
             return try await self.workspaceCapabilities.executeNativeTool(
                 name: name,
                 arguments: arguments,
@@ -4526,8 +4615,10 @@ public final class LocalAgentHost: ObservableObject {
                             code: code,
                             sessionID: botId,
                             turnID: turnId,
-                            timeoutMilliseconds: 45_000,
-                            workspace: ws
+                            timeoutMilliseconds: max(5_000, min(requestedPythonTimeoutMs, 90_000)),
+                            workspace: ws,
+                            stateful: requestedPythonStateful,
+                            resetState: requestedPythonReset
                         )
                     }
                     let result = try await rpc.request("python.execute", params: [
@@ -4546,7 +4637,9 @@ public final class LocalAgentHost: ObservableObject {
                         command: command,
                         sessionID: sessionID,
                         turnID: turnId,
-                        timeoutSeconds: min(max(5, requestedTerminalTimeout), ARM64GuestPTYCommandRunner.maxAllowedTimeoutSeconds)
+                        timeoutSeconds: min(max(5, requestedTerminalTimeout), ARM64GuestPTYCommandRunner.maxAllowedTimeoutSeconds),
+                        cwd: requestedTerminalCwd,
+                        environment: requestedTerminalEnv
                     )
                     let truncation = result.truncated ? "\n[输出已截断，最多显示 64 KiB]" : ""
                     return "[exit \(result.exitCode)]\n\(result.output)\(truncation)"
