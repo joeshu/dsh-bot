@@ -26,6 +26,7 @@ export default class IosKeychainCredentials extends CredentialProvider {
     if (!KEYCHAIN_MANAGED_REFS.has(ref)) return undefined
     const { rpc, runtime } = iosHost()
     if (IMAGEGEN_CREDENTIAL_REFS.has(ref)) {
+      if (runtime?.readySent === false) return undefined
       const result = await rpc.request('credential.resolve', { ref, scope: 'imagegen' })
       return typeof result?.value === 'string' && result.value.length
         ? { value: result.value, source: 'ios-keychain' } : undefined
@@ -39,6 +40,7 @@ export default class IosKeychainCredentials extends CredentialProvider {
     if (!KEYCHAIN_MANAGED_REFS.has(ref)) return { configured: false, writable: false }
     const { rpc, runtime } = iosHost()
     if (IMAGEGEN_CREDENTIAL_REFS.has(ref)) {
+      if (runtime?.readySent === false) return { configured: false, writable: false }
       const result = await rpc.request('credential.describe', { ref, scope: 'imagegen' })
       return { configured: result?.configured === true, source: result?.configured ? 'ios-keychain' : undefined, writable: false }
     }

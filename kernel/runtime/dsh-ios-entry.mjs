@@ -180,6 +180,7 @@ const runtime = {
   suspended: false,
   suspendGeneration: 0,
   shuttingDown: false,
+  readySent: false,
   pluginMutationInProgress: false,
   preparingTurn: undefined,
   profileRestartRequired: false,
@@ -1850,6 +1851,7 @@ async function boot() {
   // Sessions can be created from here on; Stage B only does maintenance
   // that must never block time-to-ready.
   await rpc.request('runtime.ready', runtimeInfo(), 30_000)
+  runtime.readySent = true
   // v4 Stage B (post-ready maintenance). Awaited so boot() failures surface
   // in one place, but every step is individually guarded: a maintenance
   // failure is logged, never fatal to the ready runtime.
