@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { iosHost } from './index.mjs'
 import { claimIOSPythonWorker } from './python-worker-gate.mjs'
+import { getOptionalService, isPrivateSession, resolveSessionBridgeContext } from './turn-context.mjs'
 
 const PYTHON_RUNTIME_DIRECTORY = fileURLToPath(new URL('../../../python-runtime/', import.meta.url))
 const MAX_CODE_CHARACTERS = 16_000
@@ -138,17 +139,19 @@ export function mountIOSPythonJobTool(ctx) {
     output: { schema: outputSchema, render: (_args, value) => renderJob(value) },
     async execute(args, exec) {
       const session = exec?.agent?.session
-      if (!session || !session.id.startsWith('ios:') || session.header?.parentSession != null) {
-        throw new Error('Python background jobs are available only in an owning native iOS Bot session.')
-      }
       const { runtime } = iosHost()
-      const rootBotId = session.id.slice(4).split(':')[0]
-      if (runtime.privateBotIds.has(rootBotId)) {
+      const bridgeCtx = resolveSessionBridgeContext(ctx, runtime, session)
+      if (!bridgeCtx) {
+        throw new Error('Python background jobs require an active iOS Bot, subagent, or Web Workbench session.')
+      }
+      if (isPrivateSession(runtime, bridgeCtx.rootSessionId)) {
         throw new Error('Python background jobs are disabled for private Bot sessions.')
       }
-      const active = runtime.activeTurns.get(session.id)
-      if (!active || active.done || active.toolsEnabled !== true) {
-        throw new Error('Python background jobs require an active native Bot turn with tools enabled.')
+      if (bridgeCtx.permissionMode === 'readOnly') {
+        throw new Error('只读保护模式已拦截 python_job_start。')
+      }
+      if (bridgeCtx.active && bridgeCtx.active.toolsEnabled === false) {
+        throw new Error('Python background jobs require tools to be enabled for the current session.')
       }
       if (typeof args?.code !== 'string' || !args.code.trim() || args.code.length > MAX_CODE_CHARACTERS
           || Buffer.byteLength(args.code, 'utf8') > MAX_CODE_BYTES || args.code.includes('\u0000')) {
@@ -158,10 +161,7 @@ export function mountIOSPythonJobTool(ctx) {
         throw new TypeError('Python job description must contain 1–160 characters.')
       }
       const label = args.description.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 160)
-      // mountIOSPythonJobTool(agentCtx) may be called directly on a child agent
-      // context that did not declare `inject: ['approval', 'jobs']`. Use Cordis
-      // ctx.get() first so Cordis 4.x does not throw "cannot get property without inject".
-      const approvalService = typeof ctx.get === 'function' ? ctx.get('approval') : ctx.approval
+      const approvalService = getOptionalService(ctx, 'approval')
       if (!approvalService || typeof approvalService.request !== 'function') {
         throw new Error('Python background job approval service is unavailable.')
       }
@@ -169,27 +169,28 @@ export function mountIOSPythonJobTool(ctx) {
         agent: exec.agent,
         toolName: 'python_job_start',
         callId: exec.callId,
-        reason: 'Start a one-shot, offline Python/NumPy background calculation. It has no DSH tools or host bindings, runs for at most 120 seconds, and may be suspended by iOS when the app leaves the foreground.',
+        reason: 'Start a one-shot native CPython background calculation (up to 120 seconds).',
         displayReason: {
-          zh: `允许运行离线 Python/NumPy 后台计算？任务最多运行 120 秒，不可访问应用文件、网络、进程、MCP 或 DSH 工具。App 进入后台后是否继续运行由 iOS 决定。完整代码：\n\n${args.code}`,
-          en: `Run this offline Python/NumPy background calculation? It runs for at most 120 seconds and cannot access app files, network, processes, MCP, or DSH tools. iOS decides whether it continues after the app enters the background. Full source:\n\n${args.code}`,
+          zh: `允许运行本机 CPython 后台计算？任务最多运行 120 秒，App 进入后台后是否继续运行由 iOS 决定。完整代码：\n\n${args.code}`,
+          en: `Run this native CPython background calculation? It runs for at most 120 seconds. iOS decides whether it continues after the app enters the background. Full source:\n\n${args.code}`,
         },
         signal: exec.signal,
       })
-      if (outcome !== 'allowed-once') throw new Error('Python background job was not approved.')
-      exec.signal.throwIfAborted()
+      if (outcome !== 'allowed-once' && outcome !== 'allowed-session') throw new Error('Python background job was not approved.')
+      exec.signal?.throwIfAborted?.()
 
-      const jobsService = typeof ctx.get === 'function' ? ctx.get('jobs') : ctx.jobs
+      const jobsService = getOptionalService(ctx, 'jobs')
       if (!jobsService || typeof jobsService.start !== 'function') {
         throw new Error('Python background jobs service is unavailable.')
       }
+      const ownerId = bridgeCtx.rootSessionId
       const jobId = jobsService.start({
         kind: 'python',
         label,
-        owner: session.id,
+        owner: ownerId,
         outputLimitBytes: MAX_OUTPUT_BYTES,
         ...(exec.callId ? { toolCall: { callId: exec.callId, rootCallId: exec.rootCallId ?? exec.callId } } : {}),
-        run: (job) => createPythonJob(job, args.code, session.id),
+        run: (job) => createPythonJob(job, args.code, ownerId),
       })
       return { jobId, kind: 'python', label, status: 'running' }
     },

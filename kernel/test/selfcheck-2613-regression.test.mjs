@@ -74,14 +74,14 @@ test('4. ChatView mic button is temporarily removed while SpeechInputController 
   assert.match(plist, /NSSpeechRecognitionUsageDescription/)
 })
 
-test('5. Local-only 45s PTY hard timeout and native-tools description (zero remote VPS/Kali)', () => {
+test('5. Local-only bounded PTY timeout (120s default / 180s max) and native-tools description (zero remote VPS/Kali)', () => {
   const pty = readRepoFile('ios/Sources/Runtime/ARM64GuestPTYCommandRunner.swift')
   const nativeTools = readRepoFile('kernel/runtime/ios-host-package/native-tools.mjs')
 
-  assert.match(pty, /timeoutSeconds: UInt64 = 45/)
-  assert.match(pty, /effectiveTimeoutSeconds = min\(max\(1, timeoutSeconds\), 45\)/)
+  assert.match(pty, /maxAllowedTimeoutSeconds: UInt64 = 180/)
+  assert.match(pty, /timeoutSeconds: UInt64 = 120/)
   assert.doesNotMatch(pty, /VPS|Kali|remote/i)
-  assert.match(nativeTools, /45-second hard timeout/)
+  assert.match(nativeTools, /default 120s timeout, configurable 5–180s/)
   assert.doesNotMatch(nativeTools, /VPS|Kali/i)
 })
 

@@ -44,6 +44,22 @@ export default class IosSandboxedFileSystem extends LocalFileSystem {
     return canonical
   }
 
+  isLegacyWorkspaceRootAlias(candidatePath) {
+    if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false
+    const canonical = canonicalize(candidatePath)
+    const runtimeCanonical = canonicalize(this.runtimeRoot)
+    const legacyRoots = [
+      runtimeCanonical,
+      canonicalize(join(runtimeCanonical, 'ds-bot', 'workspace')),
+      canonicalize(join(runtimeCanonical, 'dsh-purge-safe')),
+    ]
+    if (legacyRoots.includes(canonical)) return true
+    if (/\/Containers\/Data\/Application\/[^/]+\/Documents\/dsh-home(?:\/(?:ds-bot\/workspace|dsh-purge-safe))?\/?$/.test(candidatePath.trim())) {
+      return true
+    }
+    return false
+  }
+
   normalizeVirtualPath(candidate) {
     if (typeof candidate !== 'string') return candidate
     const trimmed = candidate.trim()
@@ -64,11 +80,18 @@ export default class IosSandboxedFileSystem extends LocalFileSystem {
     if (containerMatch) {
       return containerMatch[1] ? join(this.sandboxRoot, containerMatch[1]) : this.sandboxRoot
     }
+    // Remap exact legacy workspace roots (e.g. $DSH_HOME, $DSH_HOME/ds-bot/workspace, $DSH_HOME/dsh-purge-safe)
+    // to sandboxRoot so Web session/create never fails with FsError, while preserving strict fence for files like .env.
+    if (this.isLegacyWorkspaceRootAlias(trimmed)) {
+      return this.sandboxRoot
+    }
     return candidate
   }
 
   cwdForSession(cwd) {
-    if (typeof cwd !== 'string' || !cwd || resolve(cwd) === this.runtimeRoot) return this.sandboxRoot
+    if (typeof cwd !== 'string' || !cwd || resolve(cwd) === this.runtimeRoot || this.isLegacyWorkspaceRootAlias(cwd)) {
+      return this.sandboxRoot
+    }
     return this.normalizeVirtualPath(cwd)
   }
 

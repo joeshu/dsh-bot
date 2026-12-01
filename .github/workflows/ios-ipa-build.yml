@@ -202,7 +202,7 @@ jobs:
         env:
           DSBOT_OUT_DIR: ${{ runner.temp }}/dsbot-candidate
         run: bash scripts/build-unsigned-ipa.sh
-      - name: Verify Python lib-dynload .so code signatures in built IPA (D2 gate)
+      - name: Verify Python PEP 730 lib-dynload .fwork + Frameworks layout in built IPA (D2 gate)
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -214,9 +214,12 @@ jobs:
           DYNLOAD_DIR="$(find "$GATE_TMP/Payload" -type d -path '*/Frameworks/Python.framework/lib/python3.15/lib-dynload' -print -quit)"
           test -n "$DYNLOAD_DIR"
           SO_COUNT="$(find "$DYNLOAD_DIR" -type f -name '*.so' | wc -l | tr -d ' ')"
-          test "$SO_COUNT" -ge 68
-          find "$DYNLOAD_DIR" -type f -name '*.so' -exec /usr/bin/codesign --verify --strict {} +
-          echo "Verified code signatures on $SO_COUNT Python lib-dynload .so modules."
+          test "$SO_COUNT" -eq 0
+          FWORK_COUNT="$(find "$DYNLOAD_DIR" -type f -name '*.fwork' | wc -l | tr -d ' ')"
+          test "$FWORK_COUNT" -ge 68
+          FW_COUNT="$(find "$GATE_TMP/Payload" -type d -path '*/Frameworks/pyext_*.framework' | wc -l | tr -d ' ')"
+          test "$FW_COUNT" -ge 68
+          echo "Verified PEP 730 layout: $FWORK_COUNT .fwork redirects -> $FW_COUNT top-level pyext_*.framework bundles (0 raw .so)."
       - name: Smoke test DSH IPC and SQLite recovery
         run: python3 scripts/smoke-dsh-runtime.py
       - name: Smoke test DeepSeek search approval and privacy boundaries

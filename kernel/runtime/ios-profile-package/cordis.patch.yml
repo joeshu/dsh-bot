@@ -91,7 +91,7 @@
     - id: ios-jobs-local
       name: '@deepseek-ai/dsh-jobs-local'
       config:
-        maxConcurrentJobsPerOwner: 1
+        maxConcurrentJobsPerOwner: 3
         retainBytes: 262144
         settledRetainBytes: 16384
 
@@ -124,8 +124,8 @@
     - id: ios-subagent
       name: '@deepseek-ai/dsh-subagent'
       config:
-        maxDepth: 1
-        maxActiveSubagents: 1
+        maxDepth: 2
+        maxActiveSubagents: 3
 
     - id: ios-subagent-in-process
       name: '@deepseek-ai/dsh-subagent-spawn-in-process'
@@ -135,7 +135,7 @@
       config:
         provider: spawn
         toolName: subagent
-        maxDepth: 1
+        maxDepth: 2
 
     - id: commands
       name: '@deepseek-ai/dsh-commands'

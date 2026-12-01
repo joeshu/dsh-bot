@@ -65,12 +65,12 @@ public final class LocalAgentHost: ObservableObject {
         didSet { UserDefaults.standard.set(smartActionCardsEnabled, forKey: "dsbot.exp.smartActionCardsEnabled") }
     }
     @Published public var subagentMaxDepth: Int = {
-        UserDefaults.standard.object(forKey: "dsbot.cfg.subagentMaxDepth") as? Int ?? 1
+        UserDefaults.standard.object(forKey: "dsbot.cfg.subagentMaxDepth") as? Int ?? 2
     }() {
         didSet { UserDefaults.standard.set(subagentMaxDepth, forKey: "dsbot.cfg.subagentMaxDepth") }
     }
     @Published public var subagentMaxActive: Int = {
-        UserDefaults.standard.object(forKey: "dsbot.cfg.subagentMaxActive") as? Int ?? 1
+        UserDefaults.standard.object(forKey: "dsbot.cfg.subagentMaxActive") as? Int ?? 3
     }() {
         didSet { UserDefaults.standard.set(subagentMaxActive, forKey: "dsbot.cfg.subagentMaxActive") }
     }
@@ -2535,7 +2535,7 @@ public final class LocalAgentHost: ObservableObject {
             if let inlineText, !inlineText.isEmpty {
                 return "[附件文件：files/\(relativePath)（\(byteCount) 字节）]\n```\n\(inlineText)\n```\n\n"
             }
-            return "[附件文件：files/\(relativePath)（\(byteCount) 字节，已存入工作区，可使用 workspace_read 或 python_exec 查看）]\n\n"
+            return "[附件文件：files/\(relativePath)（\(byteCount) 字节，已存入工作区，可使用 read 或 python_exec 查看）]\n\n"
         }
     }
 
@@ -2618,7 +2618,7 @@ public final class LocalAgentHost: ObservableObject {
             }()
             if let decoded {
                 if byteCount > slice.count {
-                    return decoded + "\n...[已截断，完整内容请使用 workspace_read 或 python_exec 查看]"
+                    return decoded + "\n...[已截断，完整内容请使用 read 或 python_exec 查看]"
                 }
                 return decoded
             }
@@ -2687,7 +2687,7 @@ public final class LocalAgentHost: ObservableObject {
                     relativePath: targetName,
                     fileName: targetName,
                     byteCount: rawSize,
-                    inlineText: "[已导入目录：files/\(targetName)（共 \(itemCount) 项，可使用 workspace_list / workspace_read 查看）]"
+                    inlineText: "[已导入目录：files/\(targetName)（共 \(itemCount) 项，可使用 glob / read 查看）]"
                 )
             }
 
@@ -4049,8 +4049,23 @@ public final class LocalAgentHost: ObservableObject {
             }
             return ["accepted": true]
         }
+        let imageGenCredentialRefs: Set<String> = [
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_COMPAT_API_KEY",
+            "ARK_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "XAI_API_KEY",
+            "ZHIPUAI_API_KEY",
+        ]
         await rpc.registerHandler(method: "credential.resolve") { [weak self] params in
             guard let self else { throw IPCFrameError.channelClosed }
+            if let ref = params["ref"] as? String,
+               (params["scope"] as? String == "imagegen" || imageGenCredentialRefs.contains(ref)) {
+                let res = try await self.keychain.getSecret(account: "imagegen:\(ref)", requireBiometrics: false)
+                let value = (res["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return ["value": value]
+            }
             let (provider, migrate) = try await MainActor.run {
                 (try self.configuredCredentialProvider(params), self.migrateOfficialKey)
             }
@@ -4059,6 +4074,15 @@ public final class LocalAgentHost: ObservableObject {
         }
         await rpc.registerHandler(method: "credential.describe") { [weak self] params in
             guard let self else { throw IPCFrameError.channelClosed }
+            if let ref = params["ref"] as? String,
+               (params["scope"] as? String == "imagegen" || imageGenCredentialRefs.contains(ref)) {
+                if let res = try? await self.keychain.getSecret(account: "imagegen:\(ref)", requireBiometrics: false),
+                   let value = res["value"] as? String,
+                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return ["configured": true]
+                }
+                return ["configured": false]
+            }
             do {
                 let (provider, migrate) = try await MainActor.run {
                     (try self.configuredCredentialProvider(params), self.migrateOfficialKey)
@@ -4068,6 +4092,9 @@ public final class LocalAgentHost: ObservableObject {
             } catch {
                 return ["configured": false]
             }
+        }
+        await rpc.registerHandler(method: "device.status") { _ in
+            await MainActor.run { DeviceCapabilitiesBridge().deviceStatus() }
         }
         await rpc.registerHandler(method: "workspace.request") { [weak self] params in
             guard let self, let method = params["method"] as? String else { throw IPCFrameError.invalidJSON }
@@ -4406,13 +4433,49 @@ public final class LocalAgentHost: ObservableObject {
             let delta = params["deltaBytes"] as? Int ?? 0
             return ["ok": delta >= 0, "acceptedDeltaBytes": delta]
         }
+        await rpc.registerHandler(method: "native.terminal.execute_background") { [weak self] params in
+            guard let self else { throw IPCFrameError.channelClosed }
+            let command = params["command"] as? String ?? ""
+            let botId = params["botId"] as? String ?? "main"
+            let webSessionId = params["webSessionId"] as? String
+            let turnId = params["turnId"] as? String ?? "termjob_\(UUID().uuidString)"
+            let rawTimeout = (params["timeoutSeconds"] as? NSNumber)?.uint64Value ?? 300
+            let effectiveTimeout = min(max(10, rawTimeout), ARM64GuestPTYCommandRunner.maxBackgroundTimeoutSeconds)
+            let sessionID = try await MainActor.run {
+                try self.authorizedTerminalSessionID(botId: botId, turnId: turnId, webSessionId: webSessionId, allowBackground: true)
+            }
+            try await MainActor.run {
+                try self.requireTerminalMemoryAdmission()
+            }
+            try await LinuxPTYRuntimeRegistry.shared.validateBundledResources()
+            let result = try await ARM64GuestPTYCommandRunner.shared.execute(
+                command: command,
+                sessionID: sessionID,
+                turnID: turnId,
+                timeoutSeconds: effectiveTimeout,
+                allowBackgroundTimeout: true
+            )
+            let truncation = result.truncated ? "\n[输出已截断，最多显示 64 KiB]" : ""
+            return [
+                "exitCode": result.exitCode,
+                "output": "[exit \(result.exitCode)]\n\(result.output)\(truncation)",
+                "truncated": result.truncated,
+            ]
+        }
+        await rpc.registerHandler(method: "native.terminal.cancel_background") { params in
+            let sessionID = (params["sessionId"] as? String) ?? (params["botId"] as? String) ?? "main"
+            let turnId = params["turnId"] as? String ?? ""
+            await ARM64GuestPTYCommandRunner.shared.cancel(sessionID: sessionID, turnID: turnId)
+            return ["cancelled": true]
+        }
         await rpc.registerHandler(method: "native.tool.execute") { [weak self] params in
             guard let self, let name = params["name"] as? String else { throw IPCFrameError.invalidJSON }
             let botId = params["botId"] as? String ?? "main"
+            let webSessionId = params["webSessionId"] as? String
             let turnId = params["turnId"] as? String ?? ""
             if name == "terminal_exec" {
                 _ = try await MainActor.run {
-                    try self.authorizedTerminalSessionID(botId: botId, turnId: turnId)
+                    try self.authorizedTerminalSessionID(botId: botId, turnId: turnId, webSessionId: webSessionId)
                 }
                 try await MainActor.run {
                     try self.requireTerminalMemoryAdmission()
@@ -4442,6 +4505,7 @@ public final class LocalAgentHost: ObservableObject {
                     arguments["originalQuestion"] = originalQuestion
                 }
             }
+            let requestedTerminalTimeout = (arguments["timeoutSeconds"] as? NSNumber)?.uint64Value ?? 120
             return try await self.workspaceCapabilities.executeNativeTool(
                 name: name,
                 arguments: arguments,
@@ -4473,7 +4537,7 @@ public final class LocalAgentHost: ObservableObject {
                 },
                 terminalRunner: { command, botId, turnId in
                     let sessionID = try await MainActor.run {
-                        try self.authorizedTerminalSessionID(botId: botId, turnId: turnId)
+                        try self.authorizedTerminalSessionID(botId: botId, turnId: turnId, webSessionId: webSessionId)
                     }
                     try await MainActor.run {
                         try self.requireTerminalMemoryAdmission()
@@ -4482,9 +4546,9 @@ public final class LocalAgentHost: ObservableObject {
                         command: command,
                         sessionID: sessionID,
                         turnID: turnId,
-                        timeoutSeconds: 90
+                        timeoutSeconds: min(max(5, requestedTerminalTimeout), ARM64GuestPTYCommandRunner.maxAllowedTimeoutSeconds)
                     )
-                    let truncation = result.truncated ? "\n[输出已截断，最多显示 32 KiB]" : ""
+                    let truncation = result.truncated ? "\n[输出已截断，最多显示 64 KiB]" : ""
                     return "[exit \(result.exitCode)]\n\(result.output)\(truncation)"
                 }
             )
@@ -4518,19 +4582,41 @@ public final class LocalAgentHost: ObservableObject {
         return context.isEmpty ? nil : context
     }
 
-    private func authorizedTerminalSessionID(botId: String, turnId: String) throws -> String {
+    private func authorizedTerminalSessionID(
+        botId: String,
+        turnId: String,
+        webSessionId: String? = nil,
+        allowBackground: Bool = false
+    ) throws -> String {
+        if let webSessionId, !webSessionId.isEmpty {
+            let mainBot = resolveAddress("main").flatMap { bot(for: $0) }
+            if mainBot?.permissionMode == "readOnly" {
+                throw IPCFrameError.remoteError(
+                    code: -32000,
+                    message: "只读保护模式已禁止 Web 工作台会话启动 Linux PTY。"
+                )
+            }
+            return try authorizedWebTerminalSessionID(webSessionId)
+        }
         guard let address = resolveAddress(botId),
               address.canonicalSessionId == botId,
-              let context = activeTurnsBySession[botId],
-              context.turnId == turnId,
-              !context.sentCancellation,
               let bot = bot(for: address),
               !bot.isPrivate,
               bot.permissionMode != "readOnly" else {
             throw IPCFrameError.remoteError(
                 code: -32000,
-                message: "当前 Bot 会话无权启动 Linux PTY（只读和私密会话不可用，且必须属于当前活动回合）。"
+                message: "当前 Bot 会话无权启动 Linux PTY（只读和私密会话不可用）。"
             )
+        }
+        if !allowBackground {
+            guard let context = activeTurnsBySession[botId],
+                  context.turnId == turnId,
+                  !context.sentCancellation else {
+                throw IPCFrameError.remoteError(
+                    code: -32000,
+                    message: "当前 Bot 会话无权启动 Linux PTY（必须属于当前活动回合）。"
+                )
+            }
         }
         return address.canonicalSessionId
     }
@@ -5075,13 +5161,10 @@ public final class LocalAgentHost: ObservableObject {
             return
         }
 
-        // High-risk code/shell execution tools always require explicit human approval,
-        // even when autoReview is enabled.
-        let requiresExplicitApproval = lowerTool == "terminal_exec"
-            || lowerTool == "python_exec"
-            || lowerTool == "run_code"
-            || lowerTool == "python_job_start"
-        if botMode == "autoReview" && !requiresExplicitApproval {
+        // In autoReview mode, auto-approve routine terminal/Python commands inside the sandbox
+        // while still requiring explicit human approval for destructive L2 patterns.
+        let isHighRiskDestructive = Self.isHighRiskDestructiveApproval(tool: lowerTool, summary: summary)
+        if botMode == "autoReview" && !isHighRiskDestructive {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 沙盒免打扰放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
             Task { await respondToApproval(id: id, approved: true) }
@@ -5096,9 +5179,27 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
+    private static func isHighRiskDestructiveApproval(tool: String, summary: String) -> Bool {
+        let lower = summary.lowercased()
+        let destructiveNeedles = [
+            "rm -rf /",
+            "rm -fr /",
+            "rm -rf /*",
+            "rm -rf /workspace",
+            "mkfs.",
+            "dd if=",
+            ":()|",
+            "> /dev/sda",
+            "chmod -r 777 /",
+        ]
+        if destructiveNeedles.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
     public func approveAndSwitchToAutoReview(id: String) async {
-        guard let approval = pendingApprovals.first(where: { $0.id == id }),
-              approval.tool.lowercased() != "terminal_exec" else { return }
+        guard let approval = pendingApprovals.first(where: { $0.id == id }) else { return }
         let rootBotId = resolveAddress(approval.sessionId)?.botID ?? approval.sessionId
         if let index = bots.firstIndex(where: { $0.id == rootBotId }) {
             bots[index].permissionMode = "autoReview"

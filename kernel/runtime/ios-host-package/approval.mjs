@@ -154,51 +154,73 @@ function apply(ctx) {
       const { rpc, runtime } = iosHost()
       const active = resolveActiveTurn(ctx, runtime, request?.agent?.session)
       const toolName = String(request?.toolName ?? '')
-      // The DSH Web client owns approvals for browser sessions. The bridge only
-      // answers requests belonging to a native iOS Bot turn (or its subagents).
-      // Fail-closed: if no downstream Web answerer is attached (next() resolves
-      // to undefined), reject rather than silently allowing sensitive tools.
-      if (!active || active.done) {
-        return Promise.resolve(next()).then((result) => (result === undefined ? 'rejected' : result))
-      }
-      if (active.permissionMode === 'readOnly' && toolName !== 'run_code') return 'rejected'
 
-      const approvalId = `dsh_${Date.now()}_${Math.random().toString(36).slice(2)}`
-      const display = request.displayReason
-      const localized = typeof display === 'string' ? display : display?.zh ?? display?.en
-      const maxSummary = toolName === 'run_code' ? 20_000 : toolName === 'terminal_exec' ? 8_500 : 4_000
-      const summary = String(localized ?? request.reason ?? `DSH 需要执行 ${toolName || 'DSH 工具'}。`).slice(0, maxSummary)
-      let settle
-      let timeoutHandle
-      const answer = new Promise((resolveAnswer) => { settle = resolveAnswer })
-      const pending = { sessionId: active.botId, turnId: active.turnId, settle }
-      runtime.pendingDshApprovals.set(approvalId, pending)
-      const cleanup = () => {
-        if (runtime.pendingDshApprovals.get(approvalId) !== pending) return
-        if (timeoutHandle !== undefined) {
-          clearTimeout(timeoutHandle)
-          timeoutHandle = undefined
+      const dispatchNativeApproval = ({ sessionId, turnId, source, permissionMode }) => {
+        if (permissionMode === 'readOnly' && toolName !== 'run_code') return 'rejected'
+        if (!rpc || typeof rpc.notify !== 'function') return 'rejected'
+
+        const approvalId = `dsh_${Date.now()}_${Math.random().toString(36).slice(2)}`
+        const display = request.displayReason
+        const localized = typeof display === 'string' ? display : display?.zh ?? display?.en
+        const maxSummary = toolName === 'run_code' ? 20_000 : (toolName === 'terminal_exec' || toolName === 'terminal_job_start') ? 8_500 : 4_000
+        const summary = String(localized ?? request.reason ?? `DSH 需要执行 ${toolName || 'DSH 工具'}。`).slice(0, maxSummary)
+        let settle
+        let timeoutHandle
+        const answer = new Promise((resolveAnswer) => { settle = resolveAnswer })
+        const pending = { sessionId, turnId, settle }
+        runtime.pendingDshApprovals.set(approvalId, pending)
+        const cleanup = () => {
+          if (runtime.pendingDshApprovals.get(approvalId) !== pending) return
+          if (timeoutHandle !== undefined) {
+            clearTimeout(timeoutHandle)
+            timeoutHandle = undefined
+          }
+          runtime.pendingDshApprovals.delete(approvalId)
+          request.signal?.removeEventListener('abort', abort)
+          rpc.notify('approval.closed', { approvalId })
         }
-        runtime.pendingDshApprovals.delete(approvalId)
-        request.signal?.removeEventListener('abort', abort)
-        rpc.notify('approval.closed', { approvalId })
+        const close = (outcome) => {
+          cleanup()
+          settle(outcome)
+        }
+        const abort = () => close('cancelled')
+        if (request.signal?.aborted) abort()
+        else {
+          timeoutHandle = setTimeout(() => close('cancelled'), APPROVAL_TIMEOUT_MS)
+          timeoutHandle.unref?.()
+          request.signal?.addEventListener('abort', abort, { once: true })
+          rpc.notify('approval.request', {
+            source, approvalId, sessionId, turnId,
+            tool: toolName || 'DSH 工具', summary,
+          })
+        }
+        return answer.finally(cleanup)
       }
-      const close = (outcome) => {
-        cleanup()
-        settle(outcome)
-      }
-      const abort = () => close('cancelled')
-      if (request.signal?.aborted) abort()
-      else {
-        timeoutHandle = setTimeout(() => close('cancelled'), APPROVAL_TIMEOUT_MS)
-        timeoutHandle.unref?.()
-        request.signal?.addEventListener('abort', abort, { once: true })
-        rpc.notify('approval.request', {
-          source: 'dsh', approvalId, sessionId: active.botId, turnId: active.turnId,
-          tool: toolName || 'DSH 工具', summary,
+
+      if (!active || active.done) {
+        // Give the DSH Web client answerer first chance; if no Web answerer is attached
+        // (e.g., Web standalone session without inline approval drawer or Web subagent),
+        // route to the native iOS host approval channel (fail-closed if RPC unavailable).
+        return Promise.resolve(next()).then((result) => {
+          if (result !== undefined) return result
+          const sid = String(request?.agent?.session?.id ?? '')
+          if (!sid) return 'rejected'
+          const mainPolicy = runtime.botPolicies?.get?.('main')
+          return dispatchNativeApproval({
+            sessionId: 'main',
+            turnId: `web_${sid}`,
+            source: 'dsh-web',
+            permissionMode: mainPolicy?.permissionMode ?? 'ask',
+          })
         })
       }
-      return answer.finally(cleanup)
+
+      return dispatchNativeApproval({
+        sessionId: active.botId,
+        turnId: active.turnId,
+        source: 'dsh',
+        permissionMode: active.permissionMode ?? 'ask',
+      })
     }, { global: true, prepend: true }),
   ]
   ctx.effect(() => () => disposers.reverse().forEach((dispose) => dispose()), 'dsbot-ios.approval')

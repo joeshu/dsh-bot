@@ -757,7 +757,7 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
             do { _ = try ARM64GuestPTYCommandPolicy.validate(command) }
             catch { return error.localizedDescription }
             guard terminalRunner != nil else { return "ARM64 Linux guest terminal is not connected." }
-            summary = "在隔离的 ARM64 Linux PTY 中执行（每次命令单独审批；guest 网络关闭）：\n\(command)"
+            summary = "在隔离的 ARM64 Alpine Linux PTY 中执行（guest 网络已开启，工作区挂载于 /workspace）：\n\(command)"
         case "memory_list":
             let rootEntityId = SessionAddress(parsing: sessionId)?.botID ?? sessionId
             let requestedLayer = text("layer").lowercased()

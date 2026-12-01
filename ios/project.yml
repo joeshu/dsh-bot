@@ -120,8 +120,21 @@ targets:
           /usr/bin/ditto "$py_dynload" "$app_dynload"
           test -f "$app_stdlib/encodings/__init__.py"
           ls "$app_dynload"/*.so >/dev/null 2>&1 || { echo "No .so extension modules copied into $app_dynload" >&2; exit 1; }
+          if [[ "$PLATFORM_NAME" == "iphonesimulator" ]]; then
+            py_platform="iPhoneSimulator"
+          else
+            py_platform="iPhoneOS"
+          fi
+          python3 "$SRCROOT/../scripts/package-python-ios-frameworks.py" \
+            "$TARGET_BUILD_DIR/$WRAPPER_NAME" \
+            --platform "$py_platform" \
+            --min-os "${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
           if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
-            find "$app_dynload" -type f -name '*.so' -exec /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none {} +
+            for ext_fw in "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"/pyext_*.framework; do
+              if [[ -d "$ext_fw" ]]; then
+                /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$ext_fw"
+              fi
+            done
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$app_fw"
           fi
     settings:

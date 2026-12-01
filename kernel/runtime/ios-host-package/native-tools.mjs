@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { iosHost } from './index.mjs'
+import { IMAGEGEN_CREDENTIAL_REFS } from './credentials.mjs'
+import { getOptionalService, isPrivateSession, resolveSessionBridgeContext } from './turn-context.mjs'
 
 function resultText(value) {
   if (typeof value?.output === 'string') return [{ type: 'text', text: value.output }]
@@ -159,26 +161,6 @@ async function safePublicHttpsFetch(rawUrl, { maxBytes = 131_072, maxRedirects =
   }
 }
 
-function resolveSandboxedWorkspacePath(workspace, rawPath = '') {
-  const rawRoot = resolve(workspace, 'files')
-  mkdirSync(rawRoot, { recursive: true })
-  const root = canonicalizePath(rawRoot)
-  let text = String(rawPath ?? '').replaceAll('\\', '/').trim()
-  if (text.includes('\0')) throw new Error('Path contains invalid null byte')
-  if (text === '/workspace' || text === '/workspace/' || text === 'files' || text === 'files/' || text === '.' || text === './') {
-    return { root, abs: root, rel: '' }
-  }
-  if (text.startsWith('/workspace/')) text = text.slice('/workspace/'.length)
-  else if (text.startsWith('files/')) text = text.slice('files/'.length)
-  while (text.startsWith('./')) text = text.slice(2)
-  const abs = canonicalizePath(resolve(root, text))
-  const rel = relative(root, abs)
-  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error('Path escapes the iOS files/ workspace')
-  }
-  return { root, abs, rel: rel.split(sep).join('/') }
-}
-
 async function runHardenedQuickJS(rpc, script, timeoutMs = 2_000, signal) {
   if (!rpc || typeof rpc.request !== 'function') {
     throw new Error('Native QuickJS bridge is unavailable; JavaScript execution failed closed.')
@@ -188,97 +170,116 @@ async function runHardenedQuickJS(rpc, script, timeoutMs = 2_000, signal) {
   return { output: String(res?.output ?? '') }
 }
 
+const WEB_APPROVAL_REQUIRED_TOOLS = new Set([
+  'terminal_exec',
+  'memory_save',
+  'group_todo_add',
+  'remote_mcp_call',
+])
+
+async function collectRedactedRuntimeInspect(context, runtime, exec) {
+  const bridgeCtx = resolveSessionBridgeContext(context, runtime, exec?.agent?.session)
+  const skillsSvc = getOptionalService(context, 'skills')
+  let skillNames = []
+  if (skillsSvc && typeof skillsSvc.list === 'function') {
+    try {
+      const listed = await skillsSvc.list()
+      if (Array.isArray(listed)) {
+        skillNames = listed.map((s) => String(s?.name ?? s?.id ?? '')).filter(Boolean).sort()
+      }
+    } catch {}
+  }
+
+  const credsSvc = getOptionalService(context, 'credentials')
+  const credentialStatus = {}
+  const refsToCheck = ['DEEPSEEK_API_KEY', 'DEEPSEEK_SEARCH_API_KEY', ...IMAGEGEN_CREDENTIAL_REFS]
+  if (credsSvc && typeof credsSvc.describe === 'function') {
+    for (const ref of refsToCheck) {
+      try {
+        const desc = await credsSvc.describe(ref)
+        credentialStatus[ref] = { configured: desc?.configured === true }
+      } catch {
+        credentialStatus[ref] = { configured: false }
+      }
+    }
+  }
+
+  const workspace = iosHost().workspace || process.env.DSH_HOME || ''
+  const alpineBins = []
+  const candidateBinDirs = [
+    join(workspace, 'files', 'bin'),
+    join(workspace, 'redteam', 'toolkit'),
+    resolve(workspace, '..', '..', 'Library', 'Application Support', 'DSBot', 'ISH', 'AlpineRootfs', 'data', 'usr', 'bin'),
+    resolve(workspace, '..', '..', 'Library', 'Application Support', 'DSBot', 'ISH', 'AlpineRootfs', 'data', 'usr', 'local', 'bin'),
+  ]
+  const interestingBins = new Set([
+    'nmap', 'nuclei', 'masscan', 'fscan', 'gogo', 'suo5', 'frpc', 'frps',
+    'chisel', 'ffuf', 'httpx', 'dnsx', 'subfinder', 'ksubdomain', 'impacket',
+    'curl', 'wget', 'jq', 'rg', 'git', 'sqlite3', 'python3', 'nc',
+  ])
+  for (const dir of candidateBinDirs) {
+    if (!dir || !existsSync(dir)) continue
+    try {
+      for (const name of readdirSync(dir)) {
+        if (interestingBins.has(name) && !alpineBins.includes(name)) alpineBins.push(name)
+      }
+    } catch {}
+  }
+
+  const toolsSvc = getOptionalService(context, 'tools')
+  const toolCount = typeof toolsSvc?.list === 'function' ? toolsSvc.list().length : undefined
+
+  return {
+    surface: bridgeCtx?.surface ?? 'unknown',
+    isSubagent: Boolean(bridgeCtx?.isSubagent),
+    sessionId: exec?.agent?.session?.id ?? '',
+    rootSessionId: bridgeCtx?.rootSessionId ?? '',
+    permissionMode: bridgeCtx?.permissionMode ?? 'ask',
+    subagentConfig: {
+      maxDepth: runtime?.liveConfig?.subagentMaxDepth ?? 2,
+      maxActive: runtime?.liveConfig?.subagentMaxActive ?? 3,
+    },
+    toolCount,
+    skills: {
+      count: skillNames.length,
+      names: skillNames,
+    },
+    credentials: credentialStatus,
+    redteam: {
+      enabled: Boolean(runtime?.redteamToolsEnabled),
+      webPermissions: runtime?.redteamWebPermissions ?? { read: false, write: false, sensitive: false },
+    },
+    detectedGuestBins: alpineBins.sort(),
+  }
+}
+
 async function executeWebFallbackTool(context, name, args, exec) {
-  const { workspace, rpc } = iosHost()
+  const { rpc } = iosHost()
   if (name === 'js_eval') {
     const script = String(args?.script ?? '')
     return await runHardenedQuickJS(rpc, script, 2_000, exec?.signal)
   }
-  if (name === 'workspace_list') {
-    const { abs } = resolveSandboxedWorkspacePath(workspace, args?.path ?? '')
-    const entries = readdirSync(abs, { withFileTypes: true })
-      .filter((e) => !e.name.startsWith('.'))
-      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
-      .sort()
-    return { output: entries.length ? entries.join('\n') : '(空目录)' }
-  }
-  if (name === 'workspace_read') {
-    const { abs, rel } = resolveSandboxedWorkspacePath(workspace, args?.path ?? '')
-    if (!rel || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(`File not found: files/${rel}`)
-    const info = statSync(abs)
-    if (info.size > 512 * 1024) throw new Error(`File exceeds 512 KB read limit: files/${rel}`)
-    const content = readFileSync(abs, 'utf8')
-    return { output: content.length > 65_536 ? `${content.slice(0, 65_536)}\n…(truncated)` : content }
-  }
-  if (name === 'workspace_search') {
-    const query = String(args?.query ?? '').toLowerCase()
-    if (!query) throw new Error('workspace_search requires a non-empty query')
-    const { abs, root } = resolveSandboxedWorkspacePath(workspace, args?.path ?? '')
-    const hits = []
-    const visited = new Set()
-    const walk = (dir, depth = 0) => {
-      if (depth > 12 || hits.length >= 80) return
-      const canonicalDir = canonicalizePath(dir)
-      const dirRel = relative(root, canonicalDir)
-      if (dirRel === '..' || dirRel.startsWith(`..${sep}`) || isAbsolute(dirRel)) return
-      if (visited.has(canonicalDir)) return
-      visited.add(canonicalDir)
-      for (const entry of readdirSync(canonicalDir, { withFileTypes: true })) {
-        if (entry.name.startsWith('.') || entry.isSymbolicLink() || hits.length >= 80) continue
-        const full = join(canonicalDir, entry.name)
-        if (entry.isDirectory()) walk(full, depth + 1)
-        else if (entry.isFile() && statSync(full).size <= 256 * 1024) {
-          const lines = readFileSync(full, 'utf8').split(/\r?\n/)
-          const display = relative(root, full).split(sep).join('/')
-          lines.forEach((line, idx) => {
-            if (hits.length < 80 && line.toLowerCase().includes(query)) {
-              hits.push(`${display}:${idx + 1}: ${line.slice(0, 240)}`)
-            }
-          })
-        }
-      }
-    }
-    walk(abs)
-    return { output: hits.length ? hits.join('\n') : '(无匹配结果)' }
-  }
-  if (name === 'workspace_write' || name === 'workspace_edit') {
-    const { abs, rel } = resolveSandboxedWorkspacePath(workspace, args?.path ?? '')
-    if (!rel) throw new Error('A file path inside files/ is required')
-    if (context.approval?.request) {
-      const outcome = await context.approval.request({
-        agent: exec.agent,
-        toolName: name,
-        ...(exec.callId ? { callId: exec.callId } : {}),
-        reason: `Modify workspace file files/${rel}`,
-        displayReason: `允许 ${name} 修改工作区文件 files/${rel}？`,
-        signal: exec.signal,
-      })
-      if (outcome !== 'allowed-once') throw new Error(`User did not approve ${name} for files/${rel}`)
-    }
-    if (name === 'workspace_write') {
-      const content = String(args?.content ?? '')
-      if (Buffer.byteLength(content, 'utf8') > 262_144) throw new Error('File write exceeds 256 KB limit')
-      mkdirSync(dirname(abs), { recursive: true })
-      writeFileSync(abs, content, 'utf8')
-      return { output: `已写入 files/${rel}（${Buffer.byteLength(content, 'utf8')} 字节）` }
-    }
-    if (!existsSync(abs)) throw new Error(`File not found: files/${rel}`)
-    const current = readFileSync(abs, 'utf8')
-    const oldText = String(args?.old_text ?? '')
-    const newText = String(args?.new_text ?? '')
-    if (!oldText || !current.includes(oldText)) throw new Error(`old_text not found in files/${rel}`)
-    writeFileSync(abs, current.replace(oldText, newText), 'utf8')
-    return { output: `已更新 files/${rel}` }
-  }
   if (name === 'device_status') {
     if (rpc && typeof rpc.request === 'function') {
-      const st = await rpc.request('device.status', {}, 5_000)
-      return { output: JSON.stringify(st) }
+      try {
+        const res = await rpc.request('native.tool.execute', {
+          name: 'device_status',
+          args: {},
+          botId: 'main',
+          sessionId: 'main',
+          surface: 'web',
+          turnId: `web_device_${Date.now()}`,
+          isGroup: false,
+        }, 5_000, exec?.signal)
+        if (res && typeof res.output === 'string') return { output: res.output }
+      } catch {
+        try {
+          const st = await rpc.request('device.status', {}, 5_000, exec?.signal)
+          return { output: typeof st === 'string' ? st : JSON.stringify(st) }
+        } catch {}
+      }
     }
     return { output: JSON.stringify({ platform: process.platform, arch: process.arch, note: 'Running in DSH Web Workbench context' }) }
-  }
-  if (name === 'memory_save' || name === 'memory_list' || name === 'group_todo_add' || name === 'remote_mcp_list' || name === 'remote_mcp_call') {
-    throw new Error(`工具 ${name} 仅在原生 iOS Bot 会话中可用，当前 Web 工作台独立会话不支持该原生端侧桥接。`)
   }
   return undefined
 }
@@ -307,17 +308,52 @@ function apply(context) {
   })
   const bridge = async (name, args, exec) => {
     const { rpc, runtime } = iosHost()
-    const id = exec.agent.session.id
-    const active = runtime.activeTurns.get(id)
-    if (!active) {
+    const bridgeCtx = resolveSessionBridgeContext(context, runtime, exec?.agent?.session)
+    if (!bridgeCtx) {
       const fallback = await executeWebFallbackTool(context, name, args, exec)
       if (fallback !== undefined) return fallback
-      throw new Error('The iOS tool bridge is available only during an active user turn')
+      throw new Error('The iOS tool bridge is available only during an active Bot, subagent, or Web Workbench session')
     }
-    const botId = id.startsWith('ios:') ? id.slice(4) : id
+    if (isPrivateSession(runtime, bridgeCtx.rootSessionId) && (name === 'terminal_exec' || name === 'remote_mcp_call')) {
+      throw new Error(`私密会话已禁止调用端侧工具 ${name}。`)
+    }
+    if (bridgeCtx.permissionMode === 'readOnly' && WEB_APPROVAL_REQUIRED_TOOLS.has(name)) {
+      throw new Error(`只读保护模式已拦截端侧工具 ${name}。`)
+    }
+    if (bridgeCtx.surface === 'web') {
+      if (name === 'js_eval' || name === 'device_status') {
+        const fallback = await executeWebFallbackTool(context, name, args, exec)
+        if (fallback !== undefined) return fallback
+      }
+      const approvalService = getOptionalService(context, 'approval')
+      if (WEB_APPROVAL_REQUIRED_TOOLS.has(name) && bridgeCtx.permissionMode !== 'autoReview' && approvalService?.request) {
+        const preview = name === 'terminal_exec'
+          ? String(args?.command ?? '').slice(0, 2000)
+          : JSON.stringify(args ?? {}).slice(0, 1000)
+        const outcome = await approvalService.request({
+          agent: exec.agent,
+          toolName: name,
+          ...(exec.callId ? { callId: exec.callId } : {}),
+          reason: `Run iOS native tool ${name} from Web Workbench session`,
+          displayReason: `允许在当前 Web 工作台会话执行端侧工具 ${name}？\n${preview}`,
+          signal: exec.signal,
+        })
+        if (outcome !== 'allowed-once' && outcome !== 'allowed-session') {
+          throw new Error(`User did not approve ${name}`)
+        }
+      }
+    }
+    const rpcTimeoutMs = name === 'terminal_exec' ? 210_000 : 120_000
     const result = await rpc.request('native.tool.execute', {
-      name, args, botId, sessionId: botId, turnId: active.turnId, isGroup: active.isGroup,
-    }, name === 'terminal_exec' ? 180_000 : 120_000, exec.signal)
+      name,
+      args,
+      botId: bridgeCtx.botId,
+      sessionId: bridgeCtx.webSessionId ?? bridgeCtx.botId,
+      ...(bridgeCtx.webSessionId ? { webSessionId: bridgeCtx.webSessionId } : {}),
+      surface: bridgeCtx.surface,
+      turnId: bridgeCtx.turnId,
+      isGroup: bridgeCtx.isGroup,
+    }, rpcTimeoutMs, exec.signal)
     return { output: String(result.output ?? '') }
   }
   const output = { type: 'object', properties: { output: { type: 'string' } }, additionalProperties: false }
@@ -332,6 +368,17 @@ function apply(context) {
     defineTool({
       ...common, name: 'device_status', description: 'Read the current iPhone operating system, power, thermal, and hardware summary.',
       parameters: {}, timeoutMs: 10_000, execute: (args, exec) => bridge('device_status', args, exec),
+    }),
+    defineTool({
+      ...common, name: 'ios_runtime_inspect',
+      description: 'Read-only, redacted self-inspection of the current iOS DS-Bot runtime: session surface (native/subagent/web), loaded skill catalog names, credential configuration booleans (never secret values), subagent concurrency quota, redteam status, and detected Alpine guest binaries.',
+      parameters: {},
+      timeoutMs: 10_000,
+      async execute(_args, exec) {
+        const { runtime } = iosHost()
+        const info = await collectRedactedRuntimeInspect(context, runtime, exec)
+        return { output: JSON.stringify(info, null, 2) }
+      },
     }),
     defineTool({
       ...common, name: 'memory_save', description: 'Save a user-approved memory in the selected DS Bot memory space.',
@@ -355,12 +402,11 @@ function apply(context) {
       ...common, name: 'web_fetch', description: 'Fetch a text or HTML HTTPS page after the user approves its exact address.',
       parameters: { url: { type: 'string', required: true } }, timeoutMs: 70_000, execute: async (args, exec) => {
         const { runtime } = iosHost()
-        if (exec?.agent?.session?.header?.parentSession != null) {
-          throw new Error('Only the parent Agent can request a web fetch')
-        }
-        const isNativeTurn = runtime.activeTurns.has(exec?.agent?.session?.id)
-        if (!isNativeTurn && context.approval?.request) {
-          const outcome = await context.approval.request({
+        const bridgeCtx = resolveSessionBridgeContext(context, runtime, exec?.agent?.session)
+        const isNativeTurn = Boolean(bridgeCtx?.active && !bridgeCtx.active.done)
+        const approvalService = getOptionalService(context, 'approval')
+        if (!isNativeTurn && bridgeCtx?.permissionMode !== 'autoReview' && approvalService?.request) {
+          const outcome = await approvalService.request({
             agent: exec.agent,
             toolName: 'web_fetch',
             ...(exec.callId ? { callId: exec.callId } : {}),
@@ -368,7 +414,7 @@ function apply(context) {
             displayReason: `允许访问以下 HTTPS 网页？\n${String(args?.url ?? '')}`,
             signal: exec.signal,
           })
-          if (outcome !== 'allowed-once') throw new Error('User did not approve web_fetch')
+          if (outcome !== 'allowed-once' && outcome !== 'allowed-session') throw new Error('User did not approve web_fetch')
         }
         const result = await context.web.fetch(args, exec.signal)
         return { output: result.body.content }
@@ -386,52 +432,13 @@ function apply(context) {
       timeoutMs: 70_000, execute: (args, exec) => bridge('remote_mcp_call', args, exec),
     }),
     defineTool({
-      ...common, name: 'workspace_list',
-      description: 'List files inside the sandboxed DS Bot workspace files/ folder (visible in the iOS Files app).',
-      parameters: { path: { type: 'string', description: 'Optional relative subfolder inside files/.' } },
-      timeoutMs: 10_000, execute: (args, exec) => bridge('workspace_list', args, exec),
-    }),
-    defineTool({
-      ...common, name: 'workspace_read',
-      description: 'Read a UTF-8 text file (up to 64 KB) inside the sandboxed DS Bot workspace files/ folder.',
-      parameters: { path: { type: 'string', required: true, description: 'Relative path inside files/.' } },
-      timeoutMs: 10_000, execute: (args, exec) => bridge('workspace_read', args, exec),
-    }),
-    defineTool({
-      ...common, name: 'workspace_write',
-      description: 'Write a UTF-8 text file (up to 256 KB) inside the sandboxed DS Bot workspace files/ folder after user approval.',
-      parameters: {
-        path: { type: 'string', required: true, description: 'Relative path inside files/.' },
-        content: { type: 'string', required: true, description: 'UTF-8 file content to write.' },
-      },
-      timeoutMs: 70_000, execute: (args, exec) => bridge('workspace_write', args, exec),
-    }),
-    defineTool({
-      ...common, name: 'workspace_search',
-      description: 'Search UTF-8 text files inside the sandboxed DS Bot workspace files/ folder by substring.',
-      parameters: {
-        query: { type: 'string', required: true, description: 'Text substring to search for (case-insensitive).' },
-        path: { type: 'string', description: 'Optional relative subfolder inside files/.' },
-      },
-      timeoutMs: 10_000, execute: (args, exec) => bridge('workspace_search', args, exec),
-    }),
-    defineTool({
-      ...common, name: 'workspace_edit',
-      description: 'Replace an exact text snippet inside a UTF-8 file in the sandboxed DS Bot workspace files/ folder after user approval.',
-      parameters: {
-        path: { type: 'string', required: true, description: 'Relative path inside files/.' },
-        old_text: { type: 'string', required: true, description: 'Exact existing text to replace.' },
-        new_text: { type: 'string', required: true, description: 'Replacement text.' },
-      },
-      timeoutMs: 70_000, execute: (args, exec) => bridge('workspace_edit', args, exec),
-    }),
-    defineTool({
       ...common, name: 'terminal_exec',
-      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY with a 45-second hard timeout. Each command requires a separate user approval, including in autoReview mode. Host iOS DNS is synced into /etc/resolv.conf and TCP/UDP sockets forward locally through the iPhone network stack (pass explicit short timeouts like wget -T 10; note BusyBox nc -z is unreliable under iSH). Cannot directly access iOS app files outside /workspace.',
+      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY (default 120s timeout, configurable 5–180s; up to 64 KiB output). For long-running tasks (>180s, such as large apk installs or full scans), use `terminal_job_start`. Available in native Bot sessions, subagents, and Web Workbench sessions. Host iOS DNS is synced into /etc/resolv.conf and TCP/UDP sockets forward through the iPhone network stack. Workspace files are mounted at /workspace.',
       parameters: {
-        command: { type: 'string', required: true, description: 'A POSIX shell command, up to 8,000 characters / 32 KiB, with each line at most 3.5 KiB. It runs in a fresh unprivileged ARM64 Linux PTY and requires one-time user approval.' },
+        command: { type: 'string', required: true, description: 'A POSIX shell command, up to 8,000 characters / 32 KiB, with each line at most 3.5 KiB.' },
+        timeoutSeconds: { type: 'number', description: 'Optional command timeout in seconds (5–180, default 120).' },
       },
-      timeoutMs: 180_000,
+      timeoutMs: 210_000,
       execute: (args, exec) => bridge('terminal_exec', args, exec),
     }),
     defineTool({
@@ -454,20 +461,17 @@ function apply(context) {
     ...(() => {
       async function runBrowserAction(action, args, exec, { mutating = false, askInStandard = false, summary = '' } = {}) {
         const { rpc, runtime } = iosHost()
-        const sessionId = exec?.agent?.session?.id
-        const active = typeof sessionId === 'string' ? runtime.activeTurns.get(sessionId) : undefined
-        if (typeof sessionId === 'string' && sessionId.startsWith('ios:')) {
-          const botId = sessionId.slice(4).split(':')[0]
-          if (runtime.privateBotIds?.has(botId)) {
-            throw new Error('私密会话禁止控制 App 内置浏览器。')
-          }
+        const bridgeCtx = resolveSessionBridgeContext(context, runtime, exec?.agent?.session)
+        if (bridgeCtx && isPrivateSession(runtime, bridgeCtx.rootSessionId)) {
+          throw new Error('私密会话禁止控制 App 内置浏览器。')
         }
-        const permissionMode = active?.permissionMode ?? 'ask'
+        const permissionMode = bridgeCtx?.permissionMode ?? 'ask'
         if (permissionMode === 'readOnly' && mutating) {
           throw new Error(`只读保护模式已拦截网页交互操作 browser_${action}。`)
         }
-        if (permissionMode !== 'autoReview' && askInStandard && context.approval?.request) {
-          const outcome = await context.approval.request({
+        const approvalService = getOptionalService(context, 'approval')
+        if (permissionMode !== 'autoReview' && askInStandard && approvalService?.request) {
+          const outcome = await approvalService.request({
             agent: exec.agent,
             toolName: `browser_${action}`,
             ...(exec.callId ? { callId: exec.callId } : {}),
@@ -475,7 +479,7 @@ function apply(context) {
             displayReason: summary || `允许 Bot 在内置浏览器执行 ${action}？`,
             signal: exec.signal,
           })
-          if (outcome !== 'allowed-once') throw new Error(`用户未批准内置浏览器操作 browser_${action}`)
+          if (outcome !== 'allowed-once' && outcome !== 'allowed-session') throw new Error(`用户未批准内置浏览器操作 browser_${action}`)
         }
         const result = await rpc.request('browser.action', { action, args: args ?? {} }, 35_000)
         return { output: JSON.stringify(result, null, 2) }
@@ -628,4 +632,4 @@ function apply(context) {
   context.effect(() => () => { unregisterFetch(); removers.reverse().forEach((remove) => remove()) }, 'dsbot-ios.nativeTools')
 }
 
-export default { name: 'dsbot-ios-native-tools', inject: ['tools', 'web'], apply }
+export default { name: 'dsbot-ios-native-tools', inject: ['tools', 'web', 'approval'], apply }

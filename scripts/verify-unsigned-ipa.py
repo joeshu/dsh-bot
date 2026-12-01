@@ -67,22 +67,41 @@ def verify_pinned_python_framework(archive, prefix, names):
         name for name in names
         if name.startswith(dynload_prefix) and name.endswith(".so") and archive.getinfo(name).file_size > 0
     ]
-    # m1: 一个 .so 就放行等于没门禁——BeeWare 3.15-b3 设备片固定 68 个，少一个都不行。
-    require(len(dynload_so) >= 68,
-            f"Incomplete Python.framework rejected: only {len(dynload_so)} lib-dynload/*.so, expected 68 (BeeWare 3.15-b3)")
-    # D2: Every Python lib-dynload .so must carry an LC_CODE_SIGNATURE (0x1D) load command
-    # so iOS dlopen never fails with "missing code signature" (re-signed via build-unsigned-ipa.sh / resign-ios-ipa.sh).
-    unsigned_so = [name for name in dynload_so if not macho_has_code_signature(archive.read(name))]
-    require(not unsigned_so,
-            f"Unsigned Python lib-dynload .so rejected (missing code signature): {unsigned_so[0] if unsigned_so else ''} ({len(unsigned_so)} unsigned)")
+    require(not dynload_so,
+            f"Raw lib-dynload/*.so rejected (must use PEP 730 .fwork + top-level Frameworks/*.framework so sideloaders sign with same Team ID): {dynload_so[0] if dynload_so else ''}")
+    dynload_fwork = [
+        name for name in names
+        if name.startswith(dynload_prefix) and name.endswith(".fwork") and archive.getinfo(name).file_size > 0
+    ]
+    require(len(dynload_fwork) >= 68,
+            f"Incomplete Python.framework rejected: only {len(dynload_fwork)} lib-dynload/*.fwork, expected 68 (BeeWare 3.15-b3)")
+    app_prefix = py_root[:-len("Frameworks/Python.framework/")]
+    verified_fw_names = set()
+    for fwork_name in dynload_fwork:
+        rel_target = archive.read(fwork_name).decode("utf-8", errors="strict").strip()
+        require(rel_target.startswith("Frameworks/") and ".framework/" in rel_target,
+                f"Invalid PEP 730 .fwork target in {fwork_name}: {rel_target!r}")
+        fw_component = rel_target.split("/", 2)[1]
+        require(fw_component.endswith(".framework"),
+                f"Invalid PEP 730 framework directory in {fwork_name}: {rel_target!r}")
+        verified_fw_names.add(fw_component.removesuffix(".framework"))
+        fw_binary_entry = app_prefix + rel_target
+        require(fw_binary_entry in names and archive.getinfo(fw_binary_entry).file_size > 0,
+                f"Missing PEP 730 framework binary {fw_binary_entry} referenced by {fwork_name}")
+        fw_dir_entry = fw_binary_entry.rsplit("/", 1)[0] + "/"
+        require(fw_dir_entry + "Info.plist" in names,
+                f"Missing Info.plist in PEP 730 framework {fw_dir_entry}")
+        require(not macho_has_code_signature(archive.read(fw_binary_entry)),
+                f"PEP 730 framework binary still carries ad-hoc/stale code signature: {fw_binary_entry}")
     return {
         "bundleId": bundle_id,
         "shortVersion": short_ver,
         "version": bundle_ver,
         "pinnedTag": PINNED_BEEWARE_PYTHON_TAG,
         "stdlibEncodingsVerified": True,
-        "dynloadModuleCount": len(dynload_so),
-        "dynloadSignedVerified": True,
+        "dynloadModuleCount": len(dynload_fwork),
+        "dynloadPep730FrameworksVerified": True,
+        "dynloadFrameworkNames": sorted(verified_fw_names),
     }
 
 
@@ -596,6 +615,7 @@ def verify_runtime(archive, prefix, names):
     allowed_frameworks = {"NodeMobile", *guest_framework_names}
     if pinned_python_framework is not None:
         allowed_frameworks.add("Python")
+        allowed_frameworks.update(pinned_python_framework.get("dynloadFrameworkNames", []))
         manifest = {**manifest, "pythonFramework": pinned_python_framework}
     require(bool(framework_entries), "The IPA is missing the required NodeMobile.framework")
     for name in framework_entries:

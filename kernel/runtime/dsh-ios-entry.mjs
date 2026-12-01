@@ -10,7 +10,7 @@ import { auditStartupEntries, initProfile, loadLayeredEnv, loadProfileDirectory,
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { runV4Profile } from './v4-profile-boot.mjs'
 import { wireV4LLMHooks, startAutomationSchedulerLoop } from './v4-llm-hooks.mjs'
-import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, settlePluginRevision } from './ios-plugin-manager.mjs'
+import { cleanupPendingPluginRemovals, createIOSPluginManager, ensurePurgeSafeIOSCompatibility, sanitizePurgeSafePromptPollution, settlePluginRevision } from './ios-plugin-manager.mjs'
 import { enableBuiltins, readBuiltinsState, setBuiltinUserDisabled } from './ios-host-package/builtins.mjs'
 import { PINS as BUILTIN_PINS } from './ios-host-package/pins.mjs'
 import { buildSelfCheckDiagnostics } from './selfcheck-evaluators.mjs'
@@ -21,6 +21,7 @@ import {
   mountIOSPythonTool,
 } from '@dsbot/dsh-ios-host/ios-python-tool'
 import { mountIOSPythonJobTool } from '@dsbot/dsh-ios-host/ios-python-jobs'
+import { mountIOSTerminalJobTool } from '@dsbot/dsh-ios-host/ios-terminal-jobs'
 import { mountIOSScheduleTools, iosSchedulePublicTask, iosScheduleTaskVisible } from '@dsbot/dsh-ios-host/ios-schedule-tools'
 import { isIOSPrivateSessionId } from '@dsbot/dsh-ios-host/private-session-access'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
@@ -79,6 +80,8 @@ if (!workerData?.supervised) process.chdir(WORKSPACE)
 mkdirSync(WORKSPACE_FILES, { recursive: true })
 try { WORKSPACE_FILES = realpathSync(WORKSPACE_FILES) } catch {}
 process.env.DSH_AGENTS_HOME = WORKSPACE_FILES
+process.env.DS_BOT_WORKSPACE = WORKSPACE_FILES
+process.env.REDTEAM_MAX_AGENTS = '3'
 const WORKSPACE_ROOT_MARKER = join(WORKSPACE_FILES, '.dsbot-ios-workspace-root')
 if (!existsSync(WORKSPACE_ROOT_MARKER)) {
   try { writeFileSync(WORKSPACE_ROOT_MARKER, '', { flag: 'wx' }) } catch (error) {
@@ -86,43 +89,61 @@ if (!existsSync(WORKSPACE_ROOT_MARKER)) {
   }
 }
 
-function syncLegacySkillsToWorkspaceFiles() {
-  if (!WORKSPACE || !WORKSPACE_FILES) return
-  const legacySkillsDir = join(WORKSPACE, 'skills')
-  const sandboxSkillsDir = join(WORKSPACE_FILES, 'skills')
-  if (!existsSync(legacySkillsDir)) return
-  try {
-    const entries = readdirSync(legacySkillsDir, { withFileTypes: true })
-    for (const entry of entries) {
-      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
-      if (entry.isDirectory()) {
-        const srcSkill = join(legacySkillsDir, entry.name, 'SKILL.md')
-        const dstDir = join(sandboxSkillsDir, entry.name)
-        const dstSkill = join(dstDir, 'SKILL.md')
-        if (existsSync(srcSkill) && !existsSync(dstSkill)) {
-          mkdirSync(dstDir, { recursive: true })
-          copyFileSync(srcSkill, dstSkill)
-        }
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        const folder = entry.name.replace(/\.md$/i, '')
-        const srcFile = join(legacySkillsDir, entry.name)
-        const dstDir = join(sandboxSkillsDir, folder)
-        const dstSkill = join(dstDir, 'SKILL.md')
-        if (!existsSync(dstSkill)) {
-          mkdirSync(dstDir, { recursive: true })
-          copyFileSync(srcFile, dstSkill)
-        }
-      }
-    }
-  } catch {}
-}
-syncLegacySkillsToWorkspaceFiles()
-
 const PROFILE = 'dsbot-ios'
 const PROFILE_BUNDLE = '@dsbot/dsh-ios-profile'
 const INSTALL_ANCHOR = fileURLToPath(new URL('./package.json', import.meta.url))
 const INSTALL_DIR = fileURLToPath(new URL('./', import.meta.url))
 const PROFILE_DIR = resolveProfileDir(PROFILE, WORKSPACE)
+
+function syncSkillSourceDir(sourceDir, sandboxSkillsDir) {
+  if (!sourceDir || !existsSync(sourceDir)) return 0
+  let synced = 0
+  try {
+    const entries = readdirSync(sourceDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        const srcSkill = join(sourceDir, entry.name, 'SKILL.md')
+        const dstDir = join(sandboxSkillsDir, entry.name)
+        const dstSkill = join(dstDir, 'SKILL.md')
+        if (existsSync(srcSkill)) {
+          const shouldCopy = !existsSync(dstSkill)
+            || statSync(srcSkill).mtimeMs > statSync(dstSkill).mtimeMs
+          if (shouldCopy) {
+            mkdirSync(dstDir, { recursive: true })
+            copyFileSync(srcSkill, dstSkill)
+            synced += 1
+          }
+        }
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        const folder = entry.name.replace(/\.md$/i, '')
+        if (!folder || folder.toLowerCase() === 'readme') continue
+        const srcFile = join(sourceDir, entry.name)
+        const dstDir = join(sandboxSkillsDir, folder)
+        const dstSkill = join(dstDir, 'SKILL.md')
+        const shouldCopy = !existsSync(dstSkill)
+          || statSync(srcFile).mtimeMs > statSync(dstSkill).mtimeMs
+        if (shouldCopy) {
+          mkdirSync(dstDir, { recursive: true })
+          copyFileSync(srcFile, dstSkill)
+          synced += 1
+        }
+      }
+    }
+  } catch {}
+  return synced
+}
+
+function syncLegacySkillsToWorkspaceFiles() {
+  if (!WORKSPACE || !WORKSPACE_FILES) return 0
+  const sandboxSkillsDir = join(WORKSPACE_FILES, 'skills')
+  let total = 0
+  total += syncSkillSourceDir(join(WORKSPACE, 'skills'), sandboxSkillsDir)
+  total += syncSkillSourceDir(join(PROFILE_DIR, 'node_modules', 'dsh-purge-safe', 'skills', 'redteam'), sandboxSkillsDir)
+  total += syncSkillSourceDir(join(WORKSPACE, 'redteam', 'skills'), sandboxSkillsDir)
+  return total
+}
+syncLegacySkillsToWorkspaceFiles()
 
 function workerWire() {
   const transport = new EventEmitter()
@@ -861,7 +882,10 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
     })
     if (agentPreset !== 'minimal') {
       if (agentPreset !== 'ptc-python') mountIOSPythonTool(agentCtx)
-      if (agentPreset === 'standard' || agentPreset === 'cordis' || agentPreset === 'redteam') mountIOSPythonJobTool(agentCtx)
+      if (agentPreset === 'standard' || agentPreset === 'cordis' || agentPreset === 'redteam') {
+        mountIOSPythonJobTool(agentCtx)
+        mountIOSTerminalJobTool(agentCtx)
+      }
       mountIOSScheduleTools(agentCtx)
     }
     await ctx.agentPresets.mount(agentCtx, agentPreset)
@@ -1530,15 +1554,23 @@ async function boot() {
       }
       wsController.__dsbotDefaultWorkspacePatched = true
     }
-    if (wsRegistry && typeof wsRegistry.list === 'function' && wsRegistry.list().length === 0) {
-      if (typeof wsRegistry.initializeDefault === 'function') {
-        await wsRegistry.initializeDefault(async () => WORKSPACE_FILES)
+    if (wsRegistry && typeof wsRegistry.list === 'function') {
+      const canonicalFilesRoot = (() => { try { return realpathSync(WORKSPACE_FILES) } catch { return WORKSPACE_FILES } })()
+      const hasFilesWs = wsRegistry.list().some((ws) => {
+        const p = String(ws?.path ?? '')
+        if (!p) return false
+        try { return realpathSync(p) === canonicalFilesRoot } catch { return p === WORKSPACE_FILES }
+      })
+      if (!hasFilesWs) {
+        let resolved = null
+        if (typeof wsRegistry.resolveByPath === 'function') {
+          try { resolved = await wsRegistry.resolveByPath(WORKSPACE_FILES) } catch {}
+        }
+        if (!resolved && typeof wsRegistry.create === 'function') {
+          try { await wsRegistry.create(WORKSPACE_FILES) } catch {}
+        }
       }
-      // initializeDefault() intentionally no-ops when native Bot sessions already exist in SQLite;
-      // explicitly register WORKSPACE_FILES so the Web UI always has a ready default workspace.
-      if (wsRegistry.list().length === 0 && typeof wsRegistry.create === 'function') {
-        await wsRegistry.create(WORKSPACE_FILES)
-      }
+      await migrateStaleIOSWorkspaces().catch(() => {})
     }
     // Anchor unscoped Web session creation (`session/create` without workspaceId/cwd) inside WORKSPACE_FILES
     // and report desktop native file openers as unavailable on iOS.
@@ -1751,6 +1783,7 @@ async function boot() {
       }
       if (!isPrivateBotOrThread(botIdFromSession(sid)) && ['standard', 'cordis', 'redteam'].includes(presetId)) {
         try { mountIOSPythonJobTool(agentCtx) } catch {}
+        try { mountIOSTerminalJobTool(agentCtx) } catch {}
       }
       try { mountIOSScheduleTools(agentCtx) } catch {}
     }
@@ -2245,28 +2278,44 @@ async function hydratePresetForSession(agentPreset) {
 // current WORKSPACE_FILES workspace. Stage B only: it touches workspaces
 // whose directories no longer exist, so no live session can depend on it.
 async function migrateStaleIOSWorkspaces() {
-  const IOS_CONTAINER_WS_RE = /^(\/private)?\/var\/mobile\/Containers\/Data\/Application\/[^/]+\/Documents\/dsh-home\/files(\/.*)?$/
   const wsRegistry = ctx?.get?.('workspaceRegistry')
   if (!wsRegistry || typeof wsRegistry.list !== 'function') return 0
+  const canonicalFilesRoot = (() => { try { return realpathSync(WORKSPACE_FILES) } catch { return resolve(WORKSPACE_FILES) } })()
+  const isInsideSandbox = (candidatePath) => {
+    if (!candidatePath) return false
+    const canonical = (() => { try { return realpathSync(candidatePath) } catch { return resolve(candidatePath) } })()
+    const rel = relative(canonicalFilesRoot, canonical)
+    return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+  }
   const staleWorkspaces = []
+  let currentWs = null
   for (const ws of wsRegistry.list()) {
     const wsPath = String(ws?.path ?? '')
-    if (!wsPath || wsPath === WORKSPACE_FILES) continue
+    if (!wsPath) continue
     let isMissing = false
     try {
       if (typeof ws.status === 'function') {
         isMissing = (await ws.status()) === 'missing-dir'
       }
     } catch {}
-    if (IOS_CONTAINER_WS_RE.test(wsPath) && (isMissing || !existsSync(wsPath))) {
+    const canonical = (() => { try { return realpathSync(wsPath) } catch { return resolve(wsPath) } })()
+    if (canonical === canonicalFilesRoot) {
+      currentWs = ws
+      continue
+    }
+    if (!isInsideSandbox(wsPath) || isMissing || !existsSync(wsPath)) {
       staleWorkspaces.push(ws)
     }
   }
-  if (staleWorkspaces.length === 0 || typeof wsRegistry.create !== 'function') return 0
-  let currentWs = wsRegistry.list().find((ws) => ws.path === WORKSPACE_FILES)
-  if (!currentWs) {
-    const created = await wsRegistry.create(WORKSPACE_FILES)
-    currentWs = created?.workspace ?? created
+  if (staleWorkspaces.length === 0) return 0
+  if (!currentWs && typeof wsRegistry.resolveByPath === 'function') {
+    try { currentWs = await wsRegistry.resolveByPath(WORKSPACE_FILES) } catch {}
+  }
+  if (!currentWs && typeof wsRegistry.create === 'function') {
+    try {
+      const created = await wsRegistry.create(WORKSPACE_FILES)
+      currentWs = created?.workspace ?? created
+    } catch {}
   }
   if (!currentWs) return 0
   for (const stale of staleWorkspaces) {
@@ -2281,7 +2330,7 @@ async function migrateStaleIOSWorkspaces() {
       await wsRegistry.delete(staleId).catch(() => {})
     }
   }
-  ctx?.logger?.info?.(`Migrated ${staleWorkspaces.length} stale iOS container workspace(s) to ${WORKSPACE_FILES}`)
+  ctx?.logger?.info?.(`Migrated ${staleWorkspaces.length} stale/out-of-sandbox iOS workspace(s) to ${WORKSPACE_FILES}`)
   return staleWorkspaces.length
 }
 
@@ -2289,6 +2338,8 @@ async function migrateStaleIOSWorkspaces() {
 // signalled so Swift gets a usable runtime first. Every step is guarded:
 // a maintenance failure is logged, never fatal to the ready runtime.
 async function runPostReadyMaintenance({ profile, safeMode }) {
+  try { await sanitizePurgeSafePromptPollution(WORKSPACE) } catch {}
+  try { syncLegacySkillsToWorkspaceFiles() } catch {}
   if (!safeMode) {
     try { await settlePluginRevision(PROFILE_DIR, false) } catch (error) {
       ctx?.logger?.warn?.(`Post-ready plugin revision settle skipped: ${String(error)}`)
@@ -4127,6 +4178,7 @@ async function performSetRedteamToolsMounted(enabled) {
     }
   }
   if (redteamToolsFork && !redteamMountError) {
+    try { syncLegacySkillsToWorkspaceFiles() } catch {}
     await ensureRedteamPresetRegistered()
   }
   return redteamStatus()
@@ -4196,13 +4248,49 @@ rpc.handle('redteam.setWebPermissions', async ({ read, write, sensitive } = {}) 
 })
 
 const liveConfig = {
-  subagentMaxDepth: 1,
-  subagentMaxActive: 1,
+  subagentMaxDepth: 2,
+  subagentMaxActive: 3,
   subagentModelSelection: false,
   webSearchCount: 5,
   webSearchSendOriginalQuestion: false,
 }
 runtime.liveConfig = liveConfig
+
+rpc.handle('imagegen.syncConfig', async (params = {}) => {
+  const provider = typeof params.defaultProvider === 'string' ? params.defaultProvider.trim() : ''
+  const models = params.models && typeof params.models === 'object' ? params.models : {}
+  const baseURLs = params.baseURLs && typeof params.baseURLs === 'object' ? params.baseURLs : {}
+  const updatedRef = typeof params.updatedCredentialRef === 'string' ? params.updatedCredentialRef.trim() : ''
+  try {
+    const configPath = join(PROFILE_DIR, 'ios-plugin-configs.json')
+    let allConfigs = {}
+    if (existsSync(configPath)) {
+      try { allConfigs = JSON.parse(readFileSync(configPath, 'utf8')) || {} } catch {}
+    }
+    const prev = allConfigs['dsh-image-gen'] && typeof allConfigs['dsh-image-gen'] === 'object'
+      ? allConfigs['dsh-image-gen']
+      : {}
+    const next = {
+      ...prev,
+      ...(provider ? { provider } : {}),
+      ...(models.google ? { googleModel: String(models.google) } : {}),
+      ...(models.openai ? { openaiModel: String(models.openai) } : {}),
+      ...(models['openai-compat'] ? { openaiCompatModel: String(models['openai-compat']) } : {}),
+      ...(baseURLs['openai-compat'] ? { openaiCompatBaseUrl: String(baseURLs['openai-compat']) } : {}),
+      ...(baseURLs.google ? { googleBaseUrl: String(baseURLs.google) } : {}),
+      ...(baseURLs.openai ? { openaiBaseUrl: String(baseURLs.openai) } : {}),
+    }
+    allConfigs['dsh-image-gen'] = next
+    mkdirSync(PROFILE_DIR, { recursive: true })
+    writeFileSync(configPath, `${JSON.stringify(allConfigs, null, 2)}\n`, { mode: 0o600 })
+    if (updatedRef && typeof ctx?.emit === 'function') {
+      try { ctx.emit('credentials/reference-updated', updatedRef) } catch {}
+    }
+    return { ok: true, provider: next.provider ?? provider }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
 
 rpc.handle('runtime.config.get', async () => ({ ...liveConfig }))
 
@@ -4223,6 +4311,7 @@ rpc.handle('runtime.config.update', async (params = {}) => {
   integerSetting('webSearchCount', 1, 20)
   booleanSetting('subagentModelSelection')
   booleanSetting('webSearchSendOriginalQuestion')
+  process.env.REDTEAM_MAX_AGENTS = String(next.subagentMaxActive)
 
   const previous = { ...liveConfig }
   const updated = []

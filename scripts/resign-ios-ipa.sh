@@ -46,12 +46,11 @@ print(team)
 PY
 )"
 cp "$2" "$APP/embedded.mobileprovision"
-codesign --force --sign "$3" "$APP/Frameworks/NodeMobile.framework"
-# F2: Python.framework 里的 68 个 lib-dynload .so 也要逐个签名；iOS 要求
-# 每个 dlopen 的二进制自带签名，否则重签后的包 import _json/_socket/_ssl
-# 会失败（S01 的纯 Python 探针测不出来）。
-find "$APP/Frameworks/Python.framework" -type f -name '*.so' -exec /usr/bin/codesign --force --sign "$3" {} +
-find "$APP/Frameworks/Python.framework" -type f -name '*.so' -exec /usr/bin/codesign --verify --strict {} +
+for fw in "$APP"/Frameworks/*.framework; do
+  if [[ -d "$fw" ]]; then
+    codesign --force --sign "$3" "$fw"
+  fi
+done
 codesign --force --sign "$3" --entitlements "$TMP/entitlements.plist" "$APP"
 codesign --verify --deep --strict "$APP"
 codesign -d --verbose=4 "$APP" 2>&1 | grep -Fx "TeamIdentifier=$TEAM"

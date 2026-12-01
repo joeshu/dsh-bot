@@ -48,8 +48,11 @@ public actor ARM64GuestPTYCommandRunner {
         case timeout
     }
 
+    public static let maxAllowedTimeoutSeconds: UInt64 = 180
+    public static let maxBackgroundTimeoutSeconds: UInt64 = 600
+
     private let runtime: any LinuxPTYRuntime
-    private let maxOutputBytes = 32 * 1024
+    private let maxOutputBytes = 64 * 1024
     private var activeOwners: [TurnKey: Set<ARM64GuestPTYOwner>] = [:]
     private var cancelledTurns: Set<TurnKey> = []
 
@@ -61,9 +64,11 @@ public actor ARM64GuestPTYCommandRunner {
         command rawCommand: String,
         sessionID: String,
         turnID: String,
-        timeoutSeconds: UInt64 = 45
+        timeoutSeconds: UInt64 = 120,
+        allowBackgroundTimeout: Bool = false
     ) async throws -> ARM64GuestPTYCommandResult {
-        let effectiveTimeoutSeconds = min(max(1, timeoutSeconds), 45)
+        let cap: UInt64 = allowBackgroundTimeout ? Self.maxBackgroundTimeoutSeconds : Self.maxAllowedTimeoutSeconds
+        let effectiveTimeoutSeconds = min(max(5, timeoutSeconds), cap)
         let command = try ARM64GuestPTYCommandPolicy.validate(rawCommand)
         guard !sessionID.isEmpty, !turnID.isEmpty else {
             throw ARM64GuestPTYProtocolError.invalidOwner
@@ -80,7 +85,8 @@ public actor ARM64GuestPTYCommandRunner {
         }
 
         guard !cancelledTurns.contains(key) else { throw CancellationError() }
-        let stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: 120)
+        let ptyOpenTimeout = max(120, effectiveTimeoutSeconds + 15)
+        let stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: ptyOpenTimeout)
         guard !cancelledTurns.contains(key) else {
             await runtime.closePTY(owner: owner)
             throw CancellationError()

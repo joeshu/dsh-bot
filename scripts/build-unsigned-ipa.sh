@@ -98,13 +98,12 @@ IPA="DS-Bot-iOS-Standalone-v${VERSION}-unsigned.ipa"
 mkdir -p "$BUILD/Payload" "$BUILD/candidate"
 cp -pR "${apps[0]}" "$BUILD/Payload/"
 STAGED_APP="$BUILD/Payload/$(basename "${apps[0]}")"
-# D1: Sign the 68 BeeWare Python lib-dynload .so extension modules so iOS dlopen
-# never fails with "missing code signature" (main app & NodeMobile stay unsigned
-# for sideloading tools; if DSBOT_RESIGN_PROFILE + DSBOT_RESIGN_IDENTITY are set,
-# scripts/resign-ios-ipa.sh is also invoked below to re-sign the full IPA).
+# PEP 730: Ensure all BeeWare Python lib-dynload extensions are packaged as
+# top-level Frameworks/pyext_*.framework bundles with .fwork redirects (no raw
+# ad-hoc signed .so inside Python.framework) so every iOS sideloader signs them
+# with the exact same Team ID as the main app.
 if [[ -d "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" ]]; then
-  find "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" -type f -name '*.so'     -exec /usr/bin/codesign --force --sign - --timestamp=none {} +
-  find "$STAGED_APP/Frameworks/Python.framework/lib/python3.15/lib-dynload" -type f -name '*.so'     -exec /usr/bin/codesign --verify --strict {} +
+  python3 "$ROOT/scripts/package-python-ios-frameworks.py" "$STAGED_APP" --platform iPhoneOS --min-os 16.0
 fi
 (cd "$BUILD" && /usr/bin/zip -qry -9 "candidate/$IPA" Payload)
 python3 "$ROOT/scripts/verify-unsigned-ipa.py" "$BUILD/candidate/$IPA" \

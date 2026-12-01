@@ -409,6 +409,27 @@ public final class ImageGenStore: ObservableObject {
             _ = try keychain.setSecret(account: account, value: trimmed)
             hasStoredKey[provider] = true
         }
+        let ref = account.hasPrefix("imagegen:") ? String(account.dropFirst("imagegen:".count)) : account
+        Task { await syncConfigToKernel(updatedCredentialRef: ref) }
+    }
+
+    public func syncConfigToKernel(updatedCredentialRef: String? = nil) async {
+        guard let rpc = LocalAgentHost.shared.rpc() else { return }
+        var models: [String: String] = [:]
+        var baseURLs: [String: String] = [:]
+        for (prov, cfg) in configs {
+            if !cfg.model.isEmpty { models[prov.rawValue] = cfg.model }
+            if !cfg.baseURL.isEmpty { baseURLs[prov.rawValue] = cfg.baseURL }
+        }
+        var params: [String: Any] = [
+            "defaultProvider": defaultProvider.rawValue,
+            "models": models,
+            "baseURLs": baseURLs,
+        ]
+        if let updatedCredentialRef, !updatedCredentialRef.isEmpty {
+            params["updatedCredentialRef"] = updatedCredentialRef
+        }
+        _ = try? await rpc.request("imagegen.syncConfig", params: params, timeoutSeconds: 5)
     }
 
     // MARK: - Plugin HTTP Routes (`/plugins/dsh-image-gen/<path>`)
@@ -592,5 +613,6 @@ public final class ImageGenStore: ObservableObject {
         if let data = try? JSONEncoder().encode(env) {
             defaults.set(data, forKey: configKey)
         }
+        Task { await syncConfigToKernel() }
     }
 }

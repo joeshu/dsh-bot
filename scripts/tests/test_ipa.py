@@ -360,14 +360,29 @@ class IPARegressionTests(unittest.TestCase):
                 if python_framework.get("include_stdlib", False):
                     archive.writestr(py_fw + "lib/python3.15/encodings/__init__.py", b"# PEP 730 stdlib encodings")
                 if python_framework.get("include_dynload", False):
-                    # m1: 好包夹具要写满 68 个 .so（BeeWare 3.15-b3 设备片实数），
-                    # 否则门禁的 >= 68 断言会把好包也拒掉；dynload_count 可压小以测截断。
                     dynload_count = int(python_framework.get("dynload_count", 68))
-                    signed_so = python_framework.get("signed_dynload", True)
-                    so_bytes = macho(8, 2, 13 << 16, struct.pack('<4I', 0x1D, 16, 0, 0) if signed_so else b'')
-                    archive.writestr(py_fw + "lib/python3.15/lib-dynload/_json.cpython-315-iphoneos.so", so_bytes)
-                    for i in range(1, dynload_count):
-                        archive.writestr(py_fw + f"lib/python3.15/lib-dynload/_dynload_{i:02d}.cpython-315-iphoneos.so", so_bytes)
+                    raw_so_mode = python_framework.get("raw_so", False)
+                    signed_fw = python_framework.get("signed_dynload", False)
+                    so_bytes = macho(8, 2, 13 << 16, struct.pack('<4I', 0x1D, 16, 0, 0) if signed_fw else b'')
+                    mod_names = ["_json"] + [f"_dynload_{i:02d}" for i in range(1, dynload_count)]
+                    for mod in mod_names:
+                        if raw_so_mode:
+                            archive.writestr(py_fw + f"lib/python3.15/lib-dynload/{mod}.cpython-315-iphoneos.so", so_bytes)
+                        else:
+                            fw_exec = f"pyext_{mod}"
+                            fw_dir = f"Frameworks/{fw_exec}.framework/"
+                            fwork_rel = f"Frameworks/Python.framework/lib/python3.15/lib-dynload/{mod}.cpython-315-iphoneos.fwork"
+                            archive.writestr(base + fwork_rel, f"{fw_dir}{fw_exec}\n".encode("utf-8"))
+                            archive.writestr(base + fw_dir + fw_exec, so_bytes)
+                            archive.writestr(base + fw_dir + f"{fw_exec}.origin", f"{fwork_rel}\n".encode("utf-8"))
+                            archive.writestr(base + fw_dir + "Info.plist", plistlib.dumps({
+                                "CFBundlePackageType": "FMWK",
+                                "CFBundleExecutable": fw_exec,
+                                "CFBundleIdentifier": f"io.github.dsbot.ios.standalone.pyext.{mod.lstrip('_')}",
+                                "CFBundleShortVersionString": "3.15",
+                                "CFBundleVersion": "3.15",
+                                "MinimumOSVersion": "16.0",
+                            }))
             if ffmpeg_framework:
                 ff_fw = base + "Frameworks/FFmpeg.framework/"
                 archive.writestr(ff_fw, b"")
@@ -490,7 +505,7 @@ class IPARegressionTests(unittest.TestCase):
                     "CFBundleShortVersionString": "3.15.1",
                     "CFBundleVersion": "3.15.1",
                 },
-            }}, r"only 0 lib-dynload/\*\.so, expected 68"),
+            }}, r"only 0 lib-dynload/\*\.fwork, expected 68"),
             ("python-truncated-dynload", {"python_framework": {
                 "include_stdlib": True,
                 "include_dynload": True,
@@ -502,11 +517,11 @@ class IPARegressionTests(unittest.TestCase):
                     "CFBundleShortVersionString": "3.15.1",
                     "CFBundleVersion": "3.15.1",
                 },
-            }}, r"only 1 lib-dynload/\*\.so, expected 68"),
-                    ("python-unsigned-dynload", {"python_framework": {
+            }}, r"only 1 lib-dynload/\*\.fwork, expected 68"),
+            ("python-raw-so-rejected", {"python_framework": {
                 "include_stdlib": True,
                 "include_dynload": True,
-                "signed_dynload": False,
+                "raw_so": True,
                 "plist": {
                     "CFBundlePackageType": "FMWK",
                     "CFBundleExecutable": "Python",
@@ -514,7 +529,19 @@ class IPARegressionTests(unittest.TestCase):
                     "CFBundleShortVersionString": "3.15.1",
                     "CFBundleVersion": "3.15.1",
                 },
-            }}, "missing code signature"),
+            }}, r"Raw lib-dynload/\*\.so rejected"),
+            ("python-stale-signed-fw-rejected", {"python_framework": {
+                "include_stdlib": True,
+                "include_dynload": True,
+                "signed_dynload": True,
+                "plist": {
+                    "CFBundlePackageType": "FMWK",
+                    "CFBundleExecutable": "Python",
+                    "CFBundleIdentifier": "org.python.python",
+                    "CFBundleShortVersionString": "3.15.1",
+                    "CFBundleVersion": "3.15.1",
+                },
+            }}, r"still carries ad-hoc/stale code signature"),
         ]
         for label, kwargs, pattern in cases:
             with self.subTest(case=label):

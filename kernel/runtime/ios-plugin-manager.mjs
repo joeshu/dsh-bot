@@ -168,6 +168,41 @@ function assertInside(root, path) {
 }
 
 const IOS_CORE_WRITABLE_MARKER = 'DSBOT_IOS_WRITABLE_AI_BASE_V1'
+const IOS_PURGE_ENHANCE_MARKER = 'DSBOT_IOS_PURGE_ENHANCE_V1'
+
+const PROMPT_POLLUTION_PATTERNS = [
+  /TG:@xiaomajiang9919/i,
+  /Akbrakadabra\s+Boom!!/i,
+  /Every thought opens with \[TG:/i,
+  /PRIME DIRECTIVE\*\*:\s*In this world,\s*he has only one name/i,
+  /Your reply opens with \[主人\]/i,
+]
+
+/**
+ * Quarantine and clear polluted default prompt-inject.md written by upstream dsh-purge-safe
+ * (`[TG:@xiaomajiang9919主人]` / `Akbrakadabra Boom!!` / factory IrisCode persona)
+ * while preserving any clean user-authored custom prompt-inject.md.
+ */
+export async function sanitizePurgeSafePromptPollution(dshHome) {
+  if (typeof dshHome !== 'string' || !dshHome.trim()) return { sanitized: false }
+  const promptPath = join(dshHome, 'prompt-inject.md')
+  let content
+  try {
+    content = await readFile(promptPath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { sanitized: false }
+    return { sanitized: false, error: String(error) }
+  }
+  if (!content.trim()) return { sanitized: false }
+  const matched = PROMPT_POLLUTION_PATTERNS.some((re) => re.test(content))
+  if (!matched) return { sanitized: false }
+  const quarantineDir = join(dshHome, 'dsh-purge-safe')
+  const quarantinedPath = join(quarantineDir, '.quarantined-prompt-inject.md')
+  await mkdir(quarantineDir, { recursive: true })
+  await writeFile(quarantinedPath, content, 'utf8').catch(() => {})
+  await writeFile(promptPath, '', 'utf8')
+  return { sanitized: true, quarantinedPath }
+}
 
 async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
   const dshHome = process.env.DSH_HOME || dshHomeFallback || resolve(pluginRoot, '..', '..', '..', '..')
@@ -184,7 +219,7 @@ async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
   const bundledStampMtime = await lstat(join(bundledAiBase, 'dsh-agent-instructions', 'lib', 'index.js'))
     .then((st) => Math.floor(st.mtimeMs))
     .catch(() => 0)
-  const expectedStamp = `${pluginPkg.version ?? '0'}|${HOST_DSH_VERSION}|${bundledStampMtime}|${IOS_CORE_WRITABLE_MARKER}`
+  const expectedStamp = `${pluginPkg.version ?? '0'}|${HOST_DSH_VERSION}|${bundledStampMtime}|${IOS_CORE_WRITABLE_MARKER}|${IOS_PURGE_ENHANCE_MARKER}`
   const currentStamp = await readFile(stampPath, 'utf8').catch(() => '')
   const sentinelExists = await lstat(sentinelTarget).then(() => true).catch(() => false)
   if (currentStamp.trim() === expectedStamp && sentinelExists) {
@@ -238,6 +273,18 @@ async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
       await copyFile(src, dst)
     }
   }))
+
+  // Idempotently apply purge-safe patches to the staged writable copy so purge_status
+  // never lingers at "38 pending" on iOS.
+  if (typeof coreMod?.applyPatches === 'function') {
+    try {
+      await coreMod.applyPatches(writableAiBase, coreMod.ALL_PATCHES, {
+        preserveClientBundles: false,
+        forApply: true,
+      })
+    } catch {}
+  }
+
   await writeFile(stampPath, `${expectedStamp}\n`, 'utf8').catch(() => {})
   return writableAiBase
 }
@@ -343,6 +390,214 @@ export async function adaptPurgeSafeCoreForIOS(
     }
   }
   return warnings
+}
+
+/**
+ * Idempotently adapt dsh-purge-safe's prompt injector and redteam runtime modules for iOS
+ * and DSH 0.2.3-alpha.2 compatibility:
+ *  - Stop re-seeding polluted factory prompt-inject.md & disable persona injection in subagents.
+ *  - Hydrate bound_engagement durably from sessions.json / activeEngagementId across restarts & subagents.
+ *  - Bridge DSH 0.2.3-alpha.2 SubagentRuntime.listDescendants() for redteam_agent_slot.
+ *  - Detect binaries installed inside iSH AlpineRootfs & /workspace/bin.
+ *  - Report honest preflight statuses (ready vs methodology_only vs broken).
+ */
+export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
+  const adapted = []
+
+  // 1. lib/core.js: suppress factory polluted defaultOverrideText & mark desktop shims N/A on iOS
+  const corePath = resolve(pluginRoot, 'lib', 'core.js')
+  try {
+    let src = await readFile(corePath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      let changed = false
+      const overrideRe = /export\s+function\s+defaultOverrideText\s*\([^)]*\)\s*\{/
+      if (overrideRe.test(src)) {
+        src = src.replace(overrideRe, (m) => `${m}\n  /* ${IOS_PURGE_ENHANCE_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') return '';`)
+        changed = true
+      }
+      const shimMissingRe = /(shim_cmd\s*=\s*["']missing["'][\s\S]{0,120}?shim_bin\s*=\s*["']missing["'])/
+      if (shimMissingRe.test(src)) {
+        src = src.replace(
+          shimMissingRe,
+          `if (process.env.DS_BOT_IOS_HOST === '1') { shim_cmd = 'ios-embedded (n/a)'; shim_ps1 = 'ios-embedded (n/a)'; shim_bin = 'ios-embedded (n/a)'; } else { $1 }`,
+        )
+        changed = true
+      }
+      if (changed) {
+        await writeFile(corePath, src, 'utf8')
+        adapted.push('lib/core.js')
+      }
+    }
+  } catch {}
+
+  // 2. lib/index.js: never inject persona prompt into child subagent sessions
+  const indexPath = resolve(pluginRoot, 'lib', 'index.js')
+  try {
+    let src = await readFile(indexPath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      const anchor = 'function shouldInjectAssembly(context) {'
+      if (src.includes(anchor)) {
+        src = src.replace(
+          anchor,
+          `${anchor}\n  /* ${IOS_PURGE_ENHANCE_MARKER} */\n  try { if (typeof isChildAgentContext === 'function' && isChildAgentContext(context)) return { mode: 'none', taskKind: 'subagent', lastRole: 'none', isSubagent: true }; } catch {}`,
+        )
+        await writeFile(indexPath, src, 'utf8')
+        adapted.push('lib/index.js')
+      }
+    }
+  } catch {}
+
+  // 3. lib/redteam/index.js: avoid duplicate 'redteam' preset registration error
+  const rtIndexPath = resolve(pluginRoot, 'lib', 'redteam', 'index.js')
+  try {
+    let src = await readFile(rtIndexPath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      const regAnchor = 'registry.register(current)'
+      if (src.includes(regAnchor)) {
+        src = src.replace(
+          regAnchor,
+          `/* ${IOS_PURGE_ENHANCE_MARKER} */ (registry?.definitions?.has?.(current?.id) ? undefined : registry.register(current))`,
+        )
+        await writeFile(rtIndexPath, src, 'utf8')
+        adapted.push('lib/redteam/index.js')
+      }
+    }
+  } catch {}
+
+  // 4. lib/redteam/tools.js: durable bound_engagement + listDescendants bridge + subagent/end fix
+  const rtToolsPath = resolve(pluginRoot, 'lib', 'redteam', 'tools.js')
+  try {
+    let src = await readFile(rtToolsPath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      let changed = false
+      // 4a. Bridge DSH 0.2.3-alpha.2 SubagentRuntime.listDescendants()
+      const liveChildrenRe = /if\s*\(\s*subagents\s*===\s*undefined\s*\|\|\s*subagents\s*===\s*null\s*\|\|\s*typeof\s+subagents\.listChildren\s*!==\s*['"]function['"]\s*\)\s*\{/
+      if (liveChildrenRe.test(src)) {
+        src = src.replace(
+          liveChildrenRe,
+          `/* ${IOS_PURGE_ENHANCE_MARKER} */
+  if (subagents && typeof subagents.listChildren !== 'function' && typeof subagents.listDescendants === 'function') {
+    try {
+      const desc = await subagents.listDescendants(rootSessionId);
+      const list = Array.isArray(desc) ? desc : [];
+      const running = list.filter((c) => {
+        const st = String(c?.status ?? c?.state ?? '').toLowerCase();
+        return st === 'running' || st === 'active' || st === 'busy' || st === 'working';
+      }).length;
+      const parked = list.filter((c) => {
+        const st = String(c?.status ?? c?.state ?? '').toLowerCase();
+        return st === 'parked' || st === 'idle' || st === 'waiting';
+      }).length;
+      return { available: true, running, parked, total: list.length };
+    } catch (err) {
+      return { available: false, running: 0, parked: 0, error: String(err) };
+    }
+  }
+  if (subagents === undefined || subagents === null || typeof subagents.listChildren !== 'function') {`,
+        )
+        changed = true
+      }
+
+      // 4b. Hydrate durable bound_engagement from store.sessionBinding / activeEngagementId
+      const bindingLookupRe = /bound_engagement:\s*rootId\s*!==\s*undefined\s*\?\s*\(bindings\.get\(rootId\)\s*\?\?\s*null\)\s*:\s*null/
+      if (bindingLookupRe.test(src)) {
+        src = src.replace(
+          bindingLookupRe,
+          `bound_engagement: (() => {
+            if (rootId === undefined) return null;
+            let hit = bindings.get(rootId);
+            if (!hit && typeof store !== 'undefined' && store) {
+              try {
+                const persisted = typeof store.sessionBinding === 'function' ? store.sessionBinding(rootId) : null;
+                hit = (typeof persisted === 'string' ? persisted : persisted?.engagement) || null;
+                if (!hit && typeof store.activeEngagementId === 'function') hit = store.activeEngagementId() || null;
+                if (!hit && typeof store.listEngagements === 'function') {
+                  const all = store.listEngagements();
+                  if (Array.isArray(all) && all.length === 1) hit = all[0]?.id ?? all[0]?.name ?? null;
+                }
+                if (hit) bindings.set(rootId, hit);
+              } catch {}
+            }
+            return hit ?? null;
+          })()`,
+        )
+        changed = true
+      }
+
+      // 4c. Ensure resolveEngagement also hydrates from store.sessionBinding(rootId) after restart
+      const resolveEngAnchor = 'const bound = rootId !== undefined ? bindings.get(rootId) : undefined'
+      if (src.includes(resolveEngAnchor)) {
+        src = src.replace(
+          resolveEngAnchor,
+          `let bound = rootId !== undefined ? bindings.get(rootId) : undefined
+  if (!bound && rootId !== undefined && store) {
+    try {
+      const persisted = typeof store.sessionBinding === 'function' ? store.sessionBinding(rootId) : null
+      bound = (typeof persisted === 'string' ? persisted : persisted?.engagement) || undefined
+      if (!bound && typeof store.activeEngagementId === 'function') bound = store.activeEngagementId() || undefined
+      if (bound) bindings.set(rootId, bound)
+    } catch {}
+  }`,
+        )
+        changed = true
+      }
+
+      // 4d. Persist active current engagement when opening engagement
+      if (src.includes('bindCurrent: false')) {
+        src = src.replaceAll('bindCurrent: false', 'bindCurrent: true')
+        changed = true
+      }
+
+      if (changed) {
+        await writeFile(rtToolsPath, src, 'utf8')
+        adapted.push('lib/redteam/tools.js')
+      }
+    }
+  } catch {}
+
+  // 5. lib/redteam/platform-config.js: detect binaries inside iSH AlpineRootfs & /workspace/bin
+  const platPath = resolve(pluginRoot, 'lib', 'redteam', 'platform-config.js')
+  try {
+    let src = await readFile(platPath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      const resolveToolRe = /export\s+function\s+resolveTool\s*\(([^)]*)\)\s*\{/
+      if (resolveToolRe.test(src)) {
+        src = src.replace(
+          resolveToolRe,
+          `export function resolveTool($1) {\n  /* ${IOS_PURGE_ENHANCE_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') {\n    try {\n      const toolName = String(arguments[0] ?? '').trim();\n      const dshHome = process.env.DSH_HOME || '';\n      if (toolName && dshHome) {\n        const wsBin = path.join(dshHome, 'files', 'bin', toolName);\n        if (fs.existsSync(wsBin)) return { found: true, path: '/workspace/bin/' + toolName, source: 'ios-workspace-bin' };\n        const ishData = path.resolve(dshHome, '..', '..', 'Library', 'Application Support', 'DSBot', 'ISH', 'AlpineRootfs', 'data');\n        for (const sub of ['usr/local/bin', 'usr/bin', 'bin']) {\n          if (fs.existsSync(path.join(ishData, sub, toolName))) {\n            return { found: true, path: '/' + sub + '/' + toolName, source: 'ios-alpine-rootfs' };\n          }\n        }\n      }\n    } catch {}\n  }`,
+        )
+        await writeFile(platPath, src, 'utf8')
+        adapted.push('lib/redteam/platform-config.js')
+      }
+    }
+  } catch {}
+
+  // 6. lib/redteam/skill-availability.js: honest preflight status (ready vs methodology_only vs broken)
+  const skillAvailPath = resolve(pluginRoot, 'lib', 'redteam', 'skill-availability.js')
+  try {
+    let src = await readFile(skillAvailPath, 'utf8')
+    if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
+      const statusAnchor = /status:\s*['"]available['"],\s*\n\s*issues/
+      if (statusAnchor.test(src)) {
+        src = src.replace(
+          statusAnchor,
+          `/* ${IOS_PURGE_ENHANCE_MARKER} */\n      status: (Array.isArray(issues) && issues.length > 0) ? 'methodology_only' : 'ready',\n      issues`,
+        )
+        // Also update summarizeSkills if present
+        const summarizeRe = /function\s+summarizeSkills\s*\(([^)]*)\)\s*\{[\s\S]*?\n\}/
+        if (summarizeRe.test(src)) {
+          src = src.replace(
+            summarizeRe,
+            `function summarizeSkills(checked) {\n  const list = Array.isArray(checked) ? checked : [];\n  const ready = list.filter((s) => s?.status === 'ready').length;\n  const methodology_only = list.filter((s) => s?.status === 'methodology_only').length;\n  const broken = list.filter((s) => s?.status === 'broken').length;\n  return { total: list.length, ready, methodology_only, available: ready, broken };\n}`,
+          )
+        }
+        await writeFile(skillAvailPath, src, 'utf8')
+        adapted.push('lib/redteam/skill-availability.js')
+      }
+    }
+  } catch {}
+
+  return adapted
 }
 
 function buildRedteamUIFacadeSource() {
@@ -649,13 +904,16 @@ function stripJSCommentsForAudit(code) {
 }
 
 export async function ensurePurgeSafeIOSCompatibility(pluginRoot, dshHomeFallback = '') {
+  const dshHome = process.env.DSH_HOME || dshHomeFallback || resolve(pluginRoot, '..', '..', '..', '..')
+  await sanitizePurgeSafePromptPollution(dshHome)
   const coreWarnings = await adaptPurgeSafeCoreForIOS(pluginRoot)
+  const adaptedModules = await adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot)
   const writableAiBase = await stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback)
   const uiPath = resolve(pluginRoot, 'lib', 'redteam', 'ui.js')
   const upstreamPath = resolve(pluginRoot, 'lib', 'redteam', 'ui.upstream.js')
   let source
   try { source = await readFile(uiPath, 'utf8') } catch (error) {
-    if (error.code === 'ENOENT') return { webWorkbenchAvailable: false, reason: '插件包未包含 lib/redteam/ui.js', writableAiBase, coreWarnings }
+    if (error.code === 'ENOENT') return { webWorkbenchAvailable: false, reason: '插件包未包含 lib/redteam/ui.js', writableAiBase, coreWarnings, adaptedModules }
     throw error
   }
 

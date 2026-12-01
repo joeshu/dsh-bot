@@ -133,18 +133,18 @@ test('Fix2618-C: diagnostics serialization precheck, INSTALL_DIR, live activePlu
   assert.ok(expandedSwift.includes('记录缺失≠未激活'))
 })
 
-test('Fix2618-D: build-unsigned-ipa.sh wires .so signing + resign-ios-ipa.sh and ios-ipa-build.yml runs D2 signature gate', () => {
+test('Fix2618-D: build-unsigned-ipa.sh wires PEP 730 framework packaging + resign-ios-ipa.sh and ios-ipa-build.yml runs D2 gate', () => {
   const buildSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-unsigned-ipa.sh'), 'utf8')
-  assert.ok(buildSh.includes('lib-dynload') && buildSh.includes('codesign --force --sign -'))
+  assert.ok(buildSh.includes('lib-dynload') && buildSh.includes('package-python-ios-frameworks.py'))
   assert.ok(buildSh.includes('scripts/resign-ios-ipa.sh'))
 
   const workflow = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ios-ipa-build.yml'), 'utf8')
-  assert.ok(workflow.includes('Verify Python lib-dynload .so code signatures'))
-  assert.ok(workflow.includes('codesign --verify --strict'))
+  assert.ok(workflow.includes('Verify Python PEP 730 lib-dynload .fwork + Frameworks layout'))
+  assert.ok(workflow.includes('pyext_*.framework'))
 
   const verifyPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/verify-unsigned-ipa.py'), 'utf8')
   assert.ok(verifyPy.includes('def macho_has_code_signature('))
-  assert.ok(verifyPy.includes('missing code signature'))
+  assert.ok(verifyPy.includes('dynloadPep730FrameworksVerified'))
 })
 
 test('Fix2618-E: flushPendingDeltas flushes buffered tail deltas with final:true when active.done is set', () => {

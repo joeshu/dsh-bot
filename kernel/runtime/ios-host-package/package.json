@@ -15,6 +15,8 @@
     "./private-session-access": "./private-session-access.mjs",
     "./ios-python-tool": "./ios-python-tool.mjs",
     "./ios-python-jobs": "./ios-python-jobs.mjs",
+    "./ios-terminal-jobs": "./ios-terminal-jobs.mjs",
+    "./turn-context": "./turn-context.mjs",
     "./ios-schedule-tools": "./ios-schedule-tools.mjs",
     "./ios-ptc-runtime": "./ios-ptc-runtime.mjs",
     "./ios-ptc-executor": "./ios-ptc-executor.mjs",
