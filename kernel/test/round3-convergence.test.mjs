@@ -185,8 +185,8 @@ test('Round3-4: .gitignore, project.yml versions, and CI Route C verification jo
   assert.ok(gi.includes('ios/Vendor/Python.xcframework/'), '.gitignore must ignore Python.xcframework')
 
   const proj = readFileSync(path.join(REPO_ROOT, 'ios/project.yml'), 'utf8')
-  assert.ok(proj.includes('MARKETING_VERSION: "2.6.18"'), 'MARKETING_VERSION must stay 2.6.18')
-  assert.ok(proj.includes('CURRENT_PROJECT_VERSION: "72"'), 'CURRENT_PROJECT_VERSION must stay 72')
+  assert.ok(proj.includes('MARKETING_VERSION: "2.6.19"'), 'MARKETING_VERSION must stay 2.6.19')
+  assert.ok(proj.includes('CURRENT_PROJECT_VERSION: "73"'), 'CURRENT_PROJECT_VERSION must stay 73')
 
   const ci = readFileSync(path.join(REPO_ROOT, '.github/workflows/ios-ipa-build.yml'), 'utf8')
   assert.ok(ci.includes('verify-native-python-route-c:'), 'CI must include manual Route C compile-verify job')
