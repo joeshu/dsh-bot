@@ -928,6 +928,17 @@ async function writePendingRemovals(profileDir, pending) {
   await rename(temp, path)
 }
 
+// Staging directories a live plugin install is currently writing into.
+// The post-ready orphan cleanup (cleanupPendingPluginRemovals) runs after
+// runtime.ready, concurrently with later RPCs — without this registry it
+// can delete a staging dir mid-copy and fail the install with ENOENT
+// (CI run 46541976258: plugins.install.local failed copying the fixture's
+// cordis.patch.yml because the cleanup removed the staging dir the copy
+// was writing into). Register as the first statement inside the install
+// try block, unregister in its finally. Full paths: both sides derive
+// them from the same profileDir, so join() and resolve() agree.
+export const livePluginStagingDirs = new Set()
+
 export async function cleanupPendingPluginRemovals(profileDir) {
   try {
     const entries = await readdir(profileDir, { withFileTypes: true })
@@ -935,6 +946,8 @@ export async function cleanupPendingPluginRemovals(profileDir) {
       if (/^\.ios-plugin-(?:staging|download|github|backup)-/.test(entry.name)) {
         const orphan = resolve(profileDir, entry.name)
         assertInside(profileDir, orphan)
+        // Never delete a staging dir a live install is writing into.
+        if (livePluginStagingDirs.has(orphan)) continue
         await rm(orphan, { recursive: true, force: true }).catch(() => {})
       }
     }
@@ -1379,6 +1392,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     if (totalBytes > MAX_UNPACKED_BYTES) throw new RangeError('插件目录超过 128 MiB')
     await mkdir(staged, { recursive: false })
     try {
+      livePluginStagingDirs.add(staged)
       for (const item of items) {
         const rel = relative(sourceDirectory, item.path)
         const output = resolve(staged, rel)
@@ -1433,6 +1447,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
           : (alreadyInstalled ? { restartReason: '已就地更新插件，请重启 DSH 引擎以加载新版本。' } : {})),
       }
     } finally {
+      livePluginStagingDirs.delete(staged)
       await rm(staged, { recursive: true, force: true })
     }
   }
@@ -1472,6 +1487,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     const staging = join(profileDir, `.ios-plugin-download-${randomUUID()}`)
     await mkdir(staging)
     try {
+      livePluginStagingDirs.add(staging)
       rpc.notify?.('plugins.progress', { stage: 'unpack', detail: `正在解包并校验 ${name}…` })
       await unpackNpmTarball(bytes, staging)
       rpc.notify?.('plugins.progress', { stage: 'deps', detail: `正在解析纯 JS 依赖树…` })
@@ -1479,6 +1495,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
       rpc.notify?.('plugins.progress', { stage: 'stage', detail: `正在写入 DSH Profile…` })
       return await installDirectory(staging, name, version)
     } finally {
+      livePluginStagingDirs.delete(staging)
       await rm(staging, { recursive: true, force: true })
     }
   }
@@ -1625,6 +1642,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     const staging = join(profileDir, `.ios-plugin-github-${randomUUID()}`)
     await mkdir(staging)
     try {
+      livePluginStagingDirs.add(staging)
       rpc.notify?.('plugins.progress', { stage: 'unpack', detail: `正在解包 ${owner}/${repo}…` })
       await unpackNpmTarball(bytes, staging, { stripSingleRoot: true })
       rpc.notify?.('plugins.progress', { stage: 'deps', detail: `正在解析纯 JS 依赖树…` })
@@ -1632,6 +1650,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
       rpc.notify?.('plugins.progress', { stage: 'stage', detail: `正在校验并写入 DSH Profile…` })
       return await installDirectory(staging)
     } finally {
+      livePluginStagingDirs.delete(staging)
       await rm(staging, { recursive: true, force: true })
     }
   }
@@ -1791,6 +1810,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     const localStaging = join(profileDir, `.ios-plugin-staging-${randomUUID()}`)
     await mkdir(localStaging)
     try {
+      livePluginStagingDirs.add(localStaging)
       for (const item of await packageItems(resolved)) {
         const output = resolve(localStaging, relative(resolved, item.path))
         assertInside(localStaging, output)
@@ -1801,6 +1821,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
       await resolvePureJsDependencies(localStaging)
       return await installDirectory(localStaging)
     } finally {
+      livePluginStagingDirs.delete(localStaging)
       await rm(localStaging, { recursive: true, force: true })
     }
   }
