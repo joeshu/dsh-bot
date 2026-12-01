@@ -92,6 +92,7 @@ public struct ChatView: View {
     @ObservedObject var host: LocalAgentHost
     @ObservedObject private var browserController = AgentBrowserController.shared
     @ObservedObject private var threadStore = BotThreadStore.shared
+    @ObservedObject private var typography = DSTypographySettings.shared
     private let searchResultMessageID: String?
     private let initialAddress: SessionAddress?
     @State private var input = ""
@@ -967,6 +968,7 @@ public struct ChatView: View {
                             turnCount: turnCount
                         )
                     } else {
+                        conversationReadingPill(proxy: proxy)
                         ZStack(alignment: .bottomTrailing) {
                             conversationScrollView(proxy: proxy)
                             if !liveBot.isPrivate {
@@ -976,18 +978,18 @@ public struct ChatView: View {
                                         activeSheet = .workspaceFiles
                                     } label: {
                                         Image(systemName: "chevron.left")
-                                            .font(.caption.weight(.bold))
+                                            .font(.system(size: 10, weight: .bold))
                                             .foregroundStyle(.secondary)
-                                            .frame(width: 22, height: 48)
-                                            .background(.ultraThinMaterial)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .frame(width: 18, height: 42)
+                                            .background(.ultraThinMaterial.opacity(0.85))
+                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                                             .overlay(
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 0.75)
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .offset(x: 6)
+                                    .offset(x: 4)
                                     .accessibilityLabel("打开工作区文件侧边栏")
                                     Spacer()
                                 }
@@ -999,26 +1001,30 @@ public struct ChatView: View {
                                         proxy.scrollTo("chat_bottom", anchor: .bottom)
                                     }
                                 } label: {
-                                    HStack(spacing: 6) {
+                                    HStack(spacing: 5) {
                                         if host.isSessionStreaming(activeSessionId) {
                                             Circle()
                                                 .fill(DSTheme.brand)
-                                                .frame(width: 7, height: 7)
+                                                .frame(width: 6, height: 6)
                                         }
                                         Image(systemName: "arrow.down")
-                                            .font(.caption.weight(.bold))
+                                            .font(.system(size: 11, weight: .bold))
                                         Text(host.isSessionStreaming(activeSessionId) ? "回到最新输出" : "回到底部")
-                                            .font(.caption.weight(.semibold))
+                                            .font(typography.metaCaptionFont.weight(.semibold))
                                     }
                                     .foregroundStyle(.primary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(.ultraThinMaterial)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(.regularMaterial)
                                     .clipShape(Capsule())
-                                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                                    )
+                                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
                                 }
                                 .padding(.trailing, 14)
-                                .padding(.bottom, 12)
+                                .padding(.bottom, 10)
                                 .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                         }
@@ -1048,7 +1054,6 @@ public struct ChatView: View {
                     }
                     composerBar
                 }
-                conversationReadingPill(proxy: proxy)
             }
         }
     }
@@ -1398,11 +1403,21 @@ public struct ChatView: View {
         let isUser = msg.role == "user"
         VStack(alignment: isUser && host.useBubbleLayout ? .trailing : .leading, spacing: 6) {
             HStack(spacing: 6) {
+                if !isUser {
+                    Circle()
+                        .fill(DSTheme.brand.gradient)
+                        .frame(width: 18, height: 18)
+                        .overlay(
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                        )
+                }
                 Text(isUser ? "你" : liveBot.name)
-                    .font(.caption2.weight(.semibold))
+                    .font(typography.metaCaptionFont.weight(.semibold))
                     .foregroundColor(.secondary)
                 Text(msg.timestamp.formatted(date: .omitted, time: .shortened))
-                    .font(.caption2)
+                    .font(typography.metaCaptionFont)
                     .foregroundStyle(.tertiary)
             }
 
@@ -1528,13 +1543,23 @@ public struct ChatView: View {
                         }
                     }
                 }
-                .padding(host.useBubbleLayout ? 12 : 4)
+                .padding(.horizontal, host.useBubbleLayout ? 14 : 4)
+                .padding(.vertical, host.useBubbleLayout ? 11 : 4)
                 .background(
                     host.useBubbleLayout
-                        ? (isUser ? DSTheme.brand.opacity(0.14) : DSTheme.surfaceSecondary)
+                        ? (isUser ? DSTheme.brand.opacity(0.18) : DSTheme.surfaceSecondary.opacity(0.92))
                         : Color.clear
                 )
-                .clipShape(RoundedRectangle(cornerRadius: DSTheme.cornerBubble, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(
+                            host.useBubbleLayout
+                                ? (isUser ? DSTheme.brand.opacity(0.28) : Color.primary.opacity(0.07))
+                                : Color.clear,
+                            lineWidth: 0.7
+                        )
+                )
 
             if !isUser && !liveBot.isPrivate {
                 MessageWorkspaceFileCards(text: msg.content, workspace: host.workspace)
@@ -2004,232 +2029,254 @@ public struct ChatView: View {
                 .padding(.vertical, 6)
                 .background(Color.indigo.opacity(0.08))
             }
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showCommandPalette.toggle()
-                    }
-                    DSHaptics.impact(.light)
-                } label: {
-                    Image(systemName: showCommandPalette ? "xmark.circle.fill" : "plus.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(showCommandPalette ? DSTheme.brand : .secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("打开添加与指令面板")
+            VStack(spacing: 8) {
+                TextField(
+                    host.isSessionStreaming(activeSessionId) ? "输入插话引导内容（Steer）…" : "给 \(liveBot.name) 发消息…",
+                    text: $input,
+                    axis: .vertical
+                )
+                .font(typography.composerFont)
+                .lineLimit(1...5)
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
 
-                if !liveBot.isPrivate {
-                    ChatPermissionQuickMenu(currentMode: liveBot.permissionMode) { nextMode in
-                        host.setPermissionMode(sessionId: liveBot.id, mode: nextMode)
+                HStack(spacing: 10) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showCommandPalette.toggle()
+                        }
                         DSHaptics.impact(.light)
+                    } label: {
+                        Image(systemName: showCommandPalette ? "xmark.circle.fill" : "plus.circle.fill")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundColor(showCommandPalette ? DSTheme.brand : .secondary)
                     }
-                }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开添加与指令面板")
 
-                Button {
-                    presentAttachmentPicker()
-                } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(attachedFiles.isEmpty ? .secondary : DSTheme.brand)
-                }
-                .disabled(host.isSessionStreaming(activeSessionId))
-                .help("附加任意本地文件或目录")
+                    if !liveBot.isPrivate {
+                        ChatPermissionQuickMenu(currentMode: liveBot.permissionMode) { nextMode in
+                            host.setPermissionMode(sessionId: liveBot.id, mode: nextMode)
+                            DSHaptics.impact(.light)
+                        }
+                    }
 
-                #if canImport(PhotosUI)
-                PhotosPicker(selection: $selectedPhotoItems, matching: .images) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-                .disabled(host.isSessionStreaming(activeSessionId))
-                .help("从相册选择图片")
-                #endif
+                    Button {
+                        presentAttachmentPicker()
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(attachedFiles.isEmpty ? .secondary : DSTheme.brand)
+                    }
+                    .disabled(host.isSessionStreaming(activeSessionId))
+                    .help("附加任意本地文件或目录")
 
-                TextField(host.isSessionStreaming(activeSessionId) ? "输入插话引导内容（Steer）…" : "给 \(liveBot.name) 发消息…", text: $input, axis: .vertical)
-                    .lineLimit(1...4)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(DSTheme.surfaceSecondary)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    #if canImport(PhotosUI)
+                    PhotosPicker(selection: $selectedPhotoItems, matching: .images) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                    .disabled(host.isSessionStreaming(activeSessionId))
+                    .help("从相册选择图片")
+                    #endif
 
-                Button {
-                    activeSheet = .sessionConfig
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundColor(host.subagentEnabled ? DSTheme.brand : .secondary)
-                }
-                .help("模型、安全权限与智能体协作")
+                    Button {
+                        activeSheet = .sessionConfig
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(host.subagentEnabled ? DSTheme.brand : .secondary)
+                    }
+                    .help("模型、安全权限与智能体协作")
 
-                // 2026-11-30 临时移除聊天输入框麦克风按钮（避免未开启语音功能时误触弹出麦克风/语音识别系统权限框）。
-                // SpeechInputController（DeviceCapabilitiesBridge.swift）与 Info.plist 权限描述键均原样保留；
-                // 如需恢复，重新在此处加回调用 SpeechInputController 听写切换的麦克风 Button 代码块即可。
+                    // 2026-11-30 临时移除聊天输入框麦克风按钮（避免未开启语音功能时误触弹出麦克风/语音识别系统权限框）。
+                    // SpeechInputController（DeviceCapabilitiesBridge.swift）与 Info.plist 权限描述键均原样保留；
+                    // 如需恢复，重新在此处加回调用 SpeechInputController 听写切换的麦克风 Button 代码块即可。
 
-                if host.isSessionStreaming(activeSessionId) {
-                    let busyText = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !busyText.isEmpty || !attachedFiles.isEmpty {
+                    Spacer(minLength: 4)
+
+                    if host.isSessionStreaming(activeSessionId) {
+                        let busyText = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !busyText.isEmpty || !attachedFiles.isEmpty {
+                            Button {
+                                let rawText = busyText
+                                let attachmentPrefix = attachedFiles.map { $0.promptPrefix() }.joined()
+                                let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"]
+                                let imagePaths = attachedFiles
+                                    .filter { imageExts.contains(URL(fileURLWithPath: $0.relativePath).pathExtension.lowercased()) }
+                                    .map { $0.relativePath }
+                                let names = attachedFiles.map { $0.fileName }
+                                let payload = attachmentPrefix + rawText
+                                input = ""
+                                attachedFiles.removeAll()
+                                host.enqueueMessage(
+                                    sessionId: activeSessionId,
+                                    text: payload,
+                                    rawInputText: rawText,
+                                    model: selectedModel,
+                                    imagePaths: imagePaths,
+                                    attachments: names
+                                )
+                            } label: {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 20))
+                                    .foregroundColor(DSTheme.brand)
+                            }
+                            .help("排队发送（当前回合结束后自动发出）")
+
+                            if !busyText.isEmpty {
+                                Button {
+                                    let toSend = busyText
+                                    input = ""
+                                    Task { await host.steerActiveTurn(sessionId: activeSessionId, text: toSend, model: selectedModel) }
+                                } label: {
+                                    Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
+                                        .font(.system(size: 24))
+                                        .foregroundColor(.orange)
+                                }
+                                .help("插话引导（Steer）")
+                            }
+                        }
                         Button {
-                            let rawText = busyText
+                            Task { await host.abortActiveTurn(sessionId: activeSessionId) }
+                        } label: {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 26))
+                                .foregroundColor(DSTheme.danger)
+                        }
+                    } else {
+                        let canSend = !(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty)
+                        Button {
+                            speechInput.stop()
+                            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !text.isEmpty || !attachedFiles.isEmpty else { return }
+                            if text == "/side" {
+                                input = ""
+                                activeSheet = .sideChat
+                                return
+                            }
+                            if text == "/files", !liveBot.isPrivate {
+                                input = ""
+                                activeSheet = .workspaceFiles
+                                return
+                            }
+                            if text == "/profile" {
+                                input = ""
+                                activeSheet = .botProfile
+                                return
+                            }
+                            if text == "/goal", liveBot.isGroup {
+                                input = ""
+                                activeSheet = .groupWorkspace
+                                return
+                            }
+                            if text == "/clear" {
+                                showCommandPalette = false
+                                input = ""
+                                showClearConfirm = true
+                                return
+                            }
+                            if text == "/plan" {
+                                showCommandPalette = false
+                                input = ""
+                                withAnimation(.easeInOut(duration: 0.16)) { isPlanMode.toggle() }
+                                return
+                            }
+                            if text == "/rewind" {
+                                showCommandPalette = false
+                                input = ""
+                                rewindLastUserTurn()
+                                return
+                            }
+                            if text == "/export", !liveBot.isPrivate {
+                                showCommandPalette = false
+                                input = ""
+                                exportSessionMarkdown()
+                                return
+                            }
+                            if text == "/rules", !liveBot.isPrivate {
+                                showCommandPalette = false
+                                input = ""
+                                activeSheet = .rulesEditor
+                                return
+                            }
+                            if text == "/skills", !liveBot.isPrivate {
+                                showCommandPalette = false
+                                input = ""
+                                activeSheet = .skillsManager
+                                return
+                            }
+                            if text == "/schedule", !liveBot.isPrivate {
+                                showCommandPalette = false
+                                input = ""
+                                activeSheet = .scheduleManager
+                                return
+                            }
+                            if text == "/permission" || text == "/model" {
+                                showCommandPalette = false
+                                input = ""
+                                activeSheet = .sessionConfig
+                                return
+                            }
+                            if text == "/browser", !liveBot.isPrivate {
+                                showCommandPalette = false
+                                input = ""
+                                activeSheet = .agentBrowser
+                                return
+                            }
+                            var refPrefix = ""
+                            if let ref = referencedBot {
+                                let refSessionId = threadStore.activeSessionId(for: ref.id)
+                                let snippet = host.messages(for: refSessionId).suffix(6).map { msg in
+                                    "\(msg.role == "user" ? "用户" : ref.name): \(String(msg.content.prefix(600)))"
+                                }.joined(separator: "\n")
+                                if !snippet.isEmpty {
+                                    refPrefix = "[引用历史会话「\(ref.name)」]\n\(snippet)\n\n"
+                                }
+                            }
+                            let planPrefix = isPlanMode ? "[计划模式：请先给出清晰的分步执行计划，待我确认后再执行任何修改操作]\n\n" : ""
                             let attachmentPrefix = attachedFiles.map { $0.promptPrefix() }.joined()
-                            let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"]
+                            let imageExts: Set<String> = ["jpg", "jpeg", "png", "webp", "gif"]
                             let imagePaths = attachedFiles
-                                .filter { imageExts.contains(URL(fileURLWithPath: $0.relativePath).pathExtension.lowercased()) }
-                                .map { $0.relativePath }
-                            let names = attachedFiles.map { $0.fileName }
-                            let payload = attachmentPrefix + rawText
+                                .map(\.relativePath)
+                                .filter { path in
+                                    let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+                                    return imageExts.contains(ext)
+                                }
+                            let prefix = planPrefix + refPrefix + attachmentPrefix
+                            let body = text.isEmpty ? "请查看我刚附加的工作区文件。" : text
+                            let payload = prefix + body
+                            showCommandPalette = false
                             input = ""
                             attachedFiles.removeAll()
-                            host.enqueueMessage(
-                                sessionId: activeSessionId,
-                                text: payload,
-                                rawInputText: rawText,
-                                model: selectedModel,
-                                imagePaths: imagePaths,
-                                attachments: names
-                            )
+                            referencedBot = nil
+                            Task { await host.sendMessage(sessionId: activeSessionId, text: payload, model: selectedModel, imagePaths: imagePaths) }
                         } label: {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.title2)
-                                .foregroundColor(DSTheme.brand)
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(canSend ? .white : .secondary)
+                                .frame(width: 30, height: 30)
+                                .background(
+                                    Circle()
+                                        .fill(canSend ? DSTheme.brand : Color.secondary.opacity(0.18))
+                                )
                         }
-                        .help("排队发送（当前回合结束后自动发出）")
-
-                        if !busyText.isEmpty {
-                            Button {
-                                let toSend = busyText
-                                input = ""
-                                Task { await host.steerActiveTurn(sessionId: activeSessionId, text: toSend, model: selectedModel) }
-                            } label: {
-                                Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
-                                    .font(.title2)
-                                    .foregroundColor(.orange)
-                            }
-                            .help("插话引导（Steer）")
-                        }
+                        .disabled(host.state != .ready || host.isSessionStreaming(activeSessionId) || !canSend)
                     }
-                    Button {
-                        Task { await host.abortActiveTurn(sessionId: activeSessionId) }
-                    } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.title2)
-                            .foregroundColor(DSTheme.danger)
-                    }
-                } else {
-                    Button {
-                        speechInput.stop()
-                        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty || !attachedFiles.isEmpty else { return }
-                        if text == "/side" {
-                            input = ""
-                            activeSheet = .sideChat
-                            return
-                        }
-                        if text == "/files", !liveBot.isPrivate {
-                            input = ""
-                            activeSheet = .workspaceFiles
-                            return
-                        }
-                        if text == "/profile" {
-                            input = ""
-                            activeSheet = .botProfile
-                            return
-                        }
-                        if text == "/goal", liveBot.isGroup {
-                            input = ""
-                            activeSheet = .groupWorkspace
-                            return
-                        }
-                        if text == "/clear" {
-                            showCommandPalette = false
-                            input = ""
-                            showClearConfirm = true
-                            return
-                        }
-                        if text == "/plan" {
-                            showCommandPalette = false
-                            input = ""
-                            withAnimation(.easeInOut(duration: 0.16)) { isPlanMode.toggle() }
-                            return
-                        }
-                        if text == "/rewind" {
-                            showCommandPalette = false
-                            input = ""
-                            rewindLastUserTurn()
-                            return
-                        }
-                        if text == "/export", !liveBot.isPrivate {
-                            showCommandPalette = false
-                            input = ""
-                            exportSessionMarkdown()
-                            return
-                        }
-                        if text == "/rules", !liveBot.isPrivate {
-                            showCommandPalette = false
-                            input = ""
-                            activeSheet = .rulesEditor
-                            return
-                        }
-                        if text == "/skills", !liveBot.isPrivate {
-                            showCommandPalette = false
-                            input = ""
-                            activeSheet = .skillsManager
-                            return
-                        }
-                        if text == "/schedule", !liveBot.isPrivate {
-                            showCommandPalette = false
-                            input = ""
-                            activeSheet = .scheduleManager
-                            return
-                        }
-                        if text == "/permission" || text == "/model" {
-                            showCommandPalette = false
-                            input = ""
-                            activeSheet = .sessionConfig
-                            return
-                        }
-                        if text == "/browser", !liveBot.isPrivate {
-                            showCommandPalette = false
-                            input = ""
-                            activeSheet = .agentBrowser
-                            return
-                        }
-                        var refPrefix = ""
-                        if let ref = referencedBot {
-                            let refSessionId = threadStore.activeSessionId(for: ref.id)
-                            let snippet = host.messages(for: refSessionId).suffix(6).map { msg in
-                                "\(msg.role == "user" ? "用户" : ref.name): \(String(msg.content.prefix(600)))"
-                            }.joined(separator: "\n")
-                            if !snippet.isEmpty {
-                                refPrefix = "[引用历史会话「\(ref.name)」]\n\(snippet)\n\n"
-                            }
-                        }
-                        let planPrefix = isPlanMode ? "[计划模式：请先给出清晰的分步执行计划，待我确认后再执行任何修改操作]\n\n" : ""
-                        let attachmentPrefix = attachedFiles.map { $0.promptPrefix() }.joined()
-                        let imageExts: Set<String> = ["jpg", "jpeg", "png", "webp", "gif"]
-                        let imagePaths = attachedFiles
-                            .map(\.relativePath)
-                            .filter { path in
-                                let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-                                return imageExts.contains(ext)
-                            }
-                        let prefix = planPrefix + refPrefix + attachmentPrefix
-                        let body = text.isEmpty ? "请查看我刚附加的工作区文件。" : text
-                        let payload = prefix + body
-                        showCommandPalette = false
-                        input = ""
-                        attachedFiles.removeAll()
-                        referencedBot = nil
-                        Task { await host.sendMessage(sessionId: activeSessionId, text: payload, model: selectedModel, imagePaths: imagePaths) }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                            .foregroundColor((input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty) ? .secondary : DSTheme.brand)
-                    }
-                    .disabled(host.state != .ready || host.isSessionStreaming(activeSessionId) || (input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty))
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
+            .background(DSTheme.surfaceSecondary.opacity(0.88))
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
             .background(DSTheme.surfacePrimary)
 
             if !liveBot.isPrivate {
@@ -2243,47 +2290,51 @@ public struct ChatView: View {
                 let toolSchemaTokens = (host.customTools ? 3_800 : 0) + host.thirdPartyPluginTools.count * 260
                 let msgTokens = max(0, msgChars / 3)
                 let outTokens = max(0, outChars / 3)
-                ChatSessionTelemetryBar(
-                    turnCount: turns,
-                    stepCount: steps,
-                    toolDurationMs: toolDurationMs,
-                    firstTokenMs: host.streamFirstTokenMs,
-                    liveTelemetry: host.telemetryBySession[activeSessionId],
-                    systemPromptTokens: sysTokens,
-                    toolSchemaTokens: toolSchemaTokens,
-                    messageTokens: msgTokens,
-                    outputTokens: outTokens,
-                    contextLimit: 128_000,
-                    enabledPluginCount: host.installedPlugins.filter(\.enabled).count,
-                    onTapTrajectory: {
-                        if host.sessionDiagnosticsEnabled {
-                            activeSheet = .diagnostics
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                sessionViewMode = sessionViewMode == .trajectory ? .dialogue : .trajectory
+                HStack(spacing: 6) {
+                    ChatSessionTelemetryBar(
+                        turnCount: turns,
+                        stepCount: steps,
+                        toolDurationMs: toolDurationMs,
+                        firstTokenMs: host.streamFirstTokenMs,
+                        liveTelemetry: host.telemetryBySession[activeSessionId],
+                        systemPromptTokens: sysTokens,
+                        toolSchemaTokens: toolSchemaTokens,
+                        messageTokens: msgTokens,
+                        outputTokens: outTokens,
+                        contextLimit: 128_000,
+                        enabledPluginCount: host.installedPlugins.filter(\.enabled).count,
+                        onTapTrajectory: {
+                            if host.sessionDiagnosticsEnabled {
+                                activeSheet = .diagnostics
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    sessionViewMode = sessionViewMode == .trajectory ? .dialogue : .trajectory
+                                }
                             }
+                        },
+                        onTapCompact: {
+                            guard !host.isSessionStreaming(activeSessionId) else { return }
+                            runCompactCommand()
                         }
-                    },
-                    onTapCompact: {
-                        guard !host.isSessionStreaming(activeSessionId) else { return }
-                        runCompactCommand()
+                    )
+                    if host.sessionDiagnosticsEnabled {
+                        Button {
+                            activeSheet = .diagnostics
+                        } label: {
+                            Label("诊断模式：\(activeSessionId)", systemImage: "stethoscope")
+                                .font(typography.metaCaptionFont.monospaced())
+                                .foregroundStyle(DSTheme.brand)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(DSTheme.brand.opacity(0.10))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 10)
                     }
-                )
-                .background(DSTheme.surfacePrimary)
-                if host.sessionDiagnosticsEnabled {
-                    HStack(spacing: 8) {
-                        Label("诊断模式：\(activeSessionId)", systemImage: "stethoscope")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("详情") { activeSheet = .diagnostics }
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 4)
-                    .background(DSTheme.surfaceSecondary.opacity(0.6))
                 }
+                .background(DSTheme.surfacePrimary)
             }
         }
     }

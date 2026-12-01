@@ -341,18 +341,19 @@ public struct DSHToolBurstCard: View {
                     isExpanded.toggle()
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
                         if runningActivity != nil {
                             ProgressView()
                                 .scaleEffect(0.75)
                         } else {
                             Image(systemName: failedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(statusTint)
                         }
                         if let running = runningActivity {
                             Text("正在执行 \(running.toolName)（第 \(activities.count) 步）…")
-                                .font(.caption.weight(.semibold))
+                                .font(DSTypographySettings.shared.toolCardFont)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         } else {
@@ -361,25 +362,34 @@ public struct DSHToolBurstCard: View {
                                 : "全部成功"
                             let suffix = totalDurationLabel.map { " · \($0)" } ?? ""
                             Text("执行了 \(activities.count) 项工具调用 · \(detail)\(suffix)")
-                                .font(.caption.weight(.semibold))
+                                .font(DSTypographySettings.shared.toolCardFont)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         }
                         Spacer()
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(toolSummaryPills, id: \.name) { pill in
-                                Text(pill.count > 1 ? "\(pill.name) ×\(pill.count)" : pill.name)
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(DSTheme.surfacePrimary.opacity(0.85))
-                                    .clipShape(Capsule())
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(statusTint.opacity(0.8))
+                                        .frame(width: 5, height: 5)
+                                    Text(pill.count > 1 ? "\(pill.name) ×\(pill.count)" : pill.name)
+                                        .font(DSTypographySettings.shared.toolPillFont)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(DSTheme.surfacePrimary.opacity(0.9))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6)
+                                )
+                                .clipShape(Capsule())
                             }
                         }
                     }
@@ -399,13 +409,14 @@ public struct DSHToolBurstCard: View {
                 .padding(.top, 2)
             }
         }
-        .padding(11)
-        .background(Color.secondary.opacity(0.07))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(DSTheme.surfaceSecondary.opacity(0.75))
         .overlay(
-            RoundedRectangle(cornerRadius: DSTheme.cornerCard, style: .continuous)
-                .stroke(statusTint.opacity(0.22), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(statusTint.opacity(0.24), lineWidth: 0.75)
         )
-        .clipShape(RoundedRectangle(cornerRadius: DSTheme.cornerCard, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

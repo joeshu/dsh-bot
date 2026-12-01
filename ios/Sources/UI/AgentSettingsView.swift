@@ -12,6 +12,7 @@ public struct SettingsAndExploreTabView: View {
     @ObservedObject private var memoryGovernor = MemoryGovernor.shared
     @ObservedObject private var budgetGovernor = CostBudgetGovernor.shared
     @ObservedObject private var safeModeGuard = SafeModeBootGuard.shared
+    @ObservedObject private var typography = DSTypographySettings.shared
     @State private var keyConfigured = false
 
     public init(host: LocalAgentHost) {
@@ -86,6 +87,18 @@ public struct SettingsAndExploreTabView: View {
                 }
 
                 Section("高频核心配置") {
+                    NavigationLink {
+                        TypographySettingsView()
+                    } label: {
+                        settingsRow(
+                            icon: "textformat.size",
+                            color: .purple,
+                            title: "外观与各构件字体",
+                            subtitle: typography.summaryLabel,
+                            badge: "自定义",
+                            badgeColor: .purple
+                        )
+                    }
                     NavigationLink {
                         ProviderSettingsView(host: host)
                     } label: {

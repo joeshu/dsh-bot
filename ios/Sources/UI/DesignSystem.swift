@@ -180,6 +180,7 @@ public struct DSMarkdownText: View, Equatable {
 
     let raw: String
     @Environment(\.isPrivateSession) private var isPrivateSession
+    @ObservedObject private var typography = DSTypographySettings.shared
     @State private var copiedBlockId: Int?
     @State private var savedBlockId: Int?
     @State private var expandedCodeIds: Set<Int> = []
@@ -197,7 +198,7 @@ public struct DSMarkdownText: View, Equatable {
                 switch seg {
                 case .heading(_, let level, let text):
                     Text(text)
-                        .font(level <= 1 ? .title3.weight(.bold) : (level == 2 ? .headline : .subheadline.weight(.semibold)))
+                        .font(typography.headingFont(level: level))
                         .textSelection(.enabled)
                         .padding(.top, 2)
                 case .divider:
@@ -224,7 +225,7 @@ public struct DSMarkdownText: View, Equatable {
                                         .foregroundStyle(checked ? DSTheme.success : .secondary)
                                 } else {
                                     Text(item.marker)
-                                        .font(.caption.weight(.semibold))
+                                        .font(typography.metaCaptionFont.weight(.semibold))
                                         .foregroundStyle(DSTheme.brand)
                                 }
                                 inlineMarkdownText(item.text)
@@ -238,7 +239,7 @@ public struct DSMarkdownText: View, Equatable {
                             HStack(spacing: 0) {
                                 ForEach(Array(headers.enumerated()), id: \.offset) { idx, cell in
                                     Text(cell)
-                                        .font(.caption.weight(.semibold))
+                                        .font(typography.metaCaptionFont.weight(.semibold))
                                         .frame(minWidth: 88, alignment: .leading)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 6)
@@ -252,7 +253,7 @@ public struct DSMarkdownText: View, Equatable {
                                     ForEach(0..<headers.count, id: \.self) { cIdx in
                                         let val = cIdx < row.count ? row[cIdx] : ""
                                         inlineMarkdownText(val)
-                                            .font(.caption)
+                                            .font(typography.metaCaptionFont)
                                             .frame(minWidth: 88, alignment: .leading)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 5)
@@ -277,9 +278,15 @@ public struct DSMarkdownText: View, Equatable {
     @ViewBuilder
     private func inlineMarkdownText(_ text: String) -> some View {
         if let attr = DSMarkdownBlockCache.shared.attributedString(for: text) {
-            Text(attr).textSelection(.enabled)
+            Text(attr)
+                .font(typography.chatBodyFont)
+                .lineSpacing(typography.lineSpacing)
+                .textSelection(.enabled)
         } else {
-            Text(text).textSelection(.enabled)
+            Text(text)
+                .font(typography.chatBodyFont)
+                .lineSpacing(typography.lineSpacing)
+                .textSelection(.enabled)
         }
     }
 
@@ -341,7 +348,7 @@ public struct DSMarkdownText: View, Equatable {
                                 .foregroundStyle(.tertiary)
                                 .frame(minWidth: 22, alignment: .trailing)
                             Text(Self.highlightCodeLine(line, lang: lang))
-                                .font(.caption.monospaced())
+                                .font(typography.codeBlockFont)
                                 .textSelection(.enabled)
                         }
                     }
