@@ -939,6 +939,20 @@ async function writePendingRemovals(profileDir, pending) {
 // them from the same profileDir, so join() and resolve() agree.
 export const livePluginStagingDirs = new Set()
 
+// Fallback helper for copyFile: EINVAL was observed at this call in the CI log
+// (run 46447072798 attempt 3); its trigger is undetermined. Retry on EINVAL only
+// as a defensive net; canonicalizing WORKSPACE removes the known src/dst
+// spelling asymmetry (/private/var vs /var).
+async function copyRegularFile(src, dst, copyImpl = copyFile) {
+  try {
+    await copyImpl(src, dst)
+  } catch (error) {
+    if (error?.code !== 'EINVAL') throw error
+    const bytes = await readFile(src)
+    await writeFile(dst, bytes)
+  }
+}
+
 export async function cleanupPendingPluginRemovals(profileDir) {
   try {
     const entries = await readdir(profileDir, { withFileTypes: true })
@@ -1385,14 +1399,14 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
 
   async function installDirectory(sourceDirectory, expectedName, expectedVersion) {
     if (safeMode) throw new Error('请先停用有问题的插件，再退出恢复模式')
-    const staged = join(profileDir, `.ios-plugin-staging-${randomUUID()}`)
+    const staged = resolve(profileDir, `.ios-plugin-staging-${randomUUID()}`)
     const items = await packageItems(sourceDirectory)
     let totalBytes = 0
     for (const item of items) totalBytes += item.bytes
     if (totalBytes > MAX_UNPACKED_BYTES) throw new RangeError('插件目录超过 128 MiB')
-    await mkdir(staged, { recursive: false })
+    livePluginStagingDirs.add(staged)
     try {
-      livePluginStagingDirs.add(staged)
+      await mkdir(staged, { recursive: false })
       for (const item of items) {
         const rel = relative(sourceDirectory, item.path)
         const output = resolve(staged, rel)
@@ -1400,7 +1414,7 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
         if (item.directory) await mkdir(output, { recursive: true })
         else {
           await mkdir(dirname(output), { recursive: true })
-          await copyFile(item.path, output)
+          await copyRegularFile(item.path, output)
         }
       }
       const { manifest } = await inspectPackage(staged, expectedName, expectedVersion)
@@ -1484,10 +1498,10 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     rpc.notify?.('plugins.progress', { stage: 'download', detail: `正在从 npm 下载 ${name}@${version}…` })
     const bytes = await fetchBuffer(tarball.href, MAX_ARCHIVE_BYTES)
     await verifyIntegrity(bytes, packageInfo.dist.integrity)
-    const staging = join(profileDir, `.ios-plugin-download-${randomUUID()}`)
-    await mkdir(staging)
+    const staging = resolve(profileDir, `.ios-plugin-download-${randomUUID()}`)
+    livePluginStagingDirs.add(staging)
     try {
-      livePluginStagingDirs.add(staging)
+      await mkdir(staging)
       rpc.notify?.('plugins.progress', { stage: 'unpack', detail: `正在解包并校验 ${name}…` })
       await unpackNpmTarball(bytes, staging)
       rpc.notify?.('plugins.progress', { stage: 'deps', detail: `正在解析纯 JS 依赖树…` })
@@ -1639,10 +1653,10 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
     const tarballUrl = `https://codeload.github.com/${owner}/${repo}/tar.gz/${encodeURIComponent(targetRef || 'HEAD')}`
     rpc.notify?.('plugins.progress', { stage: 'download', detail: `正在下载 GitHub 源码包 ${owner}/${repo}…` })
     const bytes = await fetchBuffer(tarballUrl, MAX_ARCHIVE_BYTES, 45_000)
-    const staging = join(profileDir, `.ios-plugin-github-${randomUUID()}`)
-    await mkdir(staging)
+    const staging = resolve(profileDir, `.ios-plugin-github-${randomUUID()}`)
+    livePluginStagingDirs.add(staging)
     try {
-      livePluginStagingDirs.add(staging)
+      await mkdir(staging)
       rpc.notify?.('plugins.progress', { stage: 'unpack', detail: `正在解包 ${owner}/${repo}…` })
       await unpackNpmTarball(bytes, staging, { stripSingleRoot: true })
       rpc.notify?.('plugins.progress', { stage: 'deps', detail: `正在解析纯 JS 依赖树…` })
@@ -1807,15 +1821,15 @@ export function createIOSPluginManager({ rpc, runtime, workspace, profileDir, in
       }
     }
     rpc.notify?.('plugins.progress', { stage: 'stage', detail: '正在校验并导入本地插件目录…' })
-    const localStaging = join(profileDir, `.ios-plugin-staging-${randomUUID()}`)
-    await mkdir(localStaging)
+    const localStaging = resolve(profileDir, `.ios-plugin-staging-${randomUUID()}`)
+    livePluginStagingDirs.add(localStaging)
     try {
-      livePluginStagingDirs.add(localStaging)
+      await mkdir(localStaging)
       for (const item of await packageItems(resolved)) {
         const output = resolve(localStaging, relative(resolved, item.path))
         assertInside(localStaging, output)
         if (item.directory) await mkdir(output, { recursive: true })
-        else { await mkdir(dirname(output), { recursive: true }); await copyFile(item.path, output) }
+        else { await mkdir(dirname(output), { recursive: true }); await copyRegularFile(item.path, output) }
       }
       rpc.notify?.('plugins.progress', { stage: 'deps', detail: '正在解析纯 JS 依赖树…' })
       await resolvePureJsDependencies(localStaging)

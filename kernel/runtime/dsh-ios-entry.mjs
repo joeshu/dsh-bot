@@ -50,7 +50,10 @@ import { installCustomEndpointCompatFetch } from './ios-openai-compat-adapter.mj
 import { assessVirtualTerminalSafety, parseEchoRedirection, splitTerminalSegments, tokenizeShellWords } from './ios-host-package/virtual-terminal-policy.mjs'
 
 const IPC_FD = Number(process.argv.find((arg) => arg.startsWith('--ipc-fd='))?.slice('--ipc-fd='.length))
-const WORKSPACE = process.argv.find((arg) => arg.startsWith('--workspace='))?.slice('--workspace='.length)
+let WORKSPACE = process.argv.find((arg) => arg.startsWith('--workspace='))?.slice('--workspace='.length)
+if (WORKSPACE) {
+  try { WORKSPACE = realpathSync(WORKSPACE) } catch {}
+}
 let WORKSPACE_FILES = WORKSPACE ? join(WORKSPACE, 'files') : undefined
 const API_BASE = process.argv.find((arg) => arg.startsWith('--api-base='))?.slice('--api-base='.length) || 'https://api.deepseek.com'
 const PRIVATE_SESSION_IDS_ARG = process.argv.find((arg) => arg.startsWith('--private-session-ids='))?.slice('--private-session-ids='.length) ?? 'W10'
