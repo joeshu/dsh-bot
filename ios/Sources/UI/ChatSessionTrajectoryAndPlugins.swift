@@ -53,18 +53,23 @@ struct ChatSessionSubTabBar: View {
                                 Button {
                                     onOpenPlugins()
                                 } label: {
-                                    Text(shortPluginLabel(plugin.name))
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(DSTheme.surfaceSecondary)
-                                        .clipShape(Capsule())
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(DSTheme.brand.opacity(0.28), lineWidth: 0.75)
-                                        )
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(DSTheme.brand.opacity(0.85))
+                                            .frame(width: 5, height: 5)
+                                        Text(shortPluginLabel(plugin.name))
+                                            .font(DSTypographySettings.shared.metaCaptionFont.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4.5)
+                                    .background(DSTheme.surfaceSecondary.opacity(0.85))
+                                    .clipShape(Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(DSTheme.brand.opacity(0.24), lineWidth: 0.65)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1447,20 +1452,30 @@ struct MessageFooterActionBar: View {
     @State private var copied = false
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 6) {
             Button {
                 #if canImport(UIKit)
                 UIPasteboard.general.string = text
                 #endif
                 DSHaptics.impact(.light)
-                copied = true
+                withAnimation(.easeInOut(duration: 0.16)) { copied = true }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    copied = false
+                    withAnimation(.easeInOut(duration: 0.16)) { copied = false }
                 }
             } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.caption)
-                    .foregroundStyle(copied ? DSTheme.success : .secondary)
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                    if copied {
+                        Text("已复制")
+                            .font(DSTypographySettings.shared.metaCaptionFont.weight(.medium))
+                    }
+                }
+                .foregroundStyle(copied ? DSTheme.success : .secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(copied ? DSTheme.success.opacity(0.12) : DSTheme.surfaceSecondary.opacity(0.55))
+                .clipShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("复制回复")
@@ -1469,8 +1484,12 @@ struct MessageFooterActionBar: View {
                 shareText(text)
             } label: {
                 Image(systemName: "square.and.arrow.up")
-                    .font(.caption)
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(DSTheme.surfaceSecondary.opacity(0.55))
+                    .clipShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("分享回复")
@@ -1478,19 +1497,25 @@ struct MessageFooterActionBar: View {
             if canRegenerate {
                 Button(action: onRegenerate) {
                     Image(systemName: "arrow.clockwise")
-                        .font(.caption)
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(DSTheme.surfaceSecondary.opacity(0.55))
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("重新生成")
             }
 
+            Spacer(minLength: 4)
+
             Text(timestamp, style: .time)
-                .font(.caption2.monospacedDigit())
+                .font(DSTypographySettings.shared.metaCaptionFont.monospacedDigit())
                 .foregroundStyle(.tertiary)
         }
         .padding(.top, 2)
-        .padding(.leading, 4)
+        .padding(.horizontal, 2)
     }
 
     private func shareText(_ content: String) {

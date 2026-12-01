@@ -1336,34 +1336,62 @@ public struct ChatView: View {
         return true
     }
 
-    private var starterPrompts: [String] {
+    private var starterPrompts: [(icon: String, tint: Color, text: String)] {
         if bot.isGroup {
-            return ["先对齐本次群目标并拆解阶段", "查看当前群待办清单", "@Architect 帮我审查最新架构"]
+            return [
+                ("target", DSTheme.brand, "先对齐本次群目标并拆解阶段"),
+                ("checklist", DSTheme.success, "查看当前群待办清单"),
+                ("person.2.wave.2", .indigo, "@Architect 帮我审查最新架构"),
+            ]
         } else if bot.isPrivate {
-            return ["帮我整理一份私密备忘并存入常驻记忆", "总结这段敏感文本的要点"]
+            return [
+                ("lock.doc.fill", DSTheme.warning, "帮我整理一份私密备忘并存入常驻记忆"),
+                ("text.quote", DSTheme.brand, "总结这段敏感文本的要点"),
+            ]
         } else if liveBot.agentPreset == "ptc-python" {
-            return ["用离线 Python 与 NumPy 模拟一个蒙特卡洛分布并汇总统计", "分析工作区文件并用 Python 处理数据"]
+            return [
+                ("chart.xyaxis.line", .teal, "用 Python 进行蒙特卡洛模拟并输出统计摘要"),
+                ("tablecells", DSTheme.brand, "分析工作区文件并用 Python 处理数据"),
+            ]
         } else if liveBot.agentPreset == "cordis" {
-            return ["检查当前 DSH 运行时已注册的工具与 Cordis 服务", "帮我在工作区编写一个示例 SKILL.md 并校验格式"]
+            return [
+                ("wrench.and.screwdriver", .indigo, "检查当前 DSH 运行时已注册的工具与 Cordis 服务"),
+                ("doc.badge.gearshape", DSTheme.brand, "帮我在工作区编写一个示例 SKILL.md 并校验格式"),
+            ]
         } else if liveBot.agentPreset == "redteam" {
-            return ["查看当前授权红队演练台的资产与阶段进度", "汇总当前演练发现并生成待复核清单"]
+            return [
+                ("shield.lefthalf.filled", DSTheme.danger, "查看当前授权红队演练台的资产与阶段进度"),
+                ("list.bullet.clipboard", .orange, "汇总当前演练发现并生成待复核清单"),
+            ]
         }
-        return ["用端侧 JS 沙盒计算 10 万年化 6% 复利 5 年", "查看当前工作区 files/ 中的文件", "帮我拟一份会议议程"]
+        return [
+            ("chart.bar.doc.horizontal", .purple, "用 Node 24 沙盒分析数据并生成 SVG 图表"),
+            ("terminal", .teal, "用 Python 或 Alpine 终端检查工作区 files/ 文件"),
+            ("sparkles", DSTheme.brand, "帮我拟一份清晰的行动计划与时间表"),
+        ]
     }
 
     private var emptyWelcomeView: some View {
-        VStack(spacing: 12) {
-            DSBotAvatar(
-                initials: liveBot.name,
-                color: DSTheme.botAvatarColor(liveBot),
-                isPrivate: liveBot.isPrivate,
-                size: 58
-            )
-            Text(liveBot.name)
-                .font(.title3.weight(.semibold))
-            Text(liveBot.roleLabel)
-                .font(.caption)
-                .foregroundColor(.secondary)
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(DSTheme.botAvatarColor(liveBot).opacity(0.14))
+                    .frame(width: 74, height: 74)
+                DSBotAvatar(
+                    initials: liveBot.name,
+                    color: DSTheme.botAvatarColor(liveBot),
+                    isPrivate: liveBot.isPrivate,
+                    size: 58
+                )
+            }
+
+            VStack(spacing: 4) {
+                Text(liveBot.name)
+                    .font(typography.headingFont(level: 1))
+                Text(liveBot.roleLabel)
+                    .font(typography.metaCaptionFont)
+                    .foregroundColor(.secondary)
+            }
 
             HStack(spacing: 6) {
                 DSPresetBadge(presetId: liveBot.agentPreset, label: host.agentPresetName(liveBot.agentPreset))
@@ -1371,31 +1399,43 @@ public struct ChatView: View {
             }
 
             VStack(spacing: 8) {
-                ForEach(starterPrompts, id: \.self) { prompt in
+                ForEach(starterPrompts, id: \.text) { item in
                     Button {
-                        Task { await host.sendMessage(sessionId: activeSessionId, text: prompt, model: selectedModel) }
+                        DSHaptics.impact(.light)
+                        Task { await host.sendMessage(sessionId: activeSessionId, text: item.text, model: selectedModel) }
                     } label: {
-                        HStack {
-                            Text(prompt)
-                                .font(.caption)
+                        HStack(spacing: 10) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(item.tint)
+                                .frame(width: 28, height: 28)
+                                .background(item.tint.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Text(item.text)
+                                .font(typography.chatBodyFont)
                                 .foregroundColor(.primary)
                                 .multilineTextAlignment(.leading)
-                            Spacer()
+                            Spacer(minLength: 4)
                             Image(systemName: "arrow.up.right")
-                                .font(.caption2)
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(.secondary)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(DSTheme.surfaceSecondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(DSTheme.surfaceSecondary.opacity(0.85))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.7)
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.top, 8)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
+        .padding(.vertical, 28)
     }
 
     @ViewBuilder

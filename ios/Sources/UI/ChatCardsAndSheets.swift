@@ -176,16 +176,16 @@ public struct DSHToolActivityCard: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(activity.toolName)
-                        .font(.subheadline.weight(.semibold).monospaced())
+                        .font(DSTypographySettings.shared.toolCardFont.monospaced())
                         .lineLimit(1)
                     Text(activity.displayLabel)
-                        .font(.caption2)
+                        .font(DSTypographySettings.shared.metaCaptionFont)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if let duration = activity.formattedDuration {
                     Text(duration)
-                        .font(.caption2.monospacedDigit())
+                        .font(DSTypographySettings.shared.metaCaptionFont.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 DSStatusBadge(activity.phaseLabel, color: statusTint)
@@ -196,12 +196,12 @@ public struct DSHToolActivityCard: View {
                 } icon: {
                     Image(systemName: "doc.badge.gearshape")
                 }
-                .font(.caption2)
+                .font(DSTypographySettings.shared.metaCaptionFont)
                 .foregroundStyle(activity.phase == "completed" ? DSTheme.brand : .secondary)
             }
             if activity.phase == "failed", !activity.result.isEmpty {
                 Text(activity.result)
-                    .font(.caption2)
+                    .font(DSTypographySettings.shared.metaCaptionFont)
                     .foregroundStyle(DSTheme.danger)
                     .lineLimit(2)
                     .padding(.horizontal, 8)
@@ -483,13 +483,19 @@ public struct StreamingTurnRow: View {
             }
 
             HStack(spacing: 6) {
-                ProgressView()
-                    .scaleEffect(0.72)
+                Circle()
+                    .fill(DSTheme.brand.gradient)
+                    .frame(width: 18, height: 18)
+                    .overlay(
+                        ProgressView()
+                            .scaleEffect(0.55)
+                            .tint(.white)
+                    )
                 Image(systemName: liveStream.phase.icon)
-                    .font(.caption2)
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DSTheme.brand)
                 Text(telemetryLine)
-                    .font(.caption2.monospacedDigit())
+                    .font(DSTypographySettings.shared.metaCaptionFont.monospacedDigit())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
             }
@@ -509,15 +515,21 @@ public struct StreamingTurnRow: View {
                     )
                 ) {
                     Text(liveStream.reasoning)
-                        .font(.caption)
+                        .font(DSTypographySettings.shared.metaCaptionFont)
+                        .lineSpacing(3)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
                 }
-                .font(.caption.weight(.medium))
-                .padding(10)
-                .background(DSTheme.surfaceSecondary)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .font(DSTypographySettings.shared.toolCardFont)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(DSTheme.surfaceSecondary.opacity(0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6)
+                )
             }
 
             if !liveStream.content.isEmpty {
@@ -527,14 +539,20 @@ public struct StreamingTurnRow: View {
                     }
                     if !liveStream.liveTail.isEmpty {
                         Text(liveStream.liveTail + " ▍")
-                            .font(.body)
+                            .font(DSTypographySettings.shared.chatBodyFont)
+                            .lineSpacing(DSTypographySettings.shared.lineSpacing)
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(12)
-                .background(DSTheme.surfaceSecondary)
-                .clipShape(RoundedRectangle(cornerRadius: DSTheme.cornerBubble, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(DSTheme.surfaceSecondary.opacity(0.92))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(DSTheme.brand.opacity(0.22), lineWidth: 0.8)
+                )
             }
         }
         .task(id: liveStream.startedAt) {

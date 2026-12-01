@@ -66,25 +66,46 @@ public struct LongReplyReadingPill: View {
         HStack(spacing: 8) {
             Button(action: onJumpTop) {
                 Image(systemName: "arrow.up.to.line")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DSTheme.brand)
+                    .frame(width: 24, height: 24)
+                    .background(DSTheme.brand.opacity(0.10))
+                    .clipShape(Circle())
             }
-            Divider().frame(height: 14)
+            .buttonStyle(.plain)
+
             Button { showOutline = true } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(currentSection.isEmpty ? "长回复大纲" : currentSection)
-                        .font(.caption.weight(.medium))
+                        .font(DSTypographySettings.shared.metaCaptionFont.weight(.medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(headings.count) 节")
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(DSTheme.surfaceSecondary)
+                        .clipShape(Capsule())
                     Image(systemName: "chevron.down")
-                        .font(.caption2)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(DSTheme.surfacePrimary)
-        .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
-        .clipShape(Capsule())
-        .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+        .background(.regularMaterial)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
         .sheet(isPresented: $showOutline) {
             NavigationStack {
                 List(headings) { h in
@@ -93,6 +114,7 @@ public struct LongReplyReadingPill: View {
                         onJumpHeading(h)
                     } label: {
                         Text(h.title)
+                            .font(DSTypographySettings.shared.chatBodyFont)
                             .padding(.leading, CGFloat((h.level - 1) * 12))
                     }
                 }
