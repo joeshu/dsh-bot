@@ -62,11 +62,16 @@ final class NativeRuntimeTests: XCTestCase {
     func testARM64GuestPTYCommandPolicyAllowsShellSyntaxAndRejectsHiddenControls() throws {
         let command = "printf '%s\\n' 'shell'; false\nprintf 'second line\\n'"
         XCTAssertEqual(try ARM64GuestPTYCommandPolicy.validate(command), command)
+        XCTAssertEqual(try ARM64GuestPTYCommandPolicy.validate("printf 'a\tb\\n'"), "printf 'a\tb\\n'")
         XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate(" \n "))
-        XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate("echo\tunsafe"))
+        XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate("echo\u{0007}unsafe"))
         XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate("echo \u{202e}unsafe"))
         XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate(String(repeating: "x", count: 8_001)))
         XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validate(String(repeating: "x", count: 3_501)))
+        XCTAssertEqual(try ARM64GuestPTYCommandPolicy.validateWorkspaceCwd("sub/dir"), "/workspace/sub/dir")
+        XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.validateWorkspaceCwd("../etc"))
+        XCTAssertTrue(try ARM64GuestPTYCommandPolicy.buildEnvironmentPrefix(["FOO": "bar"]).contains("export FOO='bar'"))
+        XCTAssertThrowsError(try ARM64GuestPTYCommandPolicy.buildEnvironmentPrefix(["LD_PRELOAD": "/tmp/x.so"]))
     }
 
     func testARM64GuestPTYSessionDirectoryBindsIDsToOneOwner() async throws {
