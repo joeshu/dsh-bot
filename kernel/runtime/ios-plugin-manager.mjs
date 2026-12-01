@@ -10,6 +10,7 @@ const HOST_DSH_VERSION = (() => {
 })()
 import { randomUUID, createHash } from 'node:crypto'
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { isIP } from 'node:net'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -241,7 +242,10 @@ async function stageWritablePurgeSafeAiBase(pluginRoot, dshHomeFallback = '') {
   return writableAiBase
 }
 
-async function adaptPurgeSafeCoreForIOS(pluginRoot) {
+export async function adaptPurgeSafeCoreForIOS(
+  pluginRoot,
+  runtimePackageJsonPath = fileURLToPath(new URL('./package.json', import.meta.url)),
+) {
   const warnings = []
   const corePath = resolve(pluginRoot, 'lib', 'core.js')
   let source
@@ -276,12 +280,17 @@ async function adaptPurgeSafeCoreForIOS(pluginRoot) {
   const toolsPath = resolve(pluginRoot, 'lib', 'redteam', 'tools.js')
   let toolsSource
   try { toolsSource = await readFile(toolsPath, 'utf8') } catch (error) {
-    if (error.code !== 'ENOENT') throw error
+    if (error.code !== 'ENOENT') {
+      warnings.push(`lib/redteam/tools.js 无法读取（${error.code || error.message}），已跳过校验并保持原文件不变`)
+    }
   }
+  const currentRuntimePkg = typeof runtimePackageJsonPath === 'string' && runtimePackageJsonPath.trim()
+    ? runtimePackageJsonPath
+    : fileURLToPath(new URL('./package.json', import.meta.url))
   if (toolsSource && !toolsSource.includes(IOS_CORE_WRITABLE_MARKER)) {
     const toolsAnchor = 'function loadDefineTool() {\n  const candidates = []'
     if (toolsSource.includes(toolsAnchor)) {
-      const runtimePackageJson = JSON.stringify(fileURLToPath(new URL('./package.json', import.meta.url)))
+      const runtimePackageJson = JSON.stringify(currentRuntimePkg)
       toolsSource = toolsSource.replace(
         toolsAnchor,
         `function loadDefineTool() {\n  /* ${IOS_CORE_WRITABLE_MARKER} */\n  const candidates = [${runtimePackageJson}]`,
@@ -289,6 +298,48 @@ async function adaptPurgeSafeCoreForIOS(pluginRoot) {
       await writeFile(toolsPath, toolsSource, 'utf8')
     } else {
       warnings.push('lib/redteam/tools.js 未匹配到 loadDefineTool()，请核对工具定义加载路径')
+    }
+  } else if (toolsSource && toolsSource.includes(IOS_CORE_WRITABLE_MARKER)) {
+    const candidatesAfterMarkerRe = new RegExp(
+      `(${IOS_CORE_WRITABLE_MARKER}[\\s\\S]*?const\\s+candidates\\s*=\\s*\\[)([^\\]]*)(\\])`,
+    )
+    const match = toolsSource.match(candidatesAfterMarkerRe)
+    let bakedPath = null
+    if (match) {
+      const rawInner = match[2].trim()
+      if (rawInner.length >= 2 && rawInner.startsWith('"') && rawInner.endsWith('"')) {
+        try {
+          const parsed = JSON.parse(rawInner)
+          if (typeof parsed === 'string' && parsed.trim()) bakedPath = parsed
+        } catch {}
+      } else if (rawInner.length >= 2 && rawInner.startsWith("'") && rawInner.endsWith("'")) {
+        const body = rawInner.slice(1, -1)
+        if (!/(^|[^\\])'/.test(body)) {
+          const unquoted = body.replace(/\\'/g, "'").replace(/\\\\/g, '\\')
+          if (unquoted.trim()) bakedPath = unquoted
+        }
+      }
+    }
+    if (!bakedPath) {
+      warnings.push('lib/redteam/tools.js 已含兼容标记但无法解析烘死的 candidates 路径，已保持原文件不变')
+    } else {
+      let bakedValid = false
+      try {
+        const req = createRequire(bakedPath)
+        const mod = req('@deepseek-ai/dsh-tools')
+        bakedValid = typeof mod?.defineTool === 'function'
+      } catch {
+        bakedValid = false
+      }
+      if (!bakedValid) {
+        const runtimePackageJson = JSON.stringify(currentRuntimePkg)
+        const rewritten = toolsSource.replace(
+          candidatesAfterMarkerRe,
+          (_, prefix, _inner, suffix) => `${prefix}${runtimePackageJson}${suffix}`,
+        )
+        await writeFile(toolsPath, rewritten, 'utf8')
+        warnings.push('lib/redteam/tools.js 已装插件的 bundle 路径已过期，已按当前路径重写')
+      }
     }
   }
   return warnings
