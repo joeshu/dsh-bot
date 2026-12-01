@@ -503,7 +503,7 @@ public final class LocalAgentHost: ObservableObject {
         if !forceRefresh,
            let cached = cachedLoopbackSession,
            cached.runtimeGeneration == gen,
-           (!cached.cookies.isEmpty || cached.exchangeStatusCode == 200) {
+           !cached.cookies.isEmpty {
             return cached
         }
         if forceRefresh {

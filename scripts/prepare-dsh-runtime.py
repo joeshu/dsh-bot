@@ -39,6 +39,7 @@ FILES = {
     "intent-router.mjs": SOURCE / "intent-router.mjs",
     "capability-provisioner.mjs": SOURCE / "capability-provisioner.mjs",
     "v4-provisioner-wiring.mjs": SOURCE / "v4-provisioner-wiring.mjs",
+    "web-roster-repair.mjs": SOURCE / "web-roster-repair.mjs",
     "alpine-apk-catalog.json": ROOT / "scripts" / "alpine-apk-catalog.json",
     "skill-distiller.mjs": SOURCE / "skill-distiller.mjs",
     "session-workspace-isolator.mjs": SOURCE / "session-workspace-isolator.mjs",

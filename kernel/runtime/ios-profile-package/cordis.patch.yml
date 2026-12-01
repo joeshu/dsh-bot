@@ -713,6 +713,9 @@
     - id: ui-session-status
       name: '@deepseek-ai/dsh-client-ui-session-status'
 
+    - id: ui-session-panel
+      name: '@deepseek-ai/dsh-client-ui-session-panel'
+
     - id: resources
       name: '@deepseek-ai/dsh-client-resources'
 
@@ -840,11 +843,10 @@
     - id: ui-settings-session-log
       name: '@deepseek-ai/dsh-client-ui-settings-session-log'
 
-    - id: ui-settings-plugins
-      name: '@deepseek-ai/dsh-client-ui-settings-plugins'
-
-    - id: ui-settings-plugin-inventory
-      name: '@deepseek-ai/dsh-client-ui-settings-plugin-inventory'
+    # Replaced removed 0.2.2 settings-plugins / settings-plugin-inventory entries
+    # (absent from 0.2.3-alpha.2 package-lock.json) with the pinned ui-plugin-manager package.
+    - id: ui-plugin-manager
+      name: '@deepseek-ai/dsh-client-ui-plugin-manager'
 
     - id: ui-settings-agent-loop
       name: '@deepseek-ai/dsh-client-ui-settings-agent-loop'

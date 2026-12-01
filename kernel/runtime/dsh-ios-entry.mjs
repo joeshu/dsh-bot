@@ -32,6 +32,7 @@ import { ToolSearchEngine, buildDeferredDeclarations } from './tool-search.mjs'
 import { IntentRouter } from './intent-router.mjs'
 import { CapabilityProvisioner } from './capability-provisioner.mjs'
 import { createProductionV4Provisioner, getProvisionerReadiness } from './v4-provisioner-wiring.mjs'
+import { reconcileProfileWebRoster } from './web-roster-repair.mjs'
 import { SessionWorkspaceIsolator } from './session-workspace-isolator.mjs'
 import { SkillDistiller } from './skill-distiller.mjs'
 let DatabaseSync = null; try { ({ DatabaseSync } = await import('node:sqlite')) } catch {}
@@ -1289,6 +1290,15 @@ async function boot() {
     },
   })
   initProfile(PROFILE_DIR, [PROFILE_BUNDLE])
+  try {
+    reconcileProfileWebRoster({
+      profileDir: PROFILE_DIR,
+      installDir: INSTALL_DIR,
+      bundlePatchPath: join(INSTALL_DIR, 'node_modules', '@dsbot', 'dsh-ios-profile', 'cordis.patch.yml'),
+    })
+  } catch {
+    // Roster repair is best-effort: a stale profile must never block boot.
+  }
   if (workerData?.safeMode || workerData?.recoveringRevision) await settlePluginRevision(PROFILE_DIR, true)
   const safeMode = workerData?.safeMode === true
   const compatibilityPatch = await preparePurgeSafeIOSOverlay(!safeMode)
@@ -1817,6 +1827,8 @@ const REQUIRED_WEB_BOOT_ENTRIES = [
   '@deepseek-ai/dsh-client-ui-layout',
   '@deepseek-ai/dsh-client-ui-session',
   '@deepseek-ai/dsh-client-ui-session-status',
+  '@deepseek-ai/dsh-client-ui-session-panel',
+  '@deepseek-ai/dsh-client-ui-plugin-manager',
   '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-sidebar',
 ]

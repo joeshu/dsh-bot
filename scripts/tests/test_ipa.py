@@ -263,6 +263,7 @@ class IPARegressionTests(unittest.TestCase):
             archive.writestr(base + "DSHRuntime/intent-router.mjs", b"// intent-router.mjs")
             archive.writestr(base + "DSHRuntime/capability-provisioner.mjs", b"// capability-provisioner.mjs")
             archive.writestr(base + "DSHRuntime/v4-provisioner-wiring.mjs", b"// v4-provisioner-wiring.mjs")
+            archive.writestr(base + "DSHRuntime/web-roster-repair.mjs", b"// web-roster-repair.mjs")
             archive.writestr(base + "DSHRuntime/alpine-apk-catalog.json", b'{"schemaVersion":2,"installEnabled":true,"packages":[]}')
             archive.writestr(base + "DSHRuntime/skill-distiller.mjs", b"// skill-distiller.mjs")
             archive.writestr(base + "DSHRuntime/session-workspace-isolator.mjs", b"// session-workspace-isolator.mjs")

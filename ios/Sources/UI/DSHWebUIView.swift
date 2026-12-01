@@ -91,7 +91,7 @@ public struct DSHWebUIView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                    } else if !webDiag.isEmpty && (loadProgress < 1.0 || errorMessage != nil) {
+                    } else if !webDiag.isEmpty && (loadProgress < 1.0 || errorMessage != nil || webDiag.hasPrefix("Web 启动阻滞")) {
                         Text(webDiag)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -306,6 +306,11 @@ public struct DSHWebUIView: View {
                         dismiss()
                     } else if action == "openAgentBrowser" {
                         showAgentBrowser = true
+                    } else if action.hasPrefix("webBootStalled:") {
+                        let detail = String(action.dropFirst("webBootStalled:".count))
+                        webDiag = "Web 启动阻滞: \(detail)"
+                    } else if action == "webBootResolved" {
+                        if webDiag.hasPrefix("Web 启动阻滞") { webDiag = "" }
                     }
                 },
                 onDisconnect: { reason in
@@ -477,9 +482,17 @@ public struct DSHWebUIView: View {
             let cookies = LocalAgentHost.normalizedLoopbackCookies(session.cookies)
             errorMessage = nil
             allowedPort = port
-            authCookies = cookies
-            webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode) C:\(cookies.count) shared"
-            launchURL = session.origin
+            if session.authenticated && cookies.isEmpty {
+                // Exchange returned 200/303 without Set-Cookie; navigate directly to the
+                // tokenized entryURL so WKWebView commits Set-Cookie atomically on redirect.
+                authCookies = []
+                webDiag = "P:\(port) A:1 S:\(session.exchangeStatusCode) C:0 direct-tok-fallback"
+                launchURL = session.entryURL
+            } else {
+                authCookies = cookies
+                webDiag = "P:\(port) A:\(session.authenticated ? 1 : 0) S:\(session.exchangeStatusCode) C:\(cookies.count) shared"
+                launchURL = session.origin
+            }
             if forceReload {
                 reloadToken = UUID()
             }
@@ -795,6 +808,29 @@ private struct LoopbackWebView: UIViewRepresentable {
 
       var observer = new MutationObserver(schedulePass);
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+      // 6. Read-only client boot watchdog: surface stalled __DSH_BOOT_READY__ / plugin-load failures to native diag
+      var bootResolved = false;
+      try {
+        if (window.__DSH_BOOT_READY__ && typeof window.__DSH_BOOT_READY__.then === 'function') {
+          window.__DSH_BOOT_READY__.then(function() { bootResolved = true; postNative({ action: 'webBootResolved' }); }, function(err) {
+            postNative({ action: 'webBootStalled', detail: 'boot rejected: ' + String(err || 'unknown').slice(0, 140) });
+          });
+        }
+      } catch (_) {}
+      setTimeout(function() {
+        try {
+          if (bootResolved) return;
+          var text = (document.body && document.body.innerText) ? document.body.innerText : '';
+          if (text.includes('web boot:') || text.includes('Failed to load plugins') || text.includes('did not activate')) {
+            var firstLine = text.split(/\r?\n/).map(function(s) { return s.trim(); }).filter(Boolean).slice(0, 2).join(' | ');
+            postNative({ action: 'webBootStalled', detail: firstLine.slice(0, 160) });
+          } else if (window.__DSH_BOOT__ && window.__DSH_BOOT_READY__ && !bootResolved) {
+            var count = Array.isArray(window.__DSH_BOOT__.entries) ? window.__DSH_BOOT__.entries.length : 0;
+            postNative({ action: 'webBootStalled', detail: 'boot pending >6s (entries:' + count + ')' });
+          }
+        } catch (_) {}
+      }, 6000);
+
       schedulePass();
       setTimeout(schedulePass, 1200);
       setTimeout(schedulePass, 2600);
@@ -988,6 +1024,8 @@ private struct LoopbackWebView: UIViewRepresentable {
                    let isDark = body["isDark"] as? Bool {
                     let color = Color(red: r / 255.0, green: g / 255.0, blue: b / 255.0)
                     self.onThemeChanged(color, isDark)
+                } else if action == "webBootStalled", let detail = body["detail"] as? String {
+                    self.onNativeAction("webBootStalled:\(detail)")
                 } else {
                     self.onNativeAction(action)
                 }

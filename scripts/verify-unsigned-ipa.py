@@ -266,7 +266,7 @@ def verify_runtime(archive, prefix, names):
     compat_adapter_path = prefix + "DSHRuntime/ios-openai-compat-adapter.mjs"
     persistence_path = prefix + "DSHRuntime/sqlite-session-persistence.mjs"
     protocol_path = prefix + "DSHRuntime/ipc-protocol.mjs"
-    v4_runtime_paths = [prefix + "DSHRuntime/" + m for m in ['session-tool-registry.mjs', 'lazy-hydrator.mjs', 'tool-search.mjs', 'intent-router.mjs', 'capability-provisioner.mjs', 'v4-provisioner-wiring.mjs', 'alpine-apk-catalog.json', 'skill-distiller.mjs', 'session-workspace-isolator.mjs', 'v4-profile-boot.mjs', 'v4-llm-hooks.mjs', 'session-organizer-store.mjs', 'cost-tracker.mjs', 'provider-router.mjs', 'terminal-history-store.mjs', 'knowledge-rag-store.mjs', 'automation-scheduler-store.mjs', 'privacy-audit-store.mjs', 'diagnostics-telemetry-store.mjs', 'plugin-dev-kit.mjs', 'backup-restore-manager.mjs', 'selfcheck-evaluators.mjs']]
+    v4_runtime_paths = [prefix + "DSHRuntime/" + m for m in ['session-tool-registry.mjs', 'lazy-hydrator.mjs', 'tool-search.mjs', 'intent-router.mjs', 'capability-provisioner.mjs', 'v4-provisioner-wiring.mjs', 'web-roster-repair.mjs', 'alpine-apk-catalog.json', 'skill-distiller.mjs', 'session-workspace-isolator.mjs', 'v4-profile-boot.mjs', 'v4-llm-hooks.mjs', 'session-organizer-store.mjs', 'cost-tracker.mjs', 'provider-router.mjs', 'terminal-history-store.mjs', 'knowledge-rag-store.mjs', 'automation-scheduler-store.mjs', 'privacy-audit-store.mjs', 'diagnostics-telemetry-store.mjs', 'plugin-dev-kit.mjs', 'backup-restore-manager.mjs', 'selfcheck-evaluators.mjs']]
     # The vendored profile-boot bundle is NOT shipped anymore: it is
     # incompatible with the installed dsh-app-boot and the entry boots via
     # kernel/runtime/v4-profile-boot.mjs instead.
