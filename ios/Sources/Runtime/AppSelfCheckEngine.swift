@@ -170,6 +170,7 @@ public final class AppSelfCheckStore: ObservableObject {
     public var passCount: Int { items.filter { $0.status == .pass }.count }
     public var warnCount: Int { items.filter { $0.status == .warn }.count }
     public var failCount: Int { items.filter { $0.status == .fail }.count }
+    public var issueCount: Int { warnCount + failCount }
     public var expandedCheckCount: Int { items.filter { Self.expandedCategoryKeys.contains($0.category) }.count }
 
     public func cancel() {
@@ -594,7 +595,7 @@ public final class AppSelfCheckStore: ObservableObject {
                 command: probeCmd,
                 sessionID: "selfcheck",
                 turnID: "ish-\(Int(Date().timeIntervalSince1970))",
-                timeoutSeconds: 8
+                timeoutSeconds: 18
             )
             let out = res.output
             let hasResolv = out.contains("RESOLV=OK")
@@ -623,7 +624,7 @@ public final class AppSelfCheckStore: ObservableObject {
                 category: "routine",
                 title: "终端 / iSH 桥接",
                 status: .warn,
-                evidence: "iSH 探针未通过（8s 保护）：\(SelfCheckRedactor.redactText(error.localizedDescription))",
+                evidence: "iSH 探针未通过（18s 保护）：\(SelfCheckRedactor.redactText(error.localizedDescription))",
                 fixHint: "iSH 根文件系统或联网桥未就绪，可在「系统诊断与备份」修复 Alpine 根文件系统。",
                 durationMs: elapsedMs(since: start)
             ))
@@ -1284,5 +1285,32 @@ public final class AppSelfCheckStore: ObservableObject {
             let negCode = rawCode < 0 ? rawCode : -1
             return (negCode, 0, negCode)
         }
+    }
+
+    /// Builds a structured, redacted remediation prompt containing all FAIL and WARN items
+    /// so the main AI Bot can immediately inspect runtime state and execute safe automated repairs.
+    public func buildAIRepairPrompt(host: LocalAgentHost) -> String {
+        let issues = items.filter { $0.status == .fail || $0.status == .warn }
+        var lines: [String] = []
+        lines.append("请根据以下 DS-Bot 应用内自检告警，自动排查根因并执行安全修复：")
+        lines.append("")
+        lines.append("- 版本：DS-Bot \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+        lines.append("- 汇总：失败 \(failCount) 项 · 警告 \(warnCount) 项 · 通过 \(passCount) 项")
+        lines.append("")
+        lines.append("## 告警明细")
+        for item in issues {
+            let tag = item.status == .fail ? "[FAIL]" : "[WARN]"
+            let ev = SelfCheckRedactor.redactText(item.evidence)
+            lines.append("- \(tag) \(item.title)：\(ev)")
+            if !item.fixHint.isEmpty {
+                lines.append("  - 建议：\(SelfCheckRedactor.redactText(item.fixHint))")
+            }
+        }
+        lines.append("")
+        lines.append("## 修复要求")
+        lines.append("1. 先调用 `ios_runtime_inspect` 检查当前会话、技能、凭据与 Alpine 工具状态。")
+        lines.append("2. 对可通过 `terminal_exec` / `terminal_job_start` / `python_exec` 修复的问题（如缺失工具包、DNS `/etc/resolv.conf`、环境探测等）直接执行修复并复测验证。")
+        lines.append("3. 对需要用户手工配置的项目（如 API Key、系统权限、离线升级 IPA）给出清晰、分步骤的可执行指引。")
+        return lines.joined(separator: "\n")
     }
 }

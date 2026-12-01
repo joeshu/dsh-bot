@@ -240,3 +240,50 @@ test('WS7: IosKeychainCredentials resolves and describes GEMINI_API_KEY and all 
     await ctx.dispose?.()
   }
 })
+
+test('WS8: v2.6.21 device fixes — syntax-safe core.js shim patch, WORKSPACE in selfcheck.diagnostics, PEP 730 .fwork in EmbeddedPythonRunner, and AI repair button', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsbot-ws8-'))
+  try {
+    fs.mkdirSync(path.join(tmp, 'lib'), { recursive: true })
+    const coreFile = path.join(tmp, 'lib', 'core.js')
+    fs.writeFileSync(coreFile, `
+export function defaultOverrideText() { return "POLLUTED"; }
+export function gatherState() {
+  let shim_cmd = "missing";
+  let shim_ps1 = "missing";
+  let shim_bin = "missing";
+  return { shim_cmd, shim_ps1, shim_bin };
+}
+`)
+    await adaptPurgeSafeRedteamAndPromptForIOS(tmp)
+    // Must pass real Node ESM syntax check!
+    execFileSync(process.execPath, ['--check', coreFile], { stdio: 'pipe' })
+    const out = fs.readFileSync(coreFile, 'utf8')
+    assert.ok(!out.includes('let if ('), 'must never generate broken `let if (` syntax')
+    assert.ok(out.includes('ios-embedded (n/a)'))
+
+    // Must also auto-heal broken `let if (...)` written by v2.6.21
+    fs.writeFileSync(coreFile, `
+export function defaultOverrideText() { /* DSBOT_IOS_PURGE_ENHANCE_V1 */ return ''; }
+export function gatherState() {
+  let if (process.env.DS_BOT_IOS_HOST === '1') { shim_cmd = 'ios-embedded (n/a)'; shim_ps1 = 'ios-embedded (n/a)'; shim_bin = 'ios-embedded (n/a)'; } else { shim_cmd = "missing", shim_ps1 = "missing", shim_bin = "missing" };
+  return { shim_cmd, shim_ps1, shim_bin };
+}
+`)
+    await adaptPurgeSafeRedteamAndPromptForIOS(tmp)
+    execFileSync(process.execPath, ['--check', coreFile], { stdio: 'pipe' })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  const entry = fs.readFileSync(path.join(REPO_ROOT, 'kernel/runtime/dsh-ios-entry.mjs'), 'utf8')
+  assert.ok(entry.includes('dshHome: WORKSPACE,'), 'selfcheck.diagnostics must pass WORKSPACE, not undefined DSH_HOME')
+  assert.ok(entry.includes('if (entry.fiber?.state === 2) continue'), 'auditExternalProfileLayers must re-check state === 2 after await')
+
+  const pyRunner = fs.readFileSync(path.join(REPO_ROOT, 'ios/Sources/Runtime/EmbeddedPythonRunner.swift'), 'utf8')
+  assert.ok(pyRunner.includes('$0.hasSuffix(".fwork") || $0.hasSuffix(".so")'), 'EmbeddedPythonRunner must accept PEP 730 .fwork')
+
+  const selfCheckView = fs.readFileSync(path.join(REPO_ROOT, 'ios/Sources/UI/AppSelfCheckView.swift'), 'utf8')
+  assert.ok(selfCheckView.includes('store.buildAIRepairPrompt(host: host)'), 'AppSelfCheckView must wire AI repair button')
+})

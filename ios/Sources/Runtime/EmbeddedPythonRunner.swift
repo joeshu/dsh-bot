@@ -33,15 +33,15 @@ public actor EmbeddedPythonRunner {
         guard fm.fileExists(atPath: encodingsInit.path) else {
             return (nil, "Frameworks/Python.framework 缺少 PEP 730 stdlib（lib/python3.15/encodings/__init__.py），请重新打包包含 stdlib 与 lib-dynload 的 Route C IPA。")
         }
-        // m2: 只查 encodings 不够——.so 全丢时 encodings 还在，探针纯 Python 能过，
-        // import _json 才会炸；dynload 也要查。
+        // m2: 只查 encodings 不够——扩展模块全丢时 encodings 还在，探针纯 Python 能过，
+        // import _json/_socket 才会炸；PEP 730 使用 .fwork 重定向到顶层 Frameworks/pyext_*.framework。
         let dynloadDir = fw
             .appendingPathComponent("lib", isDirectory: true)
             .appendingPathComponent("python3.15", isDirectory: true)
             .appendingPathComponent("lib-dynload", isDirectory: true)
         let dynloadContents = (try? fm.contentsOfDirectory(atPath: dynloadDir.path)) ?? []
-        guard dynloadContents.contains(where: { $0.hasSuffix(".so") }) else {
-            return (nil, "Frameworks/Python.framework 缺少 PEP 730 lib-dynload 扩展模块（lib/python3.15/lib-dynload/*.so），请重新打包包含 68 个 .so 的 Route C IPA。")
+        guard dynloadContents.contains(where: { $0.hasSuffix(".fwork") || $0.hasSuffix(".so") }) else {
+            return (nil, "Frameworks/Python.framework 缺少 PEP 730 lib-dynload 扩展模块（lib/python3.15/lib-dynload/*.fwork），请重新打包包含 68 个扩展模块的 Route C IPA。")
         }
         return (fw.path, nil)
     }

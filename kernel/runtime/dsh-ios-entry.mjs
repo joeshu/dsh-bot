@@ -676,6 +676,7 @@ async function auditExternalProfileLayers(profileLayers) {
         try { await entry.fiber.await() } catch (error) {
           throw new Error(`iOS DSH profile bundle entry failed: ${label}`, { cause: error })
         }
+        if (entry.fiber?.state === 2) continue
       }
       throw new Error(`iOS DSH profile bundle entry is inactive: ${label}${missing.length ? ` (waiting for ${missing.join(', ')})` : ''}`)
     }
@@ -2104,7 +2105,7 @@ rpc.handle('selfcheck.diagnostics', async () => {
   let snapshot
   try {
     snapshot = buildSelfCheckDiagnostics({
-      dshHome: DSH_HOME,
+      dshHome: WORKSPACE,
       installAnchor: INSTALL_DIR,
       profileDir: PROFILE_DIR,
       liveConfig,

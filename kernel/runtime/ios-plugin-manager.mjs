@@ -408,25 +408,32 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
   const corePath = resolve(pluginRoot, 'lib', 'core.js')
   try {
     let src = await readFile(corePath, 'utf8')
+    let changed = false
+    // Auto-heal broken `let if (process.env.DS_BOT_IOS_HOST === '1') ...` from v2.6.21 if present
+    const brokenShimRe = /\b(let|var)\s+if\s*\(\s*process\.env\.DS_BOT_IOS_HOST\s*===\s*'1'\s*\)\s*\{\s*shim_cmd\s*=\s*'ios-embedded \(n\/a\)';\s*shim_ps1\s*=\s*'ios-embedded \(n\/a\)';\s*shim_bin\s*=\s*'ios-embedded \(n\/a\)';\s*\}\s*else\s*\{\s*([\s\S]{0,160}?)\s*\}/
+    if (brokenShimRe.test(src)) {
+      src = src.replace(brokenShimRe, (_, kw, inner) => `${kw} ${inner}`)
+      changed = true
+    }
     if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
-      let changed = false
       const overrideRe = /export\s+function\s+defaultOverrideText\s*\([^)]*\)\s*\{/
       if (overrideRe.test(src)) {
         src = src.replace(overrideRe, (m) => `${m}\n  /* ${IOS_PURGE_ENHANCE_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') return '';`)
         changed = true
       }
-      const shimMissingRe = /(shim_cmd\s*=\s*["']missing["'][\s\S]{0,120}?shim_bin\s*=\s*["']missing["'])/
-      if (shimMissingRe.test(src)) {
-        src = src.replace(
-          shimMissingRe,
-          `if (process.env.DS_BOT_IOS_HOST === '1') { shim_cmd = 'ios-embedded (n/a)'; shim_ps1 = 'ios-embedded (n/a)'; shim_bin = 'ios-embedded (n/a)'; } else { $1 }`,
-        )
-        changed = true
-      }
-      if (changed) {
-        await writeFile(corePath, src, 'utf8')
-        adapted.push('lib/core.js')
-      }
+    }
+    // Expression-level replacement is valid after `let`, `var`, or bare assignment
+    const shimExprRe = /(\bshim_(?:cmd|ps1|bin)\s*=\s*)(["'])missing\2/g
+    if (shimExprRe.test(src)) {
+      src = src.replace(
+        shimExprRe,
+        `$1(process.env.DS_BOT_IOS_HOST === '1' ? 'ios-embedded (n/a)' : 'missing')`,
+      )
+      changed = true
+    }
+    if (changed) {
+      await writeFile(corePath, src, 'utf8')
+      adapted.push('lib/core.js')
     }
   } catch {}
 

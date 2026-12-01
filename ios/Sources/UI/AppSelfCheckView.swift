@@ -7,6 +7,7 @@ import UIKit
 /// AI Model Self-Check (user-configured models only), and Combined All-Check,
 /// with live progress, re-run, and one-tap redacted Markdown report copy.
 public struct AppSelfCheckView: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var host: LocalAgentHost
     @StateObject private var store = AppSelfCheckStore()
     @State private var selectedMode: SelfCheckMode
@@ -76,6 +77,25 @@ public struct AppSelfCheckView: View {
                     .disabled(store.items.isEmpty || store.isRunning)
                 }
                 .font(.caption.weight(.semibold))
+
+                if store.issueCount > 0 && !store.isRunning {
+                    Button {
+                        let prompt = store.buildAIRepairPrompt(host: host)
+                        let repairModel = host.bots.first(where: { $0.id == "main" })?.model ?? ModelProvider.defaultModel
+                        copiedBanner = "已发送 \(store.issueCount) 项告警给主 Bot 进行 AI 自动诊断与修复"
+                        DSHaptics.notify(.success)
+                        Task {
+                            await host.sendMessage(sessionId: "main", text: prompt, model: repairModel)
+                        }
+                        dismiss()
+                    } label: {
+                        Label("AI 一键诊断并修复（\(store.issueCount) 项告警）", systemImage: "wand.and.stars")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(DSTheme.warning)
+                    .font(.caption.weight(.semibold))
+                }
 
                 if let copiedBanner {
                     Text(copiedBanner)
