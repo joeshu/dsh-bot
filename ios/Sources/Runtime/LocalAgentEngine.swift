@@ -261,7 +261,17 @@ public final class LocalAgentTransport: IPCByteTransport, @unchecked Sendable {
     /// (16 MB heap limit, 256 KB stack limit, monotonic interrupt timeout, zero Node/FS/host bindings).
     func evaluateQuickJSSandbox(_ script: String, timeoutMilliseconds: Int32 = 2_000) async -> [String: Any] {
         let clamped = max(100, min(timeoutMilliseconds, 5_000))
-        let result = await js.evaluate(script, timeoutMilliseconds: clamped)
+        var result = await js.evaluate(script, timeoutMilliseconds: clamped)
+        if !result.ok,
+           let err = result.error,
+           err.localizedCaseInsensitiveContains("return"),
+           script.contains("return") {
+            let wrapped = "(() => {\n\(script)\n})()"
+            let retry = await js.evaluate(wrapped, timeoutMilliseconds: clamped)
+            if retry.ok {
+                result = retry
+            }
+        }
         var lines = result.logs
         if !result.value.isEmpty { lines.append(result.value) }
         return [

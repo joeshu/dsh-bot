@@ -146,17 +146,26 @@ public enum ARM64GuestPTYCommandPolicy {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Computes a POSIX `TZ` export line from the host iOS timezone (e.g. `export TZ='UTC-8'` for UTC+8)
-    /// so Alpine's musl libc displays exact local time without needing `/usr/share/zoneinfo`.
+    /// Computes a POSIX.1-2008 `TZ` export line from the host iOS timezone (e.g. `export TZ='<+08>-8'` for UTC+8)
+    /// so Alpine's musl libc displays exact local time AND accurate `+08` label (never misleading `UTC`).
     public static func posixTimeZoneExport(timeZone: TimeZone = .current) -> String {
         let secs = timeZone.secondsFromGMT()
-        // POSIX TZ sign is inverted relative to ISO-8601: UTC+8 => "UTC-8", UTC-5 => "UTC+5".
+        if secs == 0 {
+            return "export TZ='UTC0'\n"
+        }
+        // POSIX TZ sign is inverted relative to ISO-8601: UTC+8 => offset "-8", label "<+08>".
+        let labelSign = secs >= 0 ? "+" : "-"
         let posixSign = secs >= 0 ? "-" : "+"
         let absSecs = abs(secs)
         let hours = absSecs / 3600
         let mins = (absSecs % 3600) / 60
-        let spec = mins == 0 ? "UTC\(posixSign)\(hours)" : String(format: "UTC%@%d:%02d", posixSign, hours, mins)
-        return "export TZ=\(shellSingleQuote(spec))\n"
+        let label = mins == 0
+            ? String(format: "<%@%02d>", labelSign, hours)
+            : String(format: "<%@%02d%02d>", labelSign, hours, mins)
+        let offset = mins == 0
+            ? "\(posixSign)\(hours)"
+            : String(format: "%@%d:%02d", posixSign, hours, mins)
+        return "export TZ=\(shellSingleQuote(label + offset))\n"
     }
 
     /// Standard POSIX shell preamble for iSH guest PTYs: disables echo, puts `/workspace/bin` on `PATH`,
@@ -266,6 +275,10 @@ public actor ARM64GuestPTYCommandRunner {
             throw CancellationError()
         }
 
+        let boundaryToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let beginMarker = "__DSBOT_B_\(boundaryToken)__"
+        let endMarkerPrefix = "__DSBOT_E_\(boundaryToken)__:"
+
         // Standard guest environment: /workspace/bin on PATH, /tmp & TMPDIR, /dev/shm fallback, POSIX TZ, resolv.conf.
         var preamble = ARM64GuestPTYCommandPolicy.standardGuestEnvironmentPreamble()
         if !envPrefix.isEmpty {
@@ -275,9 +288,9 @@ public actor ARM64GuestPTYCommandRunner {
             preamble += "cd -- \(ARM64GuestPTYCommandPolicy.shellSingleQuote(guestCwd)) || exit 2\n"
         }
         var input = Data(preamble.utf8)
-        input.append(Data("{\n".utf8))
+        input.append(Data("printf '\\n%s\\n' '\(beginMarker)'\n{\n".utf8))
         input.append(Data(command.utf8))
-        input.append(Data("\n} </dev/null\nexit\n".utf8))
+        input.append(Data("\n} </dev/null\n__dsbot_rc=$?\nprintf '\\n%s%d\\n' '\(endMarkerPrefix)' \"$__dsbot_rc\"\nexit \"$__dsbot_rc\"\n".utf8))
 
         let outputLimit = overrideMaxBytes ?? (allowBackgroundTimeout ? Self.backgroundOutputBytes : Self.defaultOutputBytes)
 
@@ -287,7 +300,13 @@ public actor ARM64GuestPTYCommandRunner {
                 return try await withThrowingTaskGroup(of: RaceResult.self) { group in
                     group.addTask {
                         do {
-                            return .completed(.success(try await Self.collectOutput(from: stream, maxBytes: outputLimit, onOutputChunk: onOutputChunk)))
+                            return .completed(.success(try await Self.collectOutput(
+                                from: stream,
+                                maxBytes: outputLimit,
+                                beginMarker: beginMarker,
+                                endMarkerPrefix: endMarkerPrefix,
+                                onOutputChunk: onOutputChunk
+                            )))
                         } catch {
                             return .completed(.failure(error))
                         }
@@ -317,7 +336,7 @@ public actor ARM64GuestPTYCommandRunner {
                     case .timeout:
                         try? await runtime.sendInput(Data([0x03, 0x04]), owner: owner)
                         await runtime.closePTY(owner: owner)
-                        throw ARM64GuestPTYProtocolError.timeout("command execution after \(effectiveTimeoutSeconds)s (command did not finish in time; iSH guest has no outbound network — for HTTP/HTTPS/DNS/TCP probes use python_exec, web_fetch, or web_search)")
+                        throw ARM64GuestPTYProtocolError.timeout("command execution after \(effectiveTimeoutSeconds)s (command did not finish in time; iSH guest has no outbound network — for HTTP/HTTPS/DNS/TCP probes use python_exec or web_fetch)")
                     }
                 }
             } onCancel: {
@@ -347,9 +366,39 @@ public actor ARM64GuestPTYCommandRunner {
         return owner
     }
 
+    private static func extractCleanOutput(
+        raw: String,
+        beginMarker: String,
+        endMarkerPrefix: String,
+        fallbackExitCode: Int32
+    ) -> (output: String, exitCode: Int32) {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var slice = normalized
+        if let beginRange = normalized.range(of: "\(beginMarker)\n", options: .backwards) {
+            slice = String(normalized[beginRange.upperBound...])
+        } else if let beginRange = normalized.range(of: beginMarker, options: .backwards) {
+            slice = String(normalized[beginRange.upperBound...])
+        }
+        var exitCode = fallbackExitCode
+        if let endRange = slice.range(of: endMarkerPrefix, options: .backwards) {
+            let afterEnd = slice[endRange.upperBound...]
+            let rcDigits = afterEnd.prefix(while: { $0.isNumber || $0 == "-" })
+            if let parsed = Int32(rcDigits) {
+                exitCode = parsed
+            }
+            slice = String(slice[..<endRange.lowerBound])
+        }
+        if slice.hasSuffix("\n") {
+            slice.removeLast()
+        }
+        return (slice, exitCode)
+    }
+
     private static func collectOutput(
         from stream: AsyncThrowingStream<ARM64GuestPTYEvent, Error>,
         maxBytes: Int,
+        beginMarker: String,
+        endMarkerPrefix: String,
         onOutputChunk: (@Sendable (String) -> Void)?
     ) async throws -> ARM64GuestPTYCommandResult {
         var bytes = Data()
@@ -370,9 +419,16 @@ public actor ARM64GuestPTYCommandRunner {
                     }
                 }
             case .exited(let status):
+                let rawText = String(decoding: bytes, as: UTF8.self)
+                let cleaned = extractCleanOutput(
+                    raw: rawText,
+                    beginMarker: beginMarker,
+                    endMarkerPrefix: endMarkerPrefix,
+                    fallbackExitCode: status
+                )
                 return ARM64GuestPTYCommandResult(
-                    output: String(decoding: bytes, as: UTF8.self),
-                    exitCode: status,
+                    output: cleaned.output,
+                    exitCode: cleaned.exitCode,
                     truncated: truncated
                 )
             }

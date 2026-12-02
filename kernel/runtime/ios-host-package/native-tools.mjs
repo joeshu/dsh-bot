@@ -275,9 +275,9 @@ async function collectRedactedRuntimeInspect(context, runtime, exec) {
     },
     engineBoundaries: {
       fileTools: 'jailed to files/ workspace',
-      nodeExec: 'jailed to files/ (64 MiB V8 JS heap, ESM only, no require)',
-      pythonExec: 'iOS app sandbox (cwd=files/, outbound TCP/HTTP/HTTPS, import dsbot_toolkit)',
-      ishGuest: 'Alpine SQLite VFS + /workspace -> files/ (no openrc/outbound net, netlink commands blocked, POSIX TZ synced)',
+      nodeExec: 'jailed to files/ (~64-99 MB V8 JS heap, off-heap Buffers separate, ESM only, no require/WebAssembly)',
+      pythonExec: 'iOS app sandbox (cwd=files/, outbound TCP/HTTP/HTTPS, import dsbot_toolkit with verify=True default; API keys isolated from os.environ)',
+      ishGuest: 'Alpine 3.23 rootfs + /workspace -> files/ live bridge (no openrc/outbound net, netlink commands blocked, POSIX TZ synced)',
     },
     storageNote: 'df -h / inside iSH reports the host iOS app volume, not the ~10 MB Alpine rootfs; /workspace is the only live host<->guest file bridge.',
     detectedGuestBins: alpineBins.sort(),

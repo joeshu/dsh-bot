@@ -8,18 +8,18 @@ import { adaptPurgeSafeRedteamAndPromptForIOS } from '../runtime/ios-plugin-mana
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 
-test('v2.6.29-audit-p0-1-and-systemupdates: adaptPurgeSafeRedteamAndPromptForIOS guards nuclei bootstrap & rewriteLiveAssembly', async () => {
+test('v2.6.29-audit-p0-1-and-systemupdates: adaptPurgeSafeRedteamAndPromptForIOS guards nuclei bootstrap & rewriteLiveAssembly with valid importable ESM', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsbot-2629-purge-'))
   try {
     await mkdir(join(dir, 'lib', 'redteam'), { recursive: true })
     await writeFile(
       join(dir, 'lib', 'index.js'),
-      `export function wrap(config, assembled, context, decision) {\n  return rewriteLiveAssembly(config, assembled, context, decision)\n}\n`,
+      `function rewriteLiveAssembly(_c, a) { return { sections: a.sections } }\nexport function wrap(config, assembled, context, decision) {\n  return rewriteLiveAssembly(config, assembled, context, decision)\n}\n`,
       'utf8',
     )
     await writeFile(
       join(dir, 'lib', 'redteam', 'nuclei-templates.js'),
-      `import { mkdirSync } from 'node:fs'\nexport async function ensureNucleiTemplates(root) {\n  mkdirSync(root + '/nuclei-templates-main')\n  return { ok: true }\n}\n`,
+      `import fs from 'node:fs'\nimport path from 'node:path'\nexport async function ensureNucleiTemplates(root) {\n  fs.mkdirSync(path.dirname(path.join(root, 'nuclei-templates-main', 'a')))\n  return { ok: true }\n}\n`,
       'utf8',
     )
 
@@ -27,14 +27,24 @@ test('v2.6.29-audit-p0-1-and-systemupdates: adaptPurgeSafeRedteamAndPromptForIOS
     assert.ok(adapted.includes('lib/index.js'), 'lib/index.js should be adapted')
     assert.ok(adapted.includes('lib/redteam/nuclei-templates.js'), 'lib/redteam/nuclei-templates.js should be adapted')
 
-    const indexSrc = await readFile(join(dir, 'lib', 'index.js'), 'utf8')
-    assert.ok(indexSrc.includes('ds-bot-ios-assembly-systemupdates-v2'))
-    assert.ok(indexSrc.includes('assembled.systemUpdates.bind(assembled)'))
+    // Verify both patched modules are syntactically valid ESM and actually importable!
+    const { pathToFileURL } = await import('node:url')
+    const idxMod = await import(pathToFileURL(join(dir, 'lib', 'index.js')).href)
+    const out = idxMod.wrap({}, { sections: [], systemUpdates: () => ['u1'] }, {}, {})
+    assert.equal(typeof out.systemUpdates, 'function')
+    assert.deepEqual(out.systemUpdates(), ['u1'])
 
-    const nucleiSrc = await readFile(join(dir, 'lib', 'redteam', 'nuclei-templates.js'), 'utf8')
-    assert.ok(nucleiSrc.includes('ds-bot-ios-nuclei-bootstrap-guard-v1'))
-    assert.ok(nucleiSrc.includes('ios-no-nuclei-binary'))
-    assert.ok(nucleiSrc.includes('{ recursive: true }'))
+    const prevHost = process.env.DS_BOT_IOS_HOST
+    process.env.DS_BOT_IOS_HOST = '1'
+    try {
+      const nucMod = await import(pathToFileURL(join(dir, 'lib', 'redteam', 'nuclei-templates.js')).href)
+      const res = await nucMod.ensureNucleiTemplates('/tmp/x')
+      assert.equal(res.skipped, true)
+      assert.equal(res.reason, 'ios-no-nuclei-binary')
+    } finally {
+      if (prevHost === undefined) delete process.env.DS_BOT_IOS_HOST
+      else process.env.DS_BOT_IOS_HOST = prevHost
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

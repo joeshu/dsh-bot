@@ -454,12 +454,12 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
         changed = true
       }
     }
-    if (!src.includes(IOS_PURGE_SYSTEMUPDATES_MARKER)) {
-      const rewriteRetRe = /return\s+rewriteLiveAssembly\s*\(\s*([^)]+)\s*\)\s*;?/g
+    if (!src.includes(IOS_PURGE_SYSTEMUPDATES_MARKER) && !src.includes('ds-bot-ios-assembly-systemupdates-v1')) {
+      const rewriteRetRe = /return\s+rewriteLiveAssembly\s*\(\s*config\s*,\s*assembled\s*,\s*context\s*,\s*decision\s*\)\s*;?/
       if (rewriteRetRe.test(src)) {
         src = src.replace(
           rewriteRetRe,
-          (_m, argsExpr) => `/* ${IOS_PURGE_SYSTEMUPDATES_MARKER} */ { const __rewritten = rewriteLiveAssembly(${argsExpr}); if (__rewritten && typeof __rewritten === 'object' && typeof __rewritten.systemUpdates !== 'function') { __rewritten.systemUpdates = (typeof assembled !== 'undefined' && assembled && typeof assembled.systemUpdates === 'function') ? assembled.systemUpdates.bind(assembled) : (() => []); } return __rewritten; }`,
+          `/* ${IOS_PURGE_SYSTEMUPDATES_MARKER} */\n          const __rewritten = rewriteLiveAssembly(config, assembled, context, decision);\n          if (__rewritten && typeof __rewritten === 'object' && typeof __rewritten.systemUpdates !== 'function') {\n            __rewritten.systemUpdates = (assembled && typeof assembled.systemUpdates === 'function') ? assembled.systemUpdates.bind(assembled) : (() => []);\n          }\n          return __rewritten;`,
         )
         changed = true
       }
@@ -701,11 +701,6 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
           fnRe,
           (m) => `${m}\n  /* ${IOS_PURGE_NUCLEI_GUARD_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') return { ok: false, skipped: true, reason: 'ios-no-nuclei-binary' };`,
         )
-        changed = true
-      }
-      // Also ensure any mkdirSync for nuclei-templates uses recursive: true as a safety net
-      if (src.includes('nuclei-templates') && /mkdirSync\s*\(\s*([^,)]+)\s*\)/.test(src)) {
-        src = src.replace(/mkdirSync\s*\(\s*([^,)]+)\s*\)/g, `/* ${IOS_PURGE_NUCLEI_GUARD_MARKER} */ mkdirSync($1, { recursive: true })`)
         changed = true
       }
       if (changed) {

@@ -104,7 +104,7 @@ test('v2.6.25: iSH PTY runner blocks netlink spin-hang commands and isolates non
   for (const cmd of ['"ip"', '"ifconfig"', '"route"', '"arp"', '"netstat"', '"ss"', '"nslookup"', '"dig"']) {
     assert.ok(swiftSrc.includes(cmd), `must block spin-hang command ${cmd}`)
   }
-  assert.ok(swiftSrc.includes('} </dev/null\\nexit\\n'), 'terminal_exec must isolate stdin from /dev/null')
+  assert.ok(swiftSrc.includes('} </dev/null\\n__dsbot_rc=$?'), 'terminal_exec must isolate stdin from /dev/null and capture exact exit code')
   assert.ok(swiftSrc.includes('\\u{15}{\\n\\(command)\\n} </dev/null'), 'terminal_session exec must clear line buffer and isolate stdin')
 })
 

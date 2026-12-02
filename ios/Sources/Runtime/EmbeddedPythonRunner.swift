@@ -223,13 +223,25 @@ public actor EmbeddedPythonRunner {
             addrs = sorted({info[4][0] for info in infos if info and len(info) > 4})
             return {"host": str(host), "addresses": addrs}
 
-        def http_request(url, method="GET", headers=None, data=None, timeout=15, verify=False, max_bytes=262144):
+        def _build_ssl_context(verify=True):
+            if not verify:
+                return ssl._create_unverified_context()
+            cafile = os.environ.get("SSL_CERT_FILE") or None
+            if not cafile:
+                try:
+                    import certifi
+                    cafile = certifi.where()
+                except Exception:
+                    cafile = "/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None
+            return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+
+        def http_request(url, method="GET", headers=None, data=None, timeout=15, verify=True, max_bytes=262144):
             req_headers = {"User-Agent": "DS-Bot-iOS/2.6 Python-Toolkit"}
             if isinstance(headers, dict):
                 req_headers.update(headers)
             payload = data.encode("utf-8") if isinstance(data, str) else data
             req = urllib.request.Request(str(url), data=payload, headers=req_headers, method=str(method or "GET").upper())
-            ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+            ctx = _build_ssl_context(verify=verify)
             try:
                 with urllib.request.urlopen(req, timeout=float(timeout), context=ctx) as resp:
                     raw = resp.read(int(max_bytes))
@@ -251,12 +263,17 @@ public actor EmbeddedPythonRunner {
                     "error": str(exc),
                 }
             except Exception as exc:
-                return {"ok": False, "status": 0, "url": str(url), "headers": {}, "body": "", "error": str(exc)}
+                err_str = str(exc)
+                out = {"ok": False, "status": 0, "url": str(url), "headers": {}, "body": "", "error": err_str}
+                if verify and ("CERTIFICATE_VERIFY_FAILED" in err_str or "SSLCertVerificationError" in err_str):
+                    out["tls_verify_failed"] = True
+                    out["hint"] = "Install certifi via python_pkg or pass verify=False explicitly if behind a local MITM proxy."
+                return out
 
-        def http_head(url, headers=None, timeout=10, verify=False):
+        def http_head(url, headers=None, timeout=10, verify=True):
             return http_request(url, method="HEAD", headers=headers, timeout=timeout, verify=verify, max_bytes=0)
 
-        def dir_probe(base_url, paths, timeout=8, concurrency=10, verify=False):
+        def dir_probe(base_url, paths, timeout=8, concurrency=10, verify=True):
             base = str(base_url).rstrip("/")
             path_list = [("/" + str(p).lstrip("/")) for p in paths if str(p).strip()]
             def _probe(rel):
