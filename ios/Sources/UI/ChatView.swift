@@ -670,39 +670,7 @@ public struct ChatView: View {
         }
         #if canImport(PhotosUI)
         .onChange(of: selectedPhotoItems) { items in
-            guard !items.isEmpty else { return }
-            let picked = items
-            selectedPhotoItems = []
-            Task {
-                var added = 0
-                var lastError: String?
-                for (idx, item) in picked.enumerated() {
-                    do {
-                        if let rawData = try await item.loadTransferable(type: Data.self) {
-                            let stamp = Int(Date().timeIntervalSince1970)
-                            let name = "photo_\(stamp)_\(idx + 1).jpg"
-                            let imported = try host.importRawDataToWorkspace(rawData, suggestedName: name)
-                            await MainActor.run {
-                                attachedFiles.append(imported)
-                            }
-                            added += 1
-                        }
-                    } catch {
-                        lastError = error.localizedDescription
-                    }
-                }
-                await MainActor.run {
-                    if added > 0 {
-                        actionStatus = added == 1
-                            ? "已附加图片：files/\(attachedFiles.last?.relativePath ?? "")"
-                            : "已附加 \(added) 张图片到工作区"
-                        DSHaptics.notify(.success)
-                    } else if let lastError {
-                        actionStatus = "图片附加失败：\(lastError)"
-                        DSHaptics.notify(.error)
-                    }
-                }
-            }
+            handleSelectedPhotoItems(items)
         }
         #endif
         .alert(
@@ -725,6 +693,45 @@ public struct ChatView: View {
             Text("DSH 会话日志按时间线截断，此操作将永久删除该条消息及其之后的全部对话轮次。")
         }
     }
+
+    #if canImport(PhotosUI)
+    private func handleSelectedPhotoItems(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let picked = items
+        selectedPhotoItems = []
+        Task {
+            var added = 0
+            var lastError: String?
+            for (idx, item) in picked.enumerated() {
+                do {
+                    if let rawData = try await item.loadTransferable(type: Data.self) {
+                        let stamp = Int(Date().timeIntervalSince1970)
+                        let seq = idx + 1
+                        let name = "photo_\(stamp)_\(seq).jpg"
+                        let imported = try host.importRawDataToWorkspace(rawData, suggestedName: name)
+                        await MainActor.run {
+                            attachedFiles.append(imported)
+                        }
+                        added += 1
+                    }
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+            await MainActor.run {
+                if added > 0 {
+                    actionStatus = added == 1
+                        ? "已附加图片：files/\(attachedFiles.last?.relativePath ?? "")"
+                        : "已附加 \(added) 张图片到工作区"
+                    DSHaptics.notify(.success)
+                } else if let lastError {
+                    actionStatus = "图片附加失败：\(lastError)"
+                    DSHaptics.notify(.error)
+                }
+            }
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func sheetContent(for sheet: ChatActiveSheet) -> some View {
