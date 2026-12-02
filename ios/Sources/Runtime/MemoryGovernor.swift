@@ -120,11 +120,11 @@ public final class MemoryGovernor: ObservableObject {
     ) -> TriEngineMemoryBudget {
         let gib = Double(physicalMemoryBytes) / 1_073_741_824.0
         if gib <= 4.5 {
-            return TriEngineMemoryBudget(supervisorOldSpaceMB: 96, workerHeapMB: 384, pyodideMaxMB: 192, ishMaxSessions: 2)
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 96, workerHeapMB: 384, pyodideMaxMB: 192, ishMaxSessions: 4)
         } else if gib <= 6.5 {
-            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 640, pyodideMaxMB: 256, ishMaxSessions: 3)
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 640, pyodideMaxMB: 256, ishMaxSessions: 6)
         } else {
-            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 896, pyodideMaxMB: 256, ishMaxSessions: 4)
+            return TriEngineMemoryBudget(supervisorOldSpaceMB: 128, workerHeapMB: 896, pyodideMaxMB: 256, ishMaxSessions: 8)
         }
     }
 

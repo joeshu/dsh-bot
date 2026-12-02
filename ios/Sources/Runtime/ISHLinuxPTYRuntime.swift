@@ -166,6 +166,12 @@ public actor ISHLinuxPTYRuntime: LinuxPTYRuntime {
         installedRootfsURL = try await ISHRootfsStore.shared.installIfNeeded()
     }
 
+    /// Live snapshot of active vs maximum iSH PTY session slots for diagnostics and UI.
+    public func activeSessionTelemetry() -> (active: Int, max: Int) {
+        let maxSessions = MemoryGovernor.recommendedTriEngineBudget().ishMaxSessions
+        return (active: leases.count, max: maxSessions)
+    }
+
     public func openPTY(
         owner: ARM64GuestPTYOwner,
         rows: UInt16 = 24,

@@ -69,6 +69,34 @@ public actor EmbeddedPythonRunner {
         stateful: Bool = false,
         resetState: Bool = false
     ) async throws -> String {
+        let execution = try await executeDetailed(
+            code: code,
+            sessionID: sessionID,
+            turnID: turnID,
+            timeoutMilliseconds: timeoutMilliseconds,
+            workspace: workspace,
+            stateful: stateful,
+            resetState: resetState
+        )
+        if let err = execution.error, !err.isEmpty {
+            let combined = execution.output.isEmpty ? err : "\(execution.output)\n\(err)"
+            throw IPCFrameError.remoteError(code: -32000, message: combined)
+        }
+        return execution.output.isEmpty ? "(无输出)" : execution.output
+    }
+
+    /// Runs Python and returns structured `(output, error, exitCode)` without throwing `-32000`
+    /// on normal Python runtime exceptions, so callers can present clean tracebacks instead of
+    /// confusing them with IPC bridge crashes.
+    public func executeDetailed(
+        code: String,
+        sessionID: String,
+        turnID: String,
+        timeoutMilliseconds: Int = 45_000,
+        workspace: URL? = nil,
+        stateful: Bool = false,
+        resetState: Bool = false
+    ) async throws -> (output: String, error: String?, exitCode: Int32) {
         guard Self.isAvailable else {
             throw IPCFrameError.remoteError(
                 code: -32000,
@@ -101,10 +129,11 @@ public actor EmbeddedPythonRunner {
             return filesDir.path
         }()
         let sitePackagesPath = Self.resolvedSitePackagesURL()?.path ?? ""
+        Self.ensureToolkitInstalled(sitePackagesPath: sitePackagesPath)
         let statefulFlag: Int32 = stateful ? 1 : 0
         let resetFlag: Int32 = resetState ? 1 : 0
 
-        let execution: (output: String, error: String?, exitCode: Int32) = await Task.detached(priority: .userInitiated) {
+        return await Task.detached(priority: .userInitiated) {
             let utf8 = Array(code.utf8)
             let res = utf8.withUnsafeBufferPointer { buf -> DSBotPythonResult in
                 pythonHome.withCString { homePtr in
@@ -132,12 +161,6 @@ public actor EmbeddedPythonRunner {
             let errStr = res.error.map { String(cString: $0) }
             return (outStr, errStr, res.exit_code)
         }.value
-
-        if let err = execution.error, !err.isEmpty {
-            let combined = execution.output.isEmpty ? err : "\(execution.output)\n\(err)"
-            throw IPCFrameError.remoteError(code: -32000, message: combined)
-        }
-        return execution.output.isEmpty ? "(无输出)" : execution.output
     }
 
     public func cancel(sessionID: String, turnID: String) async {
@@ -154,5 +177,123 @@ public actor EmbeddedPythonRunner {
         await Task.detached(priority: .utility) {
             dsbot_python_gc(flag)
         }.value
+    }
+
+    private static let toolkitVersionMarker = "# dsbot_toolkit v2"
+
+    /// Idempotently writes the pure-Python `dsbot_toolkit.py` helper module into `site-packages/`
+    /// so `python_exec` and `python_job_start` have zero-dependency host HTTP/HTTPS, DNS, concurrent
+    /// TCP/HTTP probing, `/workspace` path mapping, and local timezone helpers out of the box.
+    public static func ensureToolkitInstalled(sitePackagesPath: String) {
+        guard !sitePackagesPath.isEmpty else { return }
+        let targetURL = URL(fileURLWithPath: sitePackagesPath, isDirectory: true)
+            .appendingPathComponent("dsbot_toolkit.py")
+        if let existing = try? String(contentsOf: targetURL, encoding: .utf8),
+           existing.contains(toolkitVersionMarker) {
+            return
+        }
+        let source = """
+        \(toolkitVersionMarker)
+        import concurrent.futures
+        import datetime
+        import os
+        import re
+        import socket
+        import ssl
+        import urllib.error
+        import urllib.request
+
+        WORKSPACE = os.environ.get("WORKSPACE") or os.getcwd()
+
+        def resolve_path(p="."):
+            raw = str(p or ".").strip() or "."
+            if raw == "/workspace":
+                return WORKSPACE
+            if raw.startswith("/workspace/"):
+                raw = raw[len("/workspace/"):]
+            elif raw.startswith("files/"):
+                raw = raw[len("files/"):]
+            return raw if os.path.isabs(raw) else os.path.join(WORKSPACE, raw)
+
+        def local_time():
+            return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+        def dns_resolve(host):
+            infos = socket.getaddrinfo(str(host), None)
+            addrs = sorted({info[4][0] for info in infos if info and len(info) > 4})
+            return {"host": str(host), "addresses": addrs}
+
+        def http_request(url, method="GET", headers=None, data=None, timeout=15, verify=False, max_bytes=262144):
+            req_headers = {"User-Agent": "DS-Bot-iOS/2.6 Python-Toolkit"}
+            if isinstance(headers, dict):
+                req_headers.update(headers)
+            payload = data.encode("utf-8") if isinstance(data, str) else data
+            req = urllib.request.Request(str(url), data=payload, headers=req_headers, method=str(method or "GET").upper())
+            ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+            try:
+                with urllib.request.urlopen(req, timeout=float(timeout), context=ctx) as resp:
+                    raw = resp.read(int(max_bytes))
+                    return {
+                        "ok": True,
+                        "status": resp.status,
+                        "url": resp.geturl(),
+                        "headers": dict(resp.headers.items()),
+                        "body": raw.decode("utf-8", errors="replace"),
+                    }
+            except urllib.error.HTTPError as exc:
+                raw = exc.read(int(max_bytes)) if hasattr(exc, "read") else b""
+                return {
+                    "ok": False,
+                    "status": exc.code,
+                    "url": str(url),
+                    "headers": dict(exc.headers.items()) if exc.headers else {},
+                    "body": raw.decode("utf-8", errors="replace"),
+                    "error": str(exc),
+                }
+            except Exception as exc:
+                return {"ok": False, "status": 0, "url": str(url), "headers": {}, "body": "", "error": str(exc)}
+
+        def http_head(url, headers=None, timeout=10, verify=False):
+            return http_request(url, method="HEAD", headers=headers, timeout=timeout, verify=verify, max_bytes=0)
+
+        def dir_probe(base_url, paths, timeout=8, concurrency=10, verify=False):
+            base = str(base_url).rstrip("/")
+            path_list = [("/" + str(p).lstrip("/")) for p in paths if str(p).strip()]
+            def _probe(rel):
+                res = http_request(base + rel, method="GET", timeout=timeout, verify=verify, max_bytes=8192)
+                m = re.search(r"<title[^>]*>(.*?)</title>", res.get("body", ""), re.I | re.S)
+                title = re.sub(r"\\s+", " ", m.group(1)).strip()[:120] if m else ""
+                return {"path": rel, "status": res.get("status", 0), "length": len(res.get("body", "")), "title": title}
+            workers = max(1, min(int(concurrency), len(path_list) or 1, 20))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                rows = list(pool.map(_probe, path_list))
+            return {"base_url": base, "checked": len(rows), "hits": [r for r in rows if r["status"] and r["status"] != 404], "results": rows}
+
+        def tcp_probe(host, ports, timeout=2.0, concurrency=20, grab_banner=False):
+            port_list = [int(p) for p in ports if 1 <= int(p) <= 65535]
+            def _check(port):
+                try:
+                    with socket.create_connection((str(host), port), timeout=float(timeout)) as sock:
+                        banner = ""
+                        if grab_banner:
+                            sock.settimeout(min(1.0, float(timeout)))
+                            try:
+                                banner = sock.recv(256).decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                banner = ""
+                        return {"port": port, "open": True, "banner": banner}
+                except Exception:
+                    return None
+            open_ports = []
+            workers = max(1, min(int(concurrency), len(port_list) or 1, 64))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(_check, port_list):
+                    if res:
+                        open_ports.append(res)
+            open_ports.sort(key=lambda item: item["port"])
+            return {"host": str(host), "checked": len(port_list), "open": open_ports}
+        """
+        try? FileManager.default.createDirectory(atPath: sitePackagesPath, withIntermediateDirectories: true)
+        try? source.write(to: targetURL, atomically: true, encoding: .utf8)
     }
 }

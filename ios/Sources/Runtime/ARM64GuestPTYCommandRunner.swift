@@ -33,7 +33,55 @@ public enum ARM64GuestPTYCommandPolicy {
                 throw ARM64GuestPTYProtocolError.guestRejected("terminal_exec does not accept control characters or invisible/bidirectional Unicode controls.")
             }
         }
+        if let blocked = detectSpinHangNetlinkCommand(command) {
+            throw ARM64GuestPTYProtocolError.guestRejected(
+                "已拦截 iSH 禁区命令 '\(blocked)'：iSH 用户态内核的 netlink/DNS 路径会永久 R 态自旋、无法被 kill -9 回收并耗尽 PTY 槽位。如需网络请求、DNS 解析或端口探测，请改用宿主原生 `python_exec`、`web_fetch` 或 `web_search`。"
+            )
+        }
         return command
+    }
+
+    private static let spinHangNetlinkCommands: Set<String> = [
+        "ip", "ifconfig", "route", "arp", "netstat", "ss", "nslookup", "dig"
+    ]
+
+    /// Detects leading invocations of commands known to permanently spin-hang in iSH user-mode netlink/DNS.
+    public static func detectSpinHangNetlinkCommand(_ command: String) -> String? {
+        let separators = CharacterSet(charactersIn: "\n;|&")
+        for rawSegment in command.components(separatedBy: separators) {
+            let trimmed = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            var tokens = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            while let first = tokens.first {
+                // Skip leading env assignments (FOO=bar)
+                if first.contains("=") && !first.hasPrefix("=") && !first.hasPrefix("/") {
+                    tokens.removeFirst()
+                    continue
+                }
+                let base = (first as NSString).lastPathComponent
+                if base == "busybox" || base == "env" || base == "command" || base == "exec" || base == "nohup" {
+                    tokens.removeFirst()
+                    continue
+                }
+                if base == "timeout" {
+                    tokens.removeFirst()
+                    // Skip timeout flags (e.g. -s KILL, -k 5) and duration token
+                    while let next = tokens.first, next.hasPrefix("-") {
+                        tokens.removeFirst()
+                        if (next == "-s" || next == "-k" || next == "-t") && !tokens.isEmpty {
+                            tokens.removeFirst()
+                        }
+                    }
+                    if !tokens.isEmpty { tokens.removeFirst() }
+                    continue
+                }
+                if spinHangNetlinkCommands.contains(base) {
+                    return base
+                }
+                break
+            }
+        }
+        return nil
     }
 
     /// Validates an optional workspace-relative working directory (or `/workspace/...`) and returns a normalized guest path.
@@ -97,6 +145,39 @@ public enum ARM64GuestPTYCommandPolicy {
     public static func shellSingleQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
+
+    /// Computes a POSIX `TZ` export line from the host iOS timezone (e.g. `export TZ='UTC-8'` for UTC+8)
+    /// so Alpine's musl libc displays exact local time without needing `/usr/share/zoneinfo`.
+    public static func posixTimeZoneExport(timeZone: TimeZone = .current) -> String {
+        let secs = timeZone.secondsFromGMT()
+        // POSIX TZ sign is inverted relative to ISO-8601: UTC+8 => "UTC-8", UTC-5 => "UTC+5".
+        let posixSign = secs >= 0 ? "-" : "+"
+        let absSecs = abs(secs)
+        let hours = absSecs / 3600
+        let mins = (absSecs % 3600) / 60
+        let spec = mins == 0 ? "UTC\(posixSign)\(hours)" : String(format: "UTC%@%d:%02d", posixSign, hours, mins)
+        return "export TZ=\(shellSingleQuote(spec))\n"
+    }
+
+    /// Standard POSIX shell preamble for iSH guest PTYs: disables echo, puts `/workspace/bin` on `PATH`,
+    /// `/workspace/lib` on `LD_LIBRARY_PATH`, normalizes `/tmp`, `TMPDIR`, `LANG`, `/dev/shm` and `/dev/fd`
+    /// stdio symlinks, syncs host local timezone via POSIX `TZ`, and ensures `/etc/resolv.conf` exists.
+    public static func standardGuestEnvironmentPreamble(timeZone: TimeZone = .current) -> String {
+        return "stty -echo\n"
+            + "export PATH=\"/workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
+            + "export LD_LIBRARY_PATH=\"/workspace/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"
+            + "export TMPDIR=\"/tmp\"\n"
+            + "export LANG=\"C.UTF-8\"\n"
+            + "mkdir -p /tmp /tmp/.shm /workspace/bin /workspace/lib 2>/dev/null || true\n"
+            + "chmod 1777 /tmp 2>/dev/null || true\n"
+            + "[ -e /dev/shm ] || ln -s /tmp/.shm /dev/shm 2>/dev/null || true\n"
+            + "[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd 2>/dev/null || true\n"
+            + "[ -e /dev/stdin ] || ln -s /proc/self/fd/0 /dev/stdin 2>/dev/null || true\n"
+            + "[ -e /dev/stdout ] || ln -s /proc/self/fd/1 /dev/stdout 2>/dev/null || true\n"
+            + "[ -e /dev/stderr ] || ln -s /proc/self/fd/2 /dev/stderr 2>/dev/null || true\n"
+            + posixTimeZoneExport(timeZone: timeZone)
+            + "[ -s /etc/resolv.conf ] || printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf 2>/dev/null || true\n"
+    }
 }
 
 /// Runs Bot commands through a fresh, owner-scoped Linux PTY and tears down the
@@ -159,15 +240,34 @@ public actor ARM64GuestPTYCommandRunner {
 
         guard !cancelledTurns.contains(key) else { throw CancellationError() }
         let ptyOpenTimeout = max(120, effectiveTimeoutSeconds + 15)
-        let stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: ptyOpenTimeout)
+        let stream: AsyncThrowingStream<ARM64GuestPTYEvent, Error>
+        do {
+            stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: ptyOpenTimeout)
+        } catch {
+            let isLimitError: Bool = {
+                if case ARM64GuestPTYProtocolError.sessionLimitReached = error { return true }
+                return error.localizedDescription.localizedCaseInsensitiveContains("session limit")
+            }()
+            if isLimitError {
+                await ARM64GuestPTYAgentSessions.shared.pruneIdleSessions(forceAll: false)
+                do {
+                    stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: ptyOpenTimeout)
+                } catch {
+                    // Still full: evict oldest persistent session to keep one-shot commands unblocked.
+                    _ = await ARM64GuestPTYAgentSessions.shared.closeOldestIfAny()
+                    stream = try await runtime.openPTY(owner: owner, rows: 24, columns: 80, timeoutSeconds: ptyOpenTimeout)
+                }
+            } else {
+                throw error
+            }
+        }
         guard !cancelledTurns.contains(key) else {
             await runtime.closePTY(owner: owner)
             throw CancellationError()
         }
 
-        // Disable terminal echo after the shell reads the first line, and ensure local
-        // guest DNS (/etc/resolv.conf) is populated inside iSH fakefs before running the command.
-        var preamble = "stty -echo\n[ -s /etc/resolv.conf ] || printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf 2>/dev/null || true\n"
+        // Standard guest environment: /workspace/bin on PATH, /tmp & TMPDIR, /dev/shm fallback, POSIX TZ, resolv.conf.
+        var preamble = ARM64GuestPTYCommandPolicy.standardGuestEnvironmentPreamble()
         if !envPrefix.isEmpty {
             preamble += envPrefix
         }
@@ -175,8 +275,9 @@ public actor ARM64GuestPTYCommandRunner {
             preamble += "cd -- \(ARM64GuestPTYCommandPolicy.shellSingleQuote(guestCwd)) || exit 2\n"
         }
         var input = Data(preamble.utf8)
+        input.append(Data("{\n".utf8))
         input.append(Data(command.utf8))
-        input.append(Data("\nexit\n".utf8))
+        input.append(Data("\n} </dev/null\nexit\n".utf8))
 
         let outputLimit = overrideMaxBytes ?? (allowBackgroundTimeout ? Self.backgroundOutputBytes : Self.defaultOutputBytes)
 
@@ -202,6 +303,7 @@ public actor ARM64GuestPTYCommandRunner {
                     let first = try await group.next() ?? .timeout
                     group.cancelAll()
                     if Task.isCancelled {
+                        try? await runtime.sendInput(Data([0x03, 0x04]), owner: owner)
                         await runtime.closePTY(owner: owner)
                         throw CancellationError()
                     }
@@ -213,8 +315,9 @@ public actor ARM64GuestPTYCommandRunner {
                         await runtime.closePTY(owner: owner)
                         throw error
                     case .timeout:
+                        try? await runtime.sendInput(Data([0x03, 0x04]), owner: owner)
                         await runtime.closePTY(owner: owner)
-                        throw ARM64GuestPTYProtocolError.timeout("command execution after \(effectiveTimeoutSeconds)s (command did not finish in time; if running a network command such as wget/apk, pass an explicit short timeout like wget -T 10 or verify iPhone network connectivity)")
+                        throw ARM64GuestPTYProtocolError.timeout("command execution after \(effectiveTimeoutSeconds)s (command did not finish in time; iSH guest has no outbound network — for HTTP/HTTPS/DNS/TCP probes use python_exec, web_fetch, or web_search)")
                     }
                 }
             } onCancel: {
@@ -313,7 +416,7 @@ public actor ARM64GuestPTYAgentSessions {
     }
 
     private let runtime: any LinuxPTYRuntime
-    private let maxSessions = 2
+    private let maxSessions = 4
     private let maxBufferChars = 64 * 1024
     private let idleTimeoutSeconds: TimeInterval = 600
     private var sessions: [String: ManagedSession] = [:]
@@ -356,7 +459,7 @@ public actor ARM64GuestPTYAgentSessions {
             }
         }
 
-        var initCmd = "stty -echo\n[ -s /etc/resolv.conf ] || printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf 2>/dev/null || true\n"
+        var initCmd = ARM64GuestPTYCommandPolicy.standardGuestEnvironmentPreamble()
         if !envPrefix.isEmpty { initCmd += envPrefix }
         if let guestCwd = validatedCwd {
             initCmd += "cd -- \(ARM64GuestPTYCommandPolicy.shellSingleQuote(guestCwd))\n"
@@ -383,7 +486,7 @@ public actor ARM64GuestPTYAgentSessions {
         session.lastUsedAt = Date()
         session.buffer = ""
         let marker = "DSBOT_DONE_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)
-        let payload = "\(command)\n__dsbot_rc=$?\nprintf '\\n\(marker):%d\\n' \"$__dsbot_rc\"\n"
+        let payload = "\u{15}{\n\(command)\n} </dev/null\n__dsbot_rc=$?\nprintf '\\n\(marker):%d\\n' \"$__dsbot_rc\"\n"
         try await runtime.sendInput(Data(payload.utf8), owner: session.owner)
 
         let matched = await waitForSentinel(terminalID: terminalID, sentinel: "\(marker):", timeoutSeconds: boundedTimeout)
@@ -439,8 +542,26 @@ public actor ARM64GuestPTYAgentSessions {
         guard let session = sessions.removeValue(forKey: terminalID) else { return false }
         session.alive = false
         session.readerTask?.cancel()
+        try? await runtime.sendInput(Data([0x03, 0x04]), owner: session.owner)
         await runtime.closePTY(owner: session.owner)
         return true
+    }
+
+    @discardableResult
+    public func closeAll() async -> Int {
+        let ids = Array(sessions.keys)
+        for id in ids {
+            await close(terminalID: id)
+        }
+        return ids.count
+    }
+
+    @discardableResult
+    public func closeOldestIfAny() async -> Bool {
+        guard let oldest = sessions.values.min(by: { $0.lastUsedAt < $1.lastUsedAt }) else {
+            return false
+        }
+        return await close(terminalID: oldest.terminalID)
     }
 
     public func list() -> [SessionInfo] {

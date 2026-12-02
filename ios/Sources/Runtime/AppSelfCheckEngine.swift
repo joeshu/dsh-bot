@@ -584,12 +584,15 @@ public final class AppSelfCheckStore: ObservableObject {
     }
 
     private func checkISHTerminalBridge() async {
-        currentStepLabel = "检查 iSH 终端与本地联网桥（8s 超时）…"
+        currentStepLabel = "检查 iSH 终端与工作区桥接（18s 超时）…"
         let start = Date()
         #if DSBOT_ISH_RUNTIME_ENABLED
-        let probeCmd = "test -s /etc/resolv.conf && echo RESOLV=OK || echo RESOLV=MISSING; "
-            + "wget -T 3 -q -O /dev/null http://1.1.1.1 2>/dev/null && echo NET=OK || echo NET=FAIL; "
-            + "for t in busybox sh wget curl python3 nmap; do command -v $t >/dev/null 2>&1 && echo TOOL_$t=1 || echo TOOL_$t=0; done"
+        let probeCmd = "test -d /proc/ish && echo ISH=OK || echo ISH=NO; "
+            + "test -w /workspace && echo WS=OK || echo WS=RO; "
+            + "echo \":$PATH:\" | grep -q \":/workspace/bin:\" && echo PATH_BIN=OK || echo PATH_BIN=NO; "
+            + "test -n \"$TZ\" && echo TZ_SYNC=OK || echo TZ_SYNC=NO; "
+            + "for t in busybox sh tar gzip awk sed; do command -v $t >/dev/null 2>&1 && echo CORE_$t=1 || echo CORE_$t=0; done; "
+            + "for t in jq rg git curl sqlite3 python3; do command -v $t >/dev/null 2>&1 && echo OPT_$t=1 || echo OPT_$t=0; done"
         do {
             let res = try await ARM64GuestPTYCommandRunner.shared.execute(
                 command: probeCmd,
@@ -598,23 +601,24 @@ public final class AppSelfCheckStore: ObservableObject {
                 timeoutSeconds: 18
             )
             let out = res.output
-            let hasResolv = out.contains("RESOLV=OK")
-            let netOK = out.contains("NET=OK")
-            var missingTools: [String] = []
-            for t in ["curl", "python3", "nmap"] {
-                if out.contains("TOOL_\(t)=0") { missingTools.append(t) }
-            }
-            self.lastISHReady = true
-            self.lastISHMissingTools = missingTools
-            let status: SelfCheckStatus = (hasResolv && netOK) ? .pass : .warn
-            let missingNote = missingTools.isEmpty ? "基础工具齐全" : "缺 \(missingTools.joined(separator: "/"))"
+            let ishOK = out.contains("ISH=OK")
+            let wsOK = out.contains("WS=OK")
+            let pathBinOK = out.contains("PATH_BIN=OK")
+            let tzOK = out.contains("TZ_SYNC=OK")
+            let coreMissing = ["busybox", "sh", "tar", "awk", "sed"].filter { out.contains("CORE_\($0)=0") }
+            let optPresent = ["jq", "rg", "git", "curl", "sqlite3", "python3"].filter { out.contains("OPT_\($0)=1") }
+            self.lastISHReady = ishOK && wsOK && coreMissing.isEmpty
+            self.lastISHMissingTools = coreMissing
+            let status: SelfCheckStatus = self.lastISHReady ? .pass : .warn
+            let optNote = optPresent.isEmpty ? "基线 BusyBox（出网走宿主 python_exec/web）" : "扩展 CLI: \(optPresent.joined(separator: "/"))"
+            let ptySlots = await ISHLinuxPTYRuntime.shared.activeSessionTelemetry()
             appendResult(SelfCheckItemResult(
                 id: "ish_terminal",
                 category: "routine",
                 title: "终端 / iSH 桥接",
                 status: status,
-                evidence: "PTY=正常 · /etc/resolv.conf=\(hasResolv ? "存在" : "缺失") · 本地出网=\(netOK ? "通" : "未通") · \(missingNote)",
-                fixHint: status == .pass ? "" : "确认已应用 iSH 宿主 DNS 同步补丁（/etc/resolv.conf）并在真机检查网络。",
+                evidence: "PTY=正常（槽位 \(ptySlots.active)/\(ptySlots.max)） · /proc/ish=\(ishOK ? "是" : "否") · /workspace=\(wsOK ? "可写" : "只读") · 时区同步=\(tzOK ? "是" : "否") · /workspace/bin=\(pathBinOK ? "在PATH" : "未入PATH") · \(optNote)",
+                fixHint: status == .pass ? "" : "iSH 基线根文件系统或 /workspace 桥接异常，可在「系统诊断与备份」修复 Alpine 根文件系统。",
                 durationMs: elapsedMs(since: start)
             ))
         } catch {

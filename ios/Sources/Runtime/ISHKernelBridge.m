@@ -33,7 +33,7 @@
 #import <TargetConditionals.h>
 
 static NSString *const DSBotISHBridgeErrorDomain = @"io.github.dsbot.ish-runtime";
-static const NSUInteger DSBOT_ISH_MAX_SESSIONS = 4;
+static const NSUInteger DSBOT_ISH_MAX_SESSIONS = 8;
 
 @interface DSBOTISHSession : NSObject
 @property(nonatomic, copy) NSString *identifier;

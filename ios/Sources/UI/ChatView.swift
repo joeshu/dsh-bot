@@ -1041,10 +1041,13 @@ public struct ChatView: View {
                             installingIDs: installingChipIDs,
                             onTapChip: { chip in
                                 installingChipIDs.insert(chip.id)
+                                actionStatus = "正在为当前会话安装 \(chip.toolName)…"
                                 Task {
-                                    _ = await host.provisionSessionTool(sessionId: activeSessionId, name: chip.toolName)
+                                    let message = await host.provisionSessionTool(sessionId: activeSessionId, name: chip.toolName)
                                     installingChipIDs.remove(chip.id)
-                                    DSHaptics.notify(.success)
+                                    actionStatus = message
+                                    let failed = message.contains("失败") || message.contains("取消") || message.contains("未就绪")
+                                    DSHaptics.notify(failed ? .error : .success)
                                 }
                             },
                             onDismiss: {
@@ -2330,50 +2333,34 @@ public struct ChatView: View {
                 let toolSchemaTokens = (host.customTools ? 3_800 : 0) + host.thirdPartyPluginTools.count * 260
                 let msgTokens = max(0, msgChars / 3)
                 let outTokens = max(0, outChars / 3)
-                HStack(spacing: 6) {
-                    ChatSessionTelemetryBar(
-                        turnCount: turns,
-                        stepCount: steps,
-                        toolDurationMs: toolDurationMs,
-                        firstTokenMs: host.streamFirstTokenMs,
-                        liveTelemetry: host.telemetryBySession[activeSessionId],
-                        systemPromptTokens: sysTokens,
-                        toolSchemaTokens: toolSchemaTokens,
-                        messageTokens: msgTokens,
-                        outputTokens: outTokens,
-                        contextLimit: 128_000,
-                        enabledPluginCount: host.installedPlugins.filter(\.enabled).count,
-                        onTapTrajectory: {
-                            if host.sessionDiagnosticsEnabled {
-                                activeSheet = .diagnostics
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    sessionViewMode = sessionViewMode == .trajectory ? .dialogue : .trajectory
-                                }
-                            }
-                        },
-                        onTapCompact: {
-                            guard !host.isSessionStreaming(activeSessionId) else { return }
-                            runCompactCommand()
-                        }
-                    )
-                    if host.sessionDiagnosticsEnabled {
-                        Button {
+                ChatSessionTelemetryBar(
+                    turnCount: turns,
+                    stepCount: steps,
+                    toolDurationMs: toolDurationMs,
+                    firstTokenMs: host.streamFirstTokenMs,
+                    liveTelemetry: host.telemetryBySession[activeSessionId],
+                    systemPromptTokens: sysTokens,
+                    toolSchemaTokens: toolSchemaTokens,
+                    messageTokens: msgTokens,
+                    outputTokens: outTokens,
+                    contextLimit: 128_000,
+                    enabledPluginCount: host.installedPlugins.filter(\.enabled).count,
+                    diagnosticsLabel: host.sessionDiagnosticsEnabled ? "诊断" : nil,
+                    onTapDiagnostics: host.sessionDiagnosticsEnabled ? { activeSheet = .diagnostics } : nil,
+                    onTapTrajectory: {
+                        if host.sessionDiagnosticsEnabled {
                             activeSheet = .diagnostics
-                        } label: {
-                            Label("诊断模式：\(activeSessionId)", systemImage: "stethoscope")
-                                .font(typography.metaCaptionFont.monospaced())
-                                .foregroundStyle(DSTheme.brand)
-                                .lineLimit(1)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(DSTheme.brand.opacity(0.10))
-                                .clipShape(Capsule())
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                sessionViewMode = sessionViewMode == .trajectory ? .dialogue : .trajectory
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 10)
+                    },
+                    onTapCompact: {
+                        guard !host.isSessionStreaming(activeSessionId) else { return }
+                        runCompactCommand()
                     }
-                }
+                )
                 .background(DSTheme.surfacePrimary)
             }
         }

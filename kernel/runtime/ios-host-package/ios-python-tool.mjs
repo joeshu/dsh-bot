@@ -26,12 +26,13 @@ function resolveFilesDir() {
 export function mountIOSPythonTool(ctx) {
   const remove = ctx.tools.register(defineTool({
     name: 'python_exec',
-    description: 'Run offline in-process native CPython 3.15 (Route C) on iOS with working directory set to `files/` (`$WORKSPACE`), persistent pure-Python `site-packages` (installable via `python_pkg`), AST final-expression auto-printing, and optional session-scoped stateful REPL variables (default stateful=true, 5–90s timeout, default 45s, 32,000-character output limit). Works in native Bot sessions, subagents, and Web Workbench sessions.',
+    description: 'Run in-process native CPython 3.15 (Route C) on iOS with working directory set to the host `files/` folder (`os.getcwd()` / `os.environ["WORKSPACE"]`; note: `/workspace` is iSH-only, not Python). Pre-installs pure-Python `dsbot_toolkit` (`import dsbot_toolkit as dt` for `dt.http_request`, `dt.dns_resolve`, `dt.tcp_probe`, `dt.resolve_path`, `dt.local_time`). Supports persistent pure-Python `site-packages` (`python_pkg`), AST final-expression auto-printing, stateful session REPL (`stateful=true` default, `reset=true` to clear), and outbound HTTP/HTTPS sockets (pass `insecureTls: true` if behind a local iOS MITM proxy such as 198.18.x.x). Note: executes inside the iOS app sandbox (not restricted by DSH file-tool workspace fences).',
     parameters: {
       code: { type: 'string', required: true, description: 'Python source code, up to 16,000 characters.' },
       timeoutSeconds: { type: 'number', description: 'Optional execution timeout in seconds (5–90, default 45).' },
       stateful: { type: 'boolean', description: 'Keep Python REPL variables across turns in this session (default true).' },
       reset: { type: 'boolean', description: 'Reset this session REPL namespace before running (default false).' },
+      insecureTls: { type: 'boolean', description: 'Optional flag to disable SSL certificate verification for this call (useful behind a local iOS MITM proxy; default false).' },
     },
     output: { schema: outputSchema, render: (_args, value) => [{ type: 'text', text: value.output }] },
     timeoutMs: 115_000,
@@ -54,11 +55,19 @@ export function mountIOSPythonTool(ctx) {
         : 45_000
       const stateful = args?.stateful !== false
       const reset = Boolean(args?.reset)
+      const insecureTls = Boolean(args?.insecureTls)
+      const rawCode = String(args?.code ?? '')
+      if (!rawCode.trim() || rawCode.length > 16_000 || rawCode.includes('\u0000')) {
+        throw new Error('Python source must be non-empty and within 16,000 characters.')
+      }
+      const code = insecureTls
+        ? `import ssl as _dsbot_ssl\n_dsbot_ssl._create_default_https_context = _dsbot_ssl._create_unverified_context\n${rawCode}`
+        : rawCode
 
       if (bridgeCtx?.active && !bridgeCtx.active.done) {
         const result = await rpc.request('native.tool.execute', {
           name: 'python_exec',
-          args: { ...args, timeoutSeconds: Math.floor(timeoutMs / 1000), stateful, reset },
+          args: { ...args, code, timeoutSeconds: Math.floor(timeoutMs / 1000), stateful, reset },
           botId: bridgeCtx.botId,
           sessionId: bridgeCtx.botId,
           turnId: bridgeCtx.turnId,
@@ -66,10 +75,6 @@ export function mountIOSPythonTool(ctx) {
         }, timeoutMs + 25_000, exec.signal)
         const changed = diffWorkspaceArtifacts(filesDir, beforeArtifacts)
         return { output: appendArtifactSummary(String(result.output ?? ''), changed) }
-      }
-      const code = String(args?.code ?? '')
-      if (!code.trim() || code.length > 16_000 || code.includes('\u0000')) {
-        throw new Error('Python source must be non-empty and within 16,000 characters.')
       }
       const approvalService = getOptionalService(ctx, 'approval')
       const needsApproval = bridgeCtx?.permissionMode !== 'autoReview'

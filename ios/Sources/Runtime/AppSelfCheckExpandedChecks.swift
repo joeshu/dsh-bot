@@ -639,15 +639,15 @@ extension AppSelfCheckStore {
         currentStepLabel = "F02 检查终端与 iSH 历史…"
         let start = Date()
         let historyCount = expandedDiagCache["terminalHistoryCount"] as? Int ?? 0
-        let missing = lastISHMissingTools
-        let status: SelfCheckStatus = !lastISHReady ? .fail : (missing.isEmpty ? .pass : .warn)
+        let missingCore = lastISHMissingTools
+        let status: SelfCheckStatus = !lastISHReady ? .fail : (missingCore.isEmpty ? .pass : .warn)
         appendExpandedResultOnce(SelfCheckItemResult(
             id: "F02",
             category: "FEAT",
             title: "F02 终端 / iSH",
             status: status,
-            evidence: "PTY=\(lastISHReady ? "正常" : "异常") · 近期命令记录 \(historyCount) 条（历史表未存退出码） · 缺失工具=\(missing.isEmpty ? "无" : missing.joined(separator: "/"))",
-            fixHint: !lastISHReady ? "iSH 终端探针未通过，请在「系统诊断与备份」修复 Alpine 根文件系统。" : (missing.isEmpty ? "" : "可在本地 iSH 终端执行 apk add 安装缺失工具（纯本地执行）。"),
+            evidence: "PTY=\(lastISHReady ? "正常" : "异常") · 近期命令记录 \(historyCount) 条 · 缺失基线工具=\(missingCore.isEmpty ? "无（可选二进制可放入 /workspace/bin）" : missingCore.joined(separator: "/"))",
+            fixHint: !lastISHReady ? "iSH 终端探针未通过，请在「系统诊断与备份」修复 Alpine 根文件系统。" : (missingCore.isEmpty ? "" : "基线 BusyBox 工具缺失（\(missingCore.joined(separator: "/"))），请在「系统诊断与备份」重建 Alpine 根文件系统。"),
             durationMs: elapsedMs(since: start)
         ))
     }
@@ -1082,13 +1082,34 @@ extension AppSelfCheckStore {
 
     // MARK: - Group E: HEALTH (H01-H03)
 
+    static func isRemoteVersionNewer(_ remote: String, than current: String) -> Bool {
+        func parseNumericParts(_ raw: String) -> [Int] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+            let core = stripped.split(separator: "-", maxSplits: 1).first.map(String.init) ?? stripped
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let r = parseNumericParts(remote)
+        let c = parseNumericParts(current)
+        if r.isEmpty || c.isEmpty { return false }
+        let count = max(r.count, c.count)
+        for idx in 0..<count {
+            let rv = idx < r.count ? r[idx] : 0
+            let cv = idx < c.count ? c[idx] : 0
+            if rv != cv { return rv > cv }
+        }
+        return false
+    }
+
     func checkH01VersionUpdate() async {
         currentStepLabel = "H01 检查版本更新…"
         let start = Date()
         let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        // Check recent releases (including prereleases) first because 2.6.x IPA releases are tagged
+        // as prereleases while /releases/latest only returns the last non-prerelease (e.g. 1.8.2).
         let endpoints = [
-            "https://api.github.com/repos/joeshu/dsh-bot/releases/latest",
-            "https://api.github.com/repos/joeshu/dsh-bot/releases?per_page=1"
+            "https://api.github.com/repos/joeshu/dsh-bot/releases?per_page=5",
+            "https://api.github.com/repos/joeshu/dsh-bot/releases/latest"
         ]
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4
@@ -1111,24 +1132,31 @@ extension AppSelfCheckStore {
                     break
                 }
                 if code == 200 {
-                    let tag: String? = {
+                    let bestTag: String? = {
+                        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                            let tags = arr.compactMap { item -> String? in
+                                if (item["draft"] as? Bool) == true { return nil }
+                                return item["tag_name"] as? String
+                            }
+                            return tags.reduce(nil as String?) { best, candidate in
+                                guard let best else { return candidate }
+                                return Self.isRemoteVersionNewer(candidate, than: best) ? candidate : best
+                            }
+                        }
                         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                             return obj["tag_name"] as? String
                         }
-                        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                            return arr.first?["tag_name"] as? String
-                        }
                         return nil
                     }()
-                    if let tag, !tag.isEmpty {
-                        let cleanLatest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-                        let hasUpdate = cleanLatest != currentVer && !cleanLatest.isEmpty
+                    if let bestTag, !bestTag.isEmpty {
+                        let cleanLatest = bestTag.hasPrefix("v") ? String(bestTag.dropFirst()) : bestTag
+                        let hasUpdate = Self.isRemoteVersionNewer(cleanLatest, than: currentVer)
                         appendExpandedResultOnce(SelfCheckItemResult(
                             id: "H01",
                             category: "HEALTH",
                             title: "H01 版本",
                             status: hasUpdate ? .warn : .pass,
-                            evidence: "当前版本 \(currentVer) · GitHub 最新 release \(cleanLatest)",
+                            evidence: "当前版本 \(currentVer) · GitHub 最新 release \(cleanLatest)\(hasUpdate ? "" : "（已是最新）")",
                             fixHint: hasUpdate ? "检测到新版本 \(cleanLatest)，可前往 GitHub Releases 更新 IPA。" : "",
                             durationMs: elapsedMs(since: start)
                         ))

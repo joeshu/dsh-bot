@@ -58,6 +58,9 @@ public struct TerminalWorkspaceView: View {
     @State private var showThemeSheet = false
     @State private var detectedFiles: [String] = []
     @State private var openFileBrowserPath: String?
+    @State private var ptyActiveCount: Int = 0
+    @State private var ptyMaxCount: Int = MemoryGovernor.recommendedTriEngineBudget().ishMaxSessions
+    @State private var isInstallingToolbox = false
 
     public init(host: LocalAgentHost, initialDirectory: String? = nil) {
         self.host = host
@@ -70,7 +73,7 @@ public struct TerminalWorkspaceView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Multi-tab Liquid Glass strip
+            // Multi-tab Liquid Glass strip + live PTY telemetry & offline toolbox controls
             DSGlassContainer(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -110,10 +113,77 @@ public struct TerminalWorkspaceView: View {
                         }
                         .dsLiquidGlass(in: Circle())
                         .accessibilityLabel("新建并行 iSH 终端标签")
+
+                        // Live PTY slot telemetry + 1-tap reclaim
+                        Button {
+                            Task {
+                                let closed = await ARM64GuestPTYAgentSessions.shared.closeAll()
+                                let slots = await ISHLinuxPTYRuntime.shared.activeSessionTelemetry()
+                                ptyActiveCount = slots.active
+                                ptyMaxCount = slots.max
+                                if tabs.indices.contains(activeTabIndex) {
+                                    tabs[activeTabIndex].outputLines.append("[iSH] 已回收 \(closed) 个持久化 PTY，当前槽位 \(slots.active)/\(slots.max)")
+                                }
+                            }
+                        } label: {
+                            Label("PTY \(ptyActiveCount)/\(ptyMaxCount)", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(ptyActiveCount >= ptyMaxCount ? DSTheme3.dangerCrimson : .secondary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 30)
+                        }
+                        .dsLiquidGlass(in: Capsule())
+                        .accessibilityLabel("查看并回收 iSH PTY 槽位")
+
+                        // 1-tap host-proxied offline Alpine CLI toolbox installer
+                        Button {
+                            guard !isInstallingToolbox else { return }
+                            isInstallingToolbox = true
+                            Task {
+                                defer { isInstallingToolbox = false }
+                                if tabs.indices.contains(activeTabIndex) {
+                                    tabs[activeTabIndex].outputLines.append("[工具箱] 宿主正在代下离线 Alpine CLI（jq/rg/sqlite/file/patch/diff）…")
+                                }
+                                do {
+                                    let wsFiles = host.workspace.appendingPathComponent("files", isDirectory: true)
+                                    let res = try await HostAlpineAPKInstaller.install(
+                                        packages: HostAlpineAPKInstaller.defaultToolboxPackages,
+                                        workspaceFilesURL: wsFiles
+                                    )
+                                    if tabs.indices.contains(activeTabIndex) {
+                                        tabs[activeTabIndex].outputLines.append("[工具箱] 已缓存 \(res.cachedFiles.count) 个 APK 并完成离线安装")
+                                        if !res.output.isEmpty {
+                                            tabs[activeTabIndex].outputLines.append(res.output)
+                                        }
+                                    }
+                                } catch {
+                                    if tabs.indices.contains(activeTabIndex) {
+                                        tabs[activeTabIndex].outputLines.append("[工具箱] 安装失败：\(error.localizedDescription)")
+                                    }
+                                }
+                                let slots = await ISHLinuxPTYRuntime.shared.activeSessionTelemetry()
+                                ptyActiveCount = slots.active
+                                ptyMaxCount = slots.max
+                            }
+                        } label: {
+                            Label(isInstallingToolbox ? "安装中…" : "离线工具箱", systemImage: "shippingbox.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(DSTheme3.brandAdaptive)
+                                .padding(.horizontal, 9)
+                                .frame(height: 30)
+                        }
+                        .disabled(isInstallingToolbox)
+                        .dsLiquidGlass(in: Capsule())
+                        .accessibilityLabel("通过宿主代下并离线安装 Alpine CLI 工具箱")
                     }
                     .padding(.horizontal, DSTheme3.s12)
                     .padding(.vertical, DSTheme3.s8)
                 }
+            }
+            .task {
+                let slots = await ISHLinuxPTYRuntime.shared.activeSessionTelemetry()
+                ptyActiveCount = slots.active
+                ptyMaxCount = slots.max
             }
 
             // Full-screen terminal content layer (strictly opaque high-contrast, never glass)

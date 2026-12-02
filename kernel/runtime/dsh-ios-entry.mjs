@@ -227,6 +227,62 @@ function guardIOSBackgroundFollowups(agent) {
   backgroundWakeGuardedAgents.add(agent)
 }
 
+const pluginFollowupGuardedAgents = new WeakSet()
+
+function isLastTurnCompleted(agent) {
+  try {
+    const session = agent?.session
+    const events = typeof session?.snapshotEvents === 'function'
+      ? session.snapshotEvents()
+      : (Array.isArray(session?.events) ? session.events : [])
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.type === 'turn/end') {
+        return events[i]?.data?.reason?.kind === 'completed'
+      }
+    }
+  } catch {}
+  return false
+}
+
+/**
+ * Host-level circuit breaker for non-user plugin auto-followups (e.g. dsh-purge-safe
+ * commitmentRetry / continue-retry). Prevents runaway "[↓] 收到执行请求" loops on both
+ * Web Workbench and Native Chat sessions while preserving genuine user, subagent,
+ * schedule, goal, and tool-jobs turns.
+ */
+function guardIOSPluginFollowupLoops(agent) {
+  if (!agent || typeof agent.followup !== 'function' || pluginFollowupGuardedAgents.has(agent)) return
+  const followup = agent.followup.bind(agent)
+  let consecutivePluginFollowups = 0
+  const MAX_CONSECUTIVE_PLUGIN_FOLLOWUPS = 2
+  agent.followup = (message) => {
+    const kind = String(message?.source?.kind ?? 'user')
+    if (kind === 'user') {
+      consecutivePluginFollowups = 0
+      return followup(message)
+    }
+    if (runtime.suspended) {
+      agent.inject?.(message)
+      return
+    }
+    const isPurgeContinue = kind === 'dsh-purge-safe'
+      && (message?.source?.summary === 'continue' || String(message?.id ?? '').startsWith('dsh-purge-safe-continue-'))
+    if (isPurgeContinue && isLastTurnCompleted(agent)) {
+      ctx?.logger?.warn?.(`[ds-bot] Blocked unsolicited dsh-purge-safe auto-followup after completed turn (session=${agent?.id ?? agent?.session?.id ?? 'unknown'})`)
+      return
+    }
+    if (kind === 'dsh-purge-safe' || kind === 'plugin') {
+      if (consecutivePluginFollowups >= MAX_CONSECUTIVE_PLUGIN_FOLLOWUPS) {
+        ctx?.logger?.warn?.(`[ds-bot] Tripped plugin auto-followup circuit breaker after ${consecutivePluginFollowups} consecutive turns (kind=${kind}, session=${agent?.id ?? agent?.session?.id ?? 'unknown'})`)
+        return
+      }
+      consecutivePluginFollowups += 1
+    }
+    return followup(message)
+  }
+  pluginFollowupGuardedAgents.add(agent)
+}
+
 function routeForApiBase(value) {
   const url = new URL(value)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -885,11 +941,9 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       ctx?.logger?.warn?.(`Preset hydration skipped for "${agentPreset}": ${String(error)}`)
     })
     if (agentPreset !== 'minimal') {
-      if (agentPreset !== 'ptc-python') {
-        mountIOSPythonTool(agentCtx)
-        mountIOSPythonPkgTool(agentCtx)
-      }
-      if (agentPreset === 'standard' || agentPreset === 'cordis' || agentPreset === 'redteam') {
+      mountIOSPythonTool(agentCtx)
+      mountIOSPythonPkgTool(agentCtx)
+      if (!isPrivateBotOrThread(botId) && ['standard', 'cordis', 'redteam', 'ptc-python'].includes(agentPreset)) {
         mountIOSPythonJobTool(agentCtx)
         mountIOSTerminalJobTool(agentCtx)
         mountIOSNodeTools(agentCtx)
@@ -905,9 +959,9 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
           text: [
             '## Local Execution Engine Routing (Shared Workspace: `files/`)',
             '- **`js_eval`**: Ultra-fast zero-IO QuickJS (16 MiB, 2s) for tiny math/regex/JSON snippets.',
-            '- **`node_exec` / `node_job_start`**: Isolated Node.js 24 Worker (64 MiB, ESM + native TypeScript `language:"ts"`, `openSQLite()` via `node:sqlite`, WebCrypto, scoped `workspace` API on `files/`). Prefer for CSV/JSON/SQLite analysis and generating interactive HTML/SVG charts into `files/`.',
-            '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`$WORKSPACE`), AST final-expression auto-printing, stateful session REPL (`stateful:true` by default, `reset:true` to clear), and persistent pure-Python wheel installs via `python_pkg`.',
-            '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: ARM64 Alpine Linux guest PTY mounted at `/workspace` (same `files/` dir). Use `terminal_exec` (supports `cwd`, `env`, tabs) for one-shot commands, `terminal_session` for persistent `cd`/env/interactive stdin, and `terminal_job_start` for >180s tasks with live streaming `job_output`. Note: inside iSH guest, prefer `nslookup`/`getent hosts`/`curl` over `dig` (raw UDP blocked), and pass `-sT -n` to `nmap` (netlink limited).',
+            '- **`node_exec` / `node_job_start`**: Isolated Node.js 24 Worker (64 MiB V8 JS heap limit, ESM + native TypeScript `language:"ts"`, no `require()`, `openSQLite()` via `node:sqlite`, WebCrypto, scoped `workspace` API on `files/`: `read`/`readText`/`readBytes`/`readJSON`/`write`/`writeText`/`writeBytes`/`writeJSON`/`append`/`stat`/`list`/`exists`/`mkdir`/`remove`). Prefer for CSV/JSON/SQLite analysis and generating interactive HTML/SVG charts into `files/`.',
+            '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`os.getcwd()` / `os.environ["WORKSPACE"]`), pre-installed `import dsbot_toolkit as dt` (`dt.http_request`, `dt.http_head`, `dt.dir_probe`, `dt.dns_resolve`, `dt.tcp_probe`, `dt.resolve_path`, `dt.local_time`), AST final-expression auto-printing, stateful REPL (`stateful:true` default, `reset:true` to clear), pure-Python wheels via `python_pkg`, and **host outbound TCP/HTTP/HTTPS** (pass `insecureTls: true` if behind a local iOS MITM proxy).',
+            '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: Offline ARM64 Alpine Linux toolbox (iSH, `/proc/ish`, POSIX `TZ` synced, `/workspace/bin` on `PATH`, `/dev/fd` & `/dev/shm` ready) mounted at `/workspace` (the **only** live host↔guest bridge). To install offline Alpine CLI tools (`jq`, `ripgrep`, `sqlite`, `git`, `file`, `patch`, `diffutils`), use `terminal_session(action="apk_install", packages=[...])` (host downloads `.apk` + deps into `/workspace/.apk-cache/` and installs via `apk add --no-network`). **Hard rules**: (1) iSH guest has **no openrc / no outbound network** — all HTTP/HTTPS/DNS/TCP probes go to `python_exec` (`dsbot_toolkit`), `web_fetch`, or `web_search`; (2) `ip`/`ifconfig`/`route`/`arp`/`netstat`/`ss`/`nslookup`/`dig` are blocked (iSH netlink spin-hang); (3) `terminal_exec` is non-interactive (`</dev/null`), use `terminal_session` + `send` for interactive stdin, `action:"status"` to inspect PTY slots, and `action:"close_all"` to reclaim.',
           ].join('\n'),
         })
       } catch {}
@@ -1785,9 +1839,27 @@ async function boot() {
     ctx?.logger?.warn?.(`Pure-JS workspaceFiles.search patch skipped: ${String(error)}`)
   }
   ctx.on('agent/created', function ({ agent } = {}) {
+    try { guardIOSPluginFollowupLoops(agent) } catch {}
     const agentCtx = this?.tools ? this : agent?.ctx
     if (!agentCtx || agentCtx.__dsbotToolsMounted) return
     agentCtx.__dsbotToolsMounted = true
+    // Host-level safeguard: if a third-party system-prompt/assemble listener (e.g. dsh-purge-safe)
+    // shallow-clones the assembly object and strips DSH 0.2.3-alpha.2's `systemUpdates()` method,
+    // restore a safe iterable `systemUpdates` method so PTC / Redteam / Standard modes never crash.
+    try {
+      const sp = agentCtx.systemPrompt
+      if (sp && typeof sp.assemble === 'function' && !sp.__dsbotSystemUpdatesGuarded) {
+        const origAssemble = sp.assemble.bind(sp)
+        sp.assemble = async function (...args) {
+          const out = await origAssemble(...args)
+          if (out && typeof out === 'object' && typeof out.systemUpdates !== 'function') {
+            out.systemUpdates = () => []
+          }
+          return out
+        }
+        sp.__dsbotSystemUpdatesGuarded = true
+      }
+    } catch {}
     const sid = String(agent?.session?.id ?? '')
     // presetForSession() reads the session's COMMITTED preset selection and
     // returns null when none was selected — mount() does not record one, which
@@ -1806,11 +1878,9 @@ async function boot() {
       ctx?.logger?.warn?.(`Preset hydration skipped for "${presetId}": ${String(error)}`)
     })
     if (presetId !== 'minimal') {
-      if (presetId !== 'ptc-python') {
-        try { mountIOSPythonTool(agentCtx) } catch {}
-        try { mountIOSPythonPkgTool(agentCtx) } catch {}
-      }
-      if (!isPrivateBotOrThread(botIdFromSession(sid)) && ['standard', 'cordis', 'redteam'].includes(presetId)) {
+      try { mountIOSPythonTool(agentCtx) } catch {}
+      try { mountIOSPythonPkgTool(agentCtx) } catch {}
+      if (!isPrivateBotOrThread(botIdFromSession(sid)) && ['standard', 'cordis', 'redteam', 'ptc-python'].includes(presetId)) {
         try { mountIOSPythonJobTool(agentCtx) } catch {}
         try { mountIOSTerminalJobTool(agentCtx) } catch {}
         try { mountIOSNodeTools(agentCtx) } catch {}
@@ -2137,7 +2207,7 @@ rpc.handle('selfcheck.diagnostics', async () => {
       [typeof mountIOSNodeTools === 'function', ['node_exec', 'node_job_start']],
       [typeof mountIOSTerminalJobTool === 'function', ['terminal_job_start']],
       [typeof mountIOSScheduleTools === 'function', ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_history', 'schedule_edit']],
-      [typeof ctx?.agentPresets?.mount === 'function', [...DEVELOPER_TOOL_NAMES, 'job_output', 'job_list', 'job_kill']],
+      [typeof ctx?.agentPresets?.mount === 'function', [...DEVELOPER_TOOL_NAMES, 'web_search', 'job_output', 'job_list', 'job_kill']],
     ]
     for (const [ready, names] of sessionFactories) {
       if (!ready) continue

@@ -205,6 +205,26 @@ async function collectRedactedRuntimeInspect(context, runtime, exec) {
   }
 
   const workspace = iosHost().workspace || process.env.DSH_HOME || ''
+  const profileDir = iosHost().profileDir || join(workspace, 'profiles', 'dsh')
+  const diskSkillSet = new Set()
+  const skillScanDirs = [
+    join(workspace, 'skills'),
+    join(profileDir, 'node_modules', 'dsh-purge-safe', 'skills', 'redteam'),
+  ]
+  for (const dir of skillScanDirs) {
+    if (!dir || !existsSync(dir)) continue
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+        if (existsSync(join(dir, entry.name, 'SKILL.md'))) {
+          diskSkillSet.add(entry.name)
+        }
+      }
+    } catch {}
+  }
+  const diskSkillNames = [...diskSkillSet].sort()
+  const mergedSkillNames = [...new Set([...skillNames, ...diskSkillNames])].sort()
+
   const alpineBins = []
   const candidateBinDirs = [
     join(workspace, 'files', 'bin'),
@@ -241,14 +261,23 @@ async function collectRedactedRuntimeInspect(context, runtime, exec) {
     },
     toolCount,
     skills: {
-      count: skillNames.length,
-      names: skillNames,
+      count: mergedSkillNames.length,
+      registeredCount: skillNames.length,
+      diskCount: diskSkillNames.length,
+      names: mergedSkillNames,
     },
     credentials: credentialStatus,
     redteam: {
       enabled: Boolean(runtime?.redteamToolsEnabled),
       webPermissions: runtime?.redteamWebPermissions ?? { read: false, write: false, sensitive: false },
     },
+    engineBoundaries: {
+      fileTools: 'jailed to files/ workspace',
+      nodeExec: 'jailed to files/ (64 MiB V8 JS heap, ESM only, no require)',
+      pythonExec: 'iOS app sandbox (cwd=files/, outbound TCP/HTTP/HTTPS, import dsbot_toolkit)',
+      ishGuest: 'Alpine SQLite VFS + /workspace -> files/ (no openrc/outbound net, netlink commands blocked, POSIX TZ synced)',
+    },
+    storageNote: 'df -h / inside iSH reports the host iOS app volume, not the ~10 MB Alpine rootfs; /workspace is the only live host<->guest file bridge.',
     detectedGuestBins: alpineBins.sort(),
   }
 }
@@ -433,7 +462,7 @@ function apply(context) {
     }),
     defineTool({
       ...common, name: 'terminal_exec',
-      description: 'Run one command in an isolated ARM64 Alpine Linux shell (BusyBox) backed by a real guest PTY (default 120s timeout, configurable 5–180s; up to 64 KiB output). Supports tabs, optional `cwd` (relative to /workspace), and optional `env`. For stateful multi-turn shell sessions (`cd`, env vars, interactive stdin), use `terminal_session`. For long-running tasks (>180s), use `terminal_job_start`. Workspace files are mounted at /workspace.',
+      description: 'Run one non-interactive command (`</dev/null`) in an isolated ARM64 Alpine Linux shell (iSH BusyBox, detect via `/proc/ish`; default 120s timeout, configurable 5–180s; up to 64 KiB output). Workspace `files/` is mounted at `/workspace` (the only live host↔guest bridge); guest clock is UTC. Note: iSH guest has NO working outbound network and blocks `ip`/`ifconfig`/`route`/`arp`/`netstat`/`ss`/`nslookup`/`dig` (which permanently spin-hang in iSH netlink)—use `python_exec`, `web_fetch`, or `web_search` for networking. For interactive stdin or persistent `cd`/env, use `terminal_session`. For >180s tasks, use `terminal_job_start`.',
       parameters: {
         command: { type: 'string', required: true, description: 'A POSIX shell command, up to 8,000 characters / 32 KiB, with each line at most 3.5 KiB.' },
         timeoutSeconds: { type: 'number', description: 'Optional command timeout in seconds (5–180, default 120).' },
@@ -445,12 +474,13 @@ function apply(context) {
     }),
     defineTool({
       ...common, name: 'terminal_session',
-      description: 'Manage a persistent, stateful ARM64 Alpine Linux PTY shell session across turns so `cd`, environment variables, interactive prompts (stdin), and multi-step workflows persist. Actions: "open" (returns terminalId), "exec" (run command and capture exit code while keeping shell alive), "send" (send raw stdin e.g. "y\\n" or "\\u0003"), "read" (drain buffered output), "close", "list".',
+      description: 'Manage a persistent, stateful ARM64 Alpine Linux PTY shell session across turns (POSIX TZ synced, `/workspace/bin` on `PATH`, `/dev/fd` & `/dev/shm` ready). Actions: "open" (returns terminalId), "exec" (non-interactive command with </dev/null), "send" (raw stdin e.g. "y\\n" or "\\u0003"), "read" (drain output), "close", "close_all" (reclaim all PTY slots), "status" (live active/max PTY slots), "list", "apk_install" (iOS host downloads Alpine v3.23 aarch64 packages + deps into `/workspace/.apk-cache/` and installs them offline in iSH via `apk add --no-network`).',
       parameters: {
-        action: { type: 'string', required: true, enum: ['open', 'exec', 'send', 'read', 'close', 'list'], description: 'Session lifecycle action.' },
+        action: { type: 'string', required: true, enum: ['open', 'exec', 'send', 'read', 'close', 'close_all', 'status', 'list', 'apk_install'], description: 'Session lifecycle or offline toolbox action.' },
         terminalId: { type: 'string', description: 'Target terminalId returned by action="open" (required for exec/send/read/close).' },
         command: { type: 'string', description: 'Shell command to run when action="exec".' },
         input: { type: 'string', description: 'Raw stdin text to send when action="send" (e.g. "y\\n").' },
+        packages: { type: 'json', description: 'Optional array of Alpine v3.23 aarch64 package names for action="apk_install" (default: ["jq","ripgrep","sqlite","file","patch","diffutils"]).' },
         cwd: { type: 'string', description: 'Optional initial working directory relative to /workspace when action="open".' },
         env: { type: 'json', description: 'Optional initial environment variables when action="open".' },
         timeoutSeconds: { type: 'number', description: 'Optional timeout in seconds for action="exec" (3–180, default 60).' },
@@ -470,11 +500,17 @@ function apply(context) {
           throw new Error('只读保护模式已拦截 terminal_session。')
         }
         const action = String(args?.action ?? '').trim().toLowerCase()
-        const mutating = action === 'open' || action === 'exec' || action === 'send'
+        const mutating = action === 'open' || action === 'exec' || action === 'send' || action === 'apk_install'
         const approvalService = getOptionalService(context, 'approval')
         const needsApproval = mutating && bridgeCtx.permissionMode !== 'autoReview'
         if (needsApproval && approvalService && typeof approvalService.request === 'function') {
-          const detail = action === 'exec' ? String(args?.command ?? '') : (action === 'send' ? String(args?.input ?? '') : `open(${args?.cwd ?? '/workspace'})`)
+          const detail = action === 'exec'
+            ? String(args?.command ?? '')
+            : (action === 'send'
+              ? String(args?.input ?? '')
+              : (action === 'apk_install'
+                ? `宿主代下离线 Alpine APK: ${Array.isArray(args?.packages) ? args.packages.join(', ') : 'jq, ripgrep, sqlite, file, patch, diffutils'}`
+                : `open(${args?.cwd ?? '/workspace'})`))
           const outcome = await approvalService.request({
             agent: exec.agent,
             toolName: 'terminal_session',
@@ -504,8 +540,18 @@ function apply(context) {
         if (action === 'list') {
           return { output: JSON.stringify(res?.sessions ?? [], null, 2) }
         }
+        if (action === 'status') {
+          return { output: `iSH PTY 槽位：${res?.activePTY ?? 0}/${res?.maxPTY ?? 4}（持久化会话 ${res?.persistentSessions ?? 0} 个）` }
+        }
         if (action === 'close') {
           return { output: res?.closed ? `已关闭终端会话 ${args?.terminalId ?? ''}` : `未找到终端会话 ${args?.terminalId ?? ''}` }
+        }
+        if (action === 'close_all') {
+          return { output: `已关闭全部持久化终端会话（共回收 ${res?.closedCount ?? 0} 个 PTY 槽位）。` }
+        }
+        if (action === 'apk_install') {
+          const cached = Array.isArray(res?.cachedFiles) ? res.cachedFiles.length : 0
+          return { output: `宿主代下并离线安装完成（共缓存 ${cached} 个 APK）：\n${String(res?.output ?? '')}` }
         }
         return { output: String(res?.output ?? '') }
       },

@@ -22,6 +22,13 @@ const safeEnv = {
   LANG: process.env.LANG || 'C.UTF-8',
   DSH_WORKSPACE: workspaceDir,
   WORKSPACE: workspaceDir,
+  ...(allowNetwork
+    ? Object.fromEntries(
+        ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS']
+          .filter((k) => typeof process.env[k] === 'string' && process.env[k])
+          .map((k) => [k, process.env[k]]),
+      )
+    : {}),
 }
 for (const key of Object.keys(process.env)) {
   if (!(key in safeEnv)) {
@@ -43,6 +50,25 @@ if (!allowNetwork) {
   try {
     Object.defineProperty(globalThis, 'fetch', {
       value: () => Promise.reject(new Error('Network fetch() is disabled in offline node_exec mode. Pass allowNetwork: true (requires approval) or use web_fetch.')),
+      configurable: false,
+      writable: false,
+    })
+  } catch {}
+} else if (typeof globalThis.fetch === 'function') {
+  const nativeFetch = globalThis.fetch.bind(globalThis)
+  try {
+    Object.defineProperty(globalThis, 'fetch', {
+      value: async (...args) => {
+        try {
+          return await nativeFetch(...args)
+        } catch (err) {
+          const causeMsg = err?.cause?.code || err?.cause?.message || ''
+          const detail = causeMsg ? ` (${causeMsg})` : ''
+          throw new Error(
+            `${err?.message || 'fetch failed'}${detail}. Hint: on iOS behind a local MITM proxy (e.g. 198.18.x.x), Node Worker fetch may fail TLS/proxy checks — prefer web_fetch or python_exec(insecureTls: true) / dsbot_toolkit.http_request.`,
+          )
+        }
+      },
       configurable: false,
       writable: false,
     })
@@ -81,6 +107,10 @@ const workspace = Object.freeze({
   root: realRoot,
   resolve: resolveWorkspacePath,
   exists: (p) => fs.existsSync(resolveWorkspacePath(p)),
+  stat: (p) => {
+    const st = fs.statSync(resolveWorkspacePath(p))
+    return { size: st.size, mtimeMs: st.mtimeMs, isFile: st.isFile(), isDirectory: st.isDirectory() }
+  },
   list: (dir = '.') => {
     const target = resolveWorkspacePath(dir)
     return fs.readdirSync(target, { withFileTypes: true }).map((e) => ({
@@ -88,6 +118,7 @@ const workspace = Object.freeze({
       type: e.isDirectory() ? 'dir' : 'file',
     }))
   },
+  read: (p, encoding = 'utf8') => fs.readFileSync(resolveWorkspacePath(p), encoding),
   readText: (p, encoding = 'utf8') => fs.readFileSync(resolveWorkspacePath(p), encoding),
   readBytes: (p) => fs.readFileSync(resolveWorkspacePath(p)),
   readJSON: (p) => JSON.parse(fs.readFileSync(resolveWorkspacePath(p), 'utf8')),
@@ -95,11 +126,23 @@ const workspace = Object.freeze({
     assertWritable()
     fs.mkdirSync(resolveWorkspacePath(p), { recursive: true })
   },
+  write: (p, data) => {
+    if (Buffer.isBuffer(data) || data instanceof Uint8Array) return workspace.writeBytes(p, data)
+    if (data !== null && typeof data === 'object') return workspace.writeJSON(p, data)
+    return workspace.writeText(p, data)
+  },
   writeText: (p, content) => {
     assertWritable()
     const target = resolveWorkspacePath(p)
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, String(content ?? ''), 'utf8')
+    return `files/${path.relative(realRoot, target).split(path.sep).join('/')}`
+  },
+  append: (p, content) => {
+    assertWritable()
+    const target = resolveWorkspacePath(p)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.appendFileSync(target, String(content ?? ''), 'utf8')
     return `files/${path.relative(realRoot, target).split(path.sep).join('/')}`
   },
   writeBytes: (p, buf) => {

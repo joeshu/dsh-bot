@@ -193,7 +193,7 @@ public final class TriEngineMemoryArbiter: ObservableObject {
         case .nodeWorker: return budget.workerHeapMB
         case .pyodideWasm, .nativePython: return budget.pyodideMaxMB
         case .jsSandboxWorker: return 64
-        case .ishArm64: return budget.ishMaxSessions * 64
+        case .ishArm64: return min(budget.ishMaxSessions * 32, 256)
         }
     }
 }

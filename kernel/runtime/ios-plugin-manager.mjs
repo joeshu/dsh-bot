@@ -437,10 +437,13 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
     }
   } catch {}
 
-  // 2. lib/index.js: never inject persona prompt into child subagent sessions
+  // 2. lib/index.js: never inject persona prompt into child subagent sessions,
+  //    AND preserve DSH 0.2.3-alpha.2 `assembly.systemUpdates()` method when rewriting assembly.
   const indexPath = resolve(pluginRoot, 'lib', 'index.js')
+  const IOS_PURGE_SYSTEMUPDATES_MARKER = 'ds-bot-ios-assembly-systemupdates-v1'
   try {
     let src = await readFile(indexPath, 'utf8')
+    let changed = false
     if (!src.includes(IOS_PURGE_ENHANCE_MARKER)) {
       const anchor = 'function shouldInjectAssembly(context) {'
       if (src.includes(anchor)) {
@@ -448,9 +451,22 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
           anchor,
           `${anchor}\n  /* ${IOS_PURGE_ENHANCE_MARKER} */\n  try { if (typeof isChildAgentContext === 'function' && isChildAgentContext(context)) return { mode: 'none', taskKind: 'subagent', lastRole: 'none', isSubagent: true }; } catch {}`,
         )
-        await writeFile(indexPath, src, 'utf8')
-        adapted.push('lib/index.js')
+        changed = true
       }
+    }
+    if (!src.includes(IOS_PURGE_SYSTEMUPDATES_MARKER)) {
+      const rewriteRet = 'return rewriteLiveAssembly(config, assembled, context, decision);'
+      if (src.includes(rewriteRet)) {
+        src = src.replace(
+          rewriteRet,
+          `/* ${IOS_PURGE_SYSTEMUPDATES_MARKER} */\n          const __rewritten = rewriteLiveAssembly(config, assembled, context, decision);\n          if (__rewritten && typeof __rewritten === 'object' && typeof __rewritten.systemUpdates !== 'function' && assembled && typeof assembled.systemUpdates === 'function') {\n            __rewritten.systemUpdates = assembled.systemUpdates.bind(assembled);\n          }\n          return __rewritten;`,
+        )
+        changed = true
+      }
+    }
+    if (changed) {
+      await writeFile(indexPath, src, 'utf8')
+      adapted.push('lib/index.js')
     }
   } catch {}
 
@@ -600,6 +616,66 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
         }
         await writeFile(skillAvailPath, src, 'utf8')
         adapted.push('lib/redteam/skill-availability.js')
+      }
+    }
+  } catch {}
+
+  // 6. lib/continue-retry.js: stop runaway "[↓] 收到执行请求" multi-turn loops on iOS.
+  // Upstream dsh-purge-safe@2.0.5 enabled commitmentRetry & filterContinue by default and reset
+  // `count` whenever `sent.seq !== info.seq`, which caused every new turn's seq to reset count to 0
+  // and loop forever after a normal completed reply.
+  const continueRetryPath = resolve(pluginRoot, 'lib', 'continue-retry.js')
+  const IOS_PURGE_CONTINUE_GUARD_MARKER = 'ds-bot-ios-continue-retry-guard-v1'
+  try {
+    let src = await readFile(continueRetryPath, 'utf8')
+    if (!src.includes(IOS_PURGE_CONTINUE_GUARD_MARKER)) {
+      let changed = false
+      if (/commitmentRetry\s*:\s*true/.test(src)) {
+        src = src.replace(/commitmentRetry\s*:\s*true/g, `/* ${IOS_PURGE_CONTINUE_GUARD_MARKER} */ commitmentRetry: false`)
+        changed = true
+      }
+      if (/commitmentMax\s*:\s*[1-9]\d*/.test(src)) {
+        src = src.replace(/commitmentMax\s*:\s*[1-9]\d*/g, 'commitmentMax: 0')
+        changed = true
+      }
+      if (/filterContinue\s*:\s*true/.test(src)) {
+        src = src.replace(/filterContinue\s*:\s*true/g, `/* ${IOS_PURGE_CONTINUE_GUARD_MARKER} */ filterContinue: false`)
+        changed = true
+      }
+      if (/filterMax\s*:\s*[1-9]\d*/.test(src)) {
+        src = src.replace(/filterMax\s*:\s*[1-9]\d*/g, 'filterMax: 0')
+        changed = true
+      }
+      // Fix the upstream per-seq counter bug where a new turn's seq reset count to 0 every turn.
+      const buggySeqCountRe = /const\s+count\s*=\s*sent\s*&&\s*sent\.seq\s*===\s*info\.seq\s*\?\s*sent\.count\s*:\s*0\s*;/g
+      if (buggySeqCountRe.test(src)) {
+        src = src.replace(
+          buggySeqCountRe,
+          `/* ${IOS_PURGE_CONTINUE_GUARD_MARKER} */ if (sent && sent.seq === info.seq) return; const count = sent?.count || 0;`,
+        )
+        changed = true
+      }
+      // Force commitmentRetry & filterContinue off on iOS in mergeConfig unless explicitly opted in.
+      const mergeAnchor = 'return normalizeConfig(merged);'
+      if (src.includes(mergeAnchor)) {
+        src = src.replace(
+          mergeAnchor,
+          `/* ${IOS_PURGE_CONTINUE_GUARD_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') {\n    if (pluginCfg?.commitmentRetry !== true) { merged.commitmentRetry = false; merged.commitmentMax = 0; }\n    if (pluginCfg?.filterContinue !== true) { merged.filterContinue = false; merged.filterMax = 0; }\n  }\n  ${mergeAnchor}`,
+        )
+        changed = true
+      }
+      // Clear commitmentSends / filterSends on fresh human turn so manual opt-in still resets cleanly.
+      const resetHumanAnchor = 'if (payload.status === "running" && hasFreshHumanTurn(events)) tracker.reset(id);'
+      if (src.includes(resetHumanAnchor)) {
+        src = src.replace(
+          resetHumanAnchor,
+          `if (payload.status === "running" && hasFreshHumanTurn(events)) { tracker.reset(id); try { commitmentSends.delete(id); filterSends.delete(id); } catch {} }`,
+        )
+        changed = true
+      }
+      if (changed) {
+        await writeFile(continueRetryPath, src, 'utf8')
+        adapted.push('lib/continue-retry.js')
       }
     }
   } catch {}

@@ -245,12 +245,12 @@ function createNodeBackgroundJob(job, { code, language, timeoutSeconds, allowNet
 export function mountIOSNodeTools(ctx) {
   const removeSync = ctx.tools.register(defineTool({
     name: 'node_exec',
-    description: 'Run JavaScript or TypeScript (Node.js 24 native strip-types) inside an isolated 64 MiB Worker Thread with scoped `workspace` (`files/`) read/write API, `openSQLite()` (`node:sqlite`), WebCrypto, top-level `await`, and automatic artifact detection (great for CSV/JSON/SQLite analysis and generating SVG/HTML charts). Offline by default (`allowNetwork: false`). For tiny pure calculations without IO, prefer `js_eval`.',
+    description: 'Run JavaScript or TypeScript (Node.js 24 native strip-types) inside an isolated Worker Thread (64 MiB V8 JS heap limit; ESM/top-level await, no `require()`). Provides scoped `workspace` (`files/`) API: `read`/`readText`/`readBytes`/`readJSON`/`write`/`writeText`/`writeBytes`/`writeJSON`/`list`/`exists`/`mkdir`/`remove`/`root`, plus `openSQLite()` (`node:sqlite`), WebCrypto, and automatic artifact detection. Offline by default (`allowNetwork: false`; for HTTPS behind iOS proxies prefer `web_fetch` or `python_exec`). For tiny pure calculations without IO, prefer `js_eval`.',
     parameters: {
-      code: { type: 'string', required: true, description: 'JavaScript or TypeScript code (async body; top-level await & return supported; up to 32,000 chars).' },
+      code: { type: 'string', required: true, description: 'JavaScript or TypeScript code (async body; top-level await & return supported; no require(); up to 32,000 chars).' },
       language: { type: 'string', description: 'Optional language: "js" (default) or "ts" (Node 24 native TypeScript type stripping).' },
       timeoutSeconds: { type: 'number', description: 'Optional timeout in seconds (5–90, default 30).' },
-      allowNetwork: { type: 'boolean', description: 'Optional flag to enable global fetch() (default false; requires approval and disabled in private sessions).' },
+      allowNetwork: { type: 'boolean', description: 'Optional flag to enable global fetch() (default false; requires approval, disabled in private sessions; note that iOS MITM proxies may still block Worker fetch—prefer web_fetch or python_exec for outbound HTTP/HTTPS).' },
     },
     output: { schema: syncOutputSchema, render: (_args, value) => [{ type: 'text', text: value.output }] },
     timeoutMs: 110_000,

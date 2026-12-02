@@ -4137,7 +4137,7 @@ public final class LocalAgentHost: ObservableObject {
             let stateful = params["stateful"] as? Bool ?? false
             let resetState = params["reset"] as? Bool ?? false
             let ws = await MainActor.run { self.workspace }
-            let output = try await EmbeddedPythonRunner.shared.execute(
+            let execution = try await EmbeddedPythonRunner.shared.executeDetailed(
                 code: code,
                 sessionID: botId,
                 turnID: turnId,
@@ -4146,7 +4146,14 @@ public final class LocalAgentHost: ObservableObject {
                 stateful: stateful,
                 resetState: resetState
             )
-            return ["output": output]
+            if let err = execution.error, !err.isEmpty {
+                let formatted = execution.output.isEmpty
+                    ? "[Python Error (exit \(execution.exitCode))]\n\(err)"
+                    : "\(execution.output)\n\n[Python Error (exit \(execution.exitCode))]\n\(err)"
+                return ["output": formatted, "error": err, "exitCode": Int(execution.exitCode)]
+            }
+            let cleanOutput = execution.output.isEmpty ? "(无输出)" : execution.output
+            return ["output": cleanOutput, "exitCode": Int(execution.exitCode)]
         }
         await rpc.registerHandler(method: "native.python.site_packages") { _ in
             let path = EmbeddedPythonRunner.resolvedSitePackagesURL()?.path ?? ""
@@ -4259,30 +4266,33 @@ public final class LocalAgentHost: ObservableObject {
                 throw IPCFrameError.remoteError(code: -32000, message: error.localizedDescription)
             }
 
-            // Install into the live iSH Alpine guest so commands (e.g. `git --version`) work immediately.
-            let installCmd = "apk add --no-cache \(name)=\(version) || apk add --no-cache \(name)"
-            let guestResult = try await ARM64GuestPTYCommandRunner.shared.execute(
-                command: installCmd,
-                sessionID: sessionId,
-                turnID: "apk-\(UUID().uuidString.prefix(8))",
-                timeoutSeconds: 45
-            )
-            if guestResult.exitCode != 0 {
+            // Install into the live iSH Alpine guest offline via HostAlpineAPKInstaller
+            // (iOS host downloads package + dependencies into files/.apk-cache/ and runs
+            // `apk add --no-network --allow-untrusted` inside iSH so it works with zero guest network).
+            let wsFiles = await MainActor.run {
+                self.workspace.appendingPathComponent("files", isDirectory: true)
+            }
+            do {
+                let installRes = try await HostAlpineAPKInstaller.install(
+                    packages: [name],
+                    workspaceFilesURL: wsFiles,
+                    sessionID: sessionId
+                )
+                return [
+                    "installed": true,
+                    "overlayId": descriptor.id,
+                    "overlayPath": overlayURL.path,
+                    "sha256Verified": true,
+                    "guestInstalled": true,
+                    "cachedFiles": installRes.cachedFiles,
+                    "output": installRes.output,
+                ]
+            } catch {
                 await MainActor.run {
                     _ = self.apkOverlayManager.release(overlayId: descriptor.id, forSession: sessionId)
                 }
-                let detail = guestResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                let tail = detail.isEmpty ? "exit \(guestResult.exitCode)" : String(detail.suffix(240))
-                throw IPCFrameError.remoteError(code: -32000, message: "iSH 容器安装 \(name) 失败：\(tail)")
+                throw IPCFrameError.remoteError(code: -32000, message: "iSH 容器离线安装 \(name) 失败：\(error.localizedDescription)")
             }
-
-            return [
-                "installed": true,
-                "overlayId": descriptor.id,
-                "overlayPath": overlayURL.path,
-                "sha256Verified": true,
-                "guestInstalled": true,
-            ]
         }
         await rpc.registerHandler(method: "browser.action") { [weak self] params in
             guard let self else { throw IPCFrameError.channelClosed }
@@ -4537,6 +4547,28 @@ public final class LocalAgentHost: ObservableObject {
                 let tid = params["terminalId"] as? String ?? ""
                 let closed = await ARM64GuestPTYAgentSessions.shared.close(terminalID: tid)
                 return ["terminalId": tid, "closed": closed]
+            case "close_all":
+                let closedCount = await ARM64GuestPTYAgentSessions.shared.closeAll()
+                return ["closedCount": closedCount]
+            case "status":
+                let slots = await ISHLinuxPTYRuntime.shared.activeSessionTelemetry()
+                let persistent = await ARM64GuestPTYAgentSessions.shared.list().count
+                return ["activePTY": slots.active, "maxPTY": slots.max, "persistentSessions": persistent]
+            case "apk_install":
+                let pkgs = (params["packages"] as? [String]) ?? HostAlpineAPKInstaller.defaultToolboxPackages
+                let wsFiles = await MainActor.run {
+                    self.workspace.appendingPathComponent("files", isDirectory: true)
+                }
+                let result = try await HostAlpineAPKInstaller.install(
+                    packages: pkgs,
+                    workspaceFilesURL: wsFiles,
+                    sessionID: sessionID
+                )
+                return [
+                    "installed": result.installed,
+                    "cachedFiles": result.cachedFiles,
+                    "output": result.output,
+                ]
             case "list":
                 let items = await ARM64GuestPTYAgentSessions.shared.list().map { info -> [String: Any] in
                     [

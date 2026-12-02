@@ -567,8 +567,44 @@ struct ChatSessionTelemetryBar: View {
     let outputTokens: Int
     let contextLimit: Int
     let enabledPluginCount: Int
+    let diagnosticsLabel: String?
+    let onTapDiagnostics: (() -> Void)?
     let onTapTrajectory: () -> Void
     let onTapCompact: () -> Void
+
+    init(
+        turnCount: Int,
+        stepCount: Int,
+        toolDurationMs: Int,
+        firstTokenMs: Int?,
+        liveTelemetry: SessionLiveTelemetry?,
+        systemPromptTokens: Int,
+        toolSchemaTokens: Int,
+        messageTokens: Int,
+        outputTokens: Int,
+        contextLimit: Int,
+        enabledPluginCount: Int,
+        diagnosticsLabel: String? = nil,
+        onTapDiagnostics: (() -> Void)? = nil,
+        onTapTrajectory: @escaping () -> Void,
+        onTapCompact: @escaping () -> Void
+    ) {
+        self.turnCount = turnCount
+        self.stepCount = stepCount
+        self.toolDurationMs = toolDurationMs
+        self.firstTokenMs = firstTokenMs
+        self.liveTelemetry = liveTelemetry
+        self.systemPromptTokens = systemPromptTokens
+        self.toolSchemaTokens = toolSchemaTokens
+        self.messageTokens = messageTokens
+        self.outputTokens = outputTokens
+        self.contextLimit = contextLimit
+        self.enabledPluginCount = enabledPluginCount
+        self.diagnosticsLabel = diagnosticsLabel
+        self.onTapDiagnostics = onTapDiagnostics
+        self.onTapTrajectory = onTapTrajectory
+        self.onTapCompact = onTapCompact
+    }
 
     @State private var activePopover: PopoverKind?
 
@@ -617,23 +653,26 @@ struct ChatSessionTelemetryBar: View {
         VStack(spacing: 0) {
             if let activePopover {
                 detailCard(for: activePopover)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         activePopover = activePopover == .stats ? nil : .stats
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "gauge.with.dots.needle.33percent")
-                            .font(.system(size: 11))
-                        Text("\(turnCount) 轮 \(stepCount) 步")
+                            .font(.system(size: 10.5))
+                        Text("\(turnCount)轮\(stepCount)步")
+                            .monospacedDigit()
                             .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(activePopover == .stats ? DSTheme.brand : .secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
@@ -647,16 +686,18 @@ struct ChatSessionTelemetryBar: View {
                         activePopover = activePopover == .tokens ? nil : .tokens
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "cylinder.split.1x2")
-                            .font(.system(size: 11))
-                        Text("\(formatTok(totalSessionTokens)) tok")
+                            .font(.system(size: 10.5))
+                        Text(formatTok(totalSessionTokens))
+                            .monospacedDigit()
                             .lineLimit(1)
-                        if enabledPluginCount > 0 {
-                            Text("· \(enabledPluginCount) 插件")
+                        if enabledPluginCount > 0 && diagnosticsLabel == nil {
+                            Text("· \(enabledPluginCount)插件")
                                 .lineLimit(1)
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(activePopover == .tokens ? DSTheme.brand : .secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
@@ -665,14 +706,14 @@ struct ChatSessionTelemetryBar: View {
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         activePopover = activePopover == .context ? nil : .context
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         ZStack {
                             Circle()
                                 .stroke(Color.secondary.opacity(0.25), lineWidth: 2)
@@ -681,17 +722,39 @@ struct ChatSessionTelemetryBar: View {
                                 .stroke(contextPercent >= 75 ? Color.orange : DSTheme.brand, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                         }
-                        .frame(width: 12, height: 12)
+                        .frame(width: 11, height: 11)
                         Text("\(Int(contextPercent.rounded()))%")
                             .monospacedDigit()
+                            .lineLimit(1)
                             .foregroundStyle(contextPercent >= 75 ? .orange : (activePopover == .context ? DSTheme.brand : .secondary))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(activePopover == .context ? DSTheme.brand.opacity(0.12) : Color.clear)
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+
+                if let diag = diagnosticsLabel, let onTapDiagnostics {
+                    Button {
+                        onTapDiagnostics()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "stethoscope")
+                                .font(.system(size: 10))
+                            Text(diag)
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(DSTheme.brand)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(DSTheme.brand.opacity(0.10))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .font(.system(size: 11))
             .padding(.horizontal, 10)
