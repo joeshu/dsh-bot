@@ -582,15 +582,232 @@ public struct DSHToolBurstCard: View {
 
 // MARK: - 2c. Isolated High-Frequency Streaming Turn Row
 
+private struct StreamingThinkingSegmentCard: View {
+    let text: String
+    let isComplete: Bool
+    let durationSeconds: Int?
+    let collapseByDefault: Bool
+
+    @State private var isExpanded: Bool
+    @State private var userToggled = false
+
+    init(text: String, isComplete: Bool, durationSeconds: Int?, collapseByDefault: Bool) {
+        self.text = text
+        self.isComplete = isComplete
+        self.durationSeconds = durationSeconds
+        self.collapseByDefault = collapseByDefault
+        _isExpanded = State(initialValue: !collapseByDefault && !isComplete)
+    }
+
+    private var liveReasoningTailPreview: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let suffix = trimmed.count > 120 ? "…" + String(trimmed.suffix(120)) : trimmed
+        return suffix.replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private var completedTitle: String {
+        if let dur = durationSeconds, dur >= 1 {
+            return "已思考 \(dur)s"
+        }
+        return "已完成思考"
+    }
+
+    var body: some View {
+        Group {
+            if isComplete && !isExpanded {
+                // Ultra-compact single-line pill for completed thinking steps so multi-round turns stay airy & scannable
+                Button {
+                    userToggled = true
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isExpanded = true
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "brain")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.indigo.opacity(0.85))
+                        Text(completedTitle)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("· \(text.count) 字")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary.opacity(0.85))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DSTheme.surfaceSecondary.opacity(0.60))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.indigo.opacity(0.12), lineWidth: 0.6)
+                    )
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(alignment: .top, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(Color.indigo.opacity(isComplete ? 0.30 : 0.78))
+                        .frame(width: 2.5)
+                        .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        DisclosureGroup(
+                            isExpanded: Binding(
+                                get: { isExpanded },
+                                set: { next in
+                                    userToggled = true
+                                    isExpanded = next
+                                }
+                            )
+                        ) {
+                            Text(text)
+                                .font(DSTypographySettings.shared.metaCaptionFont)
+                                .lineSpacing(3.5)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 5)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "brain")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.indigo)
+                                Text(isComplete ? completedTitle : "深度思考中…")
+                                    .font(DSTypographySettings.shared.metaCaptionFont.weight(.semibold))
+                                    .foregroundStyle(isComplete ? Color.secondary : Color.primary.opacity(0.88))
+                                Text("\(text.count) 字")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.indigo)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.indigo.opacity(0.10))
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        if !isExpanded && !isComplete && !liveReasoningTailPreview.isEmpty {
+                            Button {
+                                userToggled = true
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isExpanded = true
+                                }
+                            } label: {
+                                Text(liveReasoningTailPreview + " ●")
+                                    .font(DSTypographySettings.shared.metaCaptionFont)
+                                    .foregroundStyle(.secondary.opacity(0.85))
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, isComplete ? 7 : 9)
+                .background(DSTheme.surfaceSecondary.opacity(isComplete ? 0.62 : 0.82))
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.indigo.opacity(isComplete ? 0.10 : 0.22), lineWidth: 0.65)
+                )
+            }
+        }
+        .onChange(of: isComplete) { completed in
+            if completed && !userToggled && isExpanded {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded = false
+                }
+            }
+        }
+    }
+}
+
+private struct StreamingTextSegmentCard: View {
+    let rawText: String
+    let fullTurnText: String
+    let stableBlocks: [String]
+    let liveTail: String
+    let isComplete: Bool
+    let phaseAccent: Color
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        let cursor = isComplete ? Text("") : Text(" ●").foregroundColor(phaseAccent)
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            return Text(attr) + cursor
+        }
+        return Text(raw) + cursor
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(stableBlocks.enumerated()), id: \.offset) { _, block in
+                DSMarkdownText(block).equatable()
+            }
+            if !liveTail.isEmpty {
+                inlineMarkdownText(liveTail)
+                    .font(DSTypographySettings.shared.chatBodyFont)
+                    .lineSpacing(DSTypographySettings.shared.lineSpacing)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(DSTheme.surfaceSecondary.opacity(isComplete ? 0.88 : 0.95))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: isComplete
+                            ? [Color.primary.opacity(0.06), Color.primary.opacity(0.02)]
+                            : [phaseAccent.opacity(0.32), phaseAccent.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: isComplete ? 0.6 : 0.85
+                )
+        )
+        .shadow(color: Color.black.opacity(isComplete ? 0.02 : 0.04), radius: isComplete ? 3 : 6, x: 0, y: 2)
+        #if canImport(UIKit)
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = rawText
+                DSHaptics.impact(.light)
+            } label: {
+                Label("复制本段内容", systemImage: "doc.on.doc")
+            }
+            if fullTurnText != rawText && !fullTurnText.isEmpty {
+                Button {
+                    UIPasteboard.general.string = fullTurnText
+                    DSHaptics.impact(.light)
+                } label: {
+                    Label("复制整轮已生成内容", systemImage: "doc.on.doc.fill")
+                }
+            }
+        }
+        #endif
+    }
+}
+
 public struct StreamingTurnRow: View {
     let botName: String
     @ObservedObject var liveStream: StreamingTurnState
     let collapseThinkingByDefault: Bool
+    let activeTurnActivities: [DSHToolActivity]
+    let onViewToolFull: ((DSHToolActivity) -> Void)?
+    let onOpenFile: ((String) -> Void)?
     let onStreamGrowth: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expandReasoning: Bool
-    @State private var userToggledReasoning = false
     @State private var liveElapsedSeconds: Int = 0
     @State private var copiedDraft = false
     @State private var pulseActive = false
@@ -599,13 +816,18 @@ public struct StreamingTurnRow: View {
         botName: String,
         liveStream: StreamingTurnState,
         collapseThinkingByDefault: Bool,
+        activeTurnActivities: [DSHToolActivity] = [],
+        onViewToolFull: ((DSHToolActivity) -> Void)? = nil,
+        onOpenFile: ((String) -> Void)? = nil,
         onStreamGrowth: @escaping () -> Void
     ) {
         self.botName = botName
         self.liveStream = liveStream
         self.collapseThinkingByDefault = collapseThinkingByDefault
+        self.activeTurnActivities = activeTurnActivities
+        self.onViewToolFull = onViewToolFull
+        self.onOpenFile = onOpenFile
         self.onStreamGrowth = onStreamGrowth
-        _expandReasoning = State(initialValue: !collapseThinkingByDefault)
     }
 
     private var phaseAccent: Color {
@@ -652,24 +874,12 @@ public struct StreamingTurnRow: View {
         return parts.joined(separator: " · ")
     }
 
-    private var liveReasoningTailPreview: String {
-        let trimmed = liveStream.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let suffix = trimmed.count > 140 ? "…" + String(trimmed.suffix(140)) : trimmed
-        return suffix.replacingOccurrences(of: "\n", with: " ")
-    }
-
-    private func inlineMarkdownText(_ raw: String) -> Text {
-        let cursor = Text(" ●").foregroundColor(phaseAccent)
-        if let attr = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            return Text(attr) + cursor
+    private func activitiesForGroup(_ callIds: [String]) -> [DSHToolActivity] {
+        var byCallId: [String: DSHToolActivity] = [:]
+        for act in activeTurnActivities {
+            byCallId[act.callId] = act
         }
-        return Text(raw) + cursor
+        return callIds.compactMap { byCallId[$0] }
     }
 
     public var body: some View {
@@ -756,30 +966,46 @@ public struct StreamingTurnRow: View {
                 #endif
             }
 
-            if let toolSummary = liveStream.liveToolSummary, !toolSummary.isEmpty {
-                HStack(spacing: 7) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(phaseAccent)
-                        .frame(width: 2.5, height: 18)
-                    Image(systemName: liveStream.phase.icon)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(phaseAccent)
-                    Text(toolSummary)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
+            // Chronological interleaved timeline: thinking -> speech -> toolGroup -> thinking -> speech ...
+            if !liveStream.segments.isEmpty {
+                ForEach(liveStream.segments) { segment in
+                    switch segment.kind {
+                    case .thinking(let text, let isComplete, let durationSeconds):
+                        StreamingThinkingSegmentCard(
+                            text: text,
+                            isComplete: isComplete,
+                            durationSeconds: durationSeconds,
+                            collapseByDefault: collapseThinkingByDefault
+                        )
+                    case .text(let rawText, let blocks, let tail, let isComplete):
+                        if !blocks.isEmpty || !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            StreamingTextSegmentCard(
+                                rawText: rawText,
+                                fullTurnText: liveStream.content,
+                                stableBlocks: blocks,
+                                liveTail: tail,
+                                isComplete: isComplete,
+                                phaseAccent: phaseAccent
+                            )
+                        }
+                    case .toolGroup(let callIds):
+                        let items = activitiesForGroup(callIds)
+                        if items.count == 1, let single = items.first {
+                            DSHToolActivityCard(
+                                activity: single,
+                                onViewFull: { onViewToolFull?(single) },
+                                onOpenFile: onOpenFile
+                            )
+                        } else if items.count > 1 {
+                            DSHToolBurstCard(
+                                activities: items,
+                                onViewFull: { act in onViewToolFull?(act) },
+                                onOpenFile: onOpenFile
+                            )
+                        }
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(phaseAccent.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(phaseAccent.opacity(0.20), lineWidth: 0.65)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            } else if liveStream.content.isEmpty && liveStream.reasoning.isEmpty {
+            } else if liveStream.liveToolSummary == nil {
                 HStack(spacing: 10) {
                     HStack(spacing: 3.5) {
                         ForEach(0..<3, id: \.self) { idx in
@@ -808,104 +1034,32 @@ public struct StreamingTurnRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             }
 
-            if !liveStream.reasoning.isEmpty {
-                let isStillThinking = liveStream.content.isEmpty
-                HStack(alignment: .top, spacing: 8) {
+            // Live tool draft / approval indicator appears at the chronological bottom where the next tool will run,
+            // suppressed when an in-place running tool card is already visible in `segments`.
+            let hasVisibleRunningToolCard = activeTurnActivities.contains(where: { $0.phase == "started" })
+            if let toolSummary = liveStream.liveToolSummary, !toolSummary.isEmpty, !hasVisibleRunningToolCard {
+                HStack(spacing: 7) {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(Color.indigo.opacity(isStillThinking ? 0.75 : 0.35))
-                        .frame(width: 2.5)
-                        .padding(.vertical, 2)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        DisclosureGroup(
-                            isExpanded: Binding(
-                                get: { expandReasoning },
-                                set: { next in
-                                    userToggledReasoning = true
-                                    expandReasoning = next
-                                }
-                            )
-                        ) {
-                            Text(liveStream.reasoning)
-                                .font(DSTypographySettings.shared.metaCaptionFont)
-                                .lineSpacing(3.5)
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 5)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "brain")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.indigo)
-                                Text(isStillThinking ? "深度思考中…" : "已完成思考")
-                                    .font(DSTypographySettings.shared.toolCardFont)
-                                    .foregroundStyle(.primary.opacity(0.88))
-                                Text("\(liveStream.reasoning.count) 字")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.indigo)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.indigo.opacity(0.10))
-                                    .clipShape(Capsule())
-                            }
-                        }
-
-                        if !expandReasoning && isStillThinking && !liveReasoningTailPreview.isEmpty {
-                            Button {
-                                userToggledReasoning = true
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    expandReasoning = true
-                                }
-                            } label: {
-                                Text(liveReasoningTailPreview + " ●")
-                                    .font(DSTypographySettings.shared.metaCaptionFont)
-                                    .foregroundStyle(.secondary.opacity(0.85))
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                        .fill(phaseAccent)
+                        .frame(width: 2.5, height: 18)
+                    Image(systemName: liveStream.phase.icon)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(phaseAccent)
+                    Text(toolSummary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
-                .background(DSTheme.surfaceSecondary.opacity(0.78))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(phaseAccent.opacity(0.08))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.indigo.opacity(isStillThinking ? 0.20 : 0.08), lineWidth: 0.65)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(phaseAccent.opacity(0.20), lineWidth: 0.65)
                 )
-            }
-
-            if !liveStream.content.isEmpty {
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach(Array(liveStream.stableBlocks.enumerated()), id: \.offset) { _, block in
-                        DSMarkdownText(block).equatable()
-                    }
-                    if !liveStream.liveTail.isEmpty {
-                        inlineMarkdownText(liveStream.liveTail)
-                            .font(DSTypographySettings.shared.chatBodyFont)
-                            .lineSpacing(DSTypographySettings.shared.lineSpacing)
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(DSTheme.surfaceSecondary.opacity(0.94))
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [phaseAccent.opacity(0.32), phaseAccent.opacity(0.08)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.85
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.04), radius: 6, x: 0, y: 2)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
         }
         .onAppear {
@@ -924,17 +1078,13 @@ public struct StreamingTurnRow: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
-        .onChange(of: liveStream.content.isEmpty) { isEmpty in
-            if !isEmpty && !userToggledReasoning && expandReasoning {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    expandReasoning = false
-                }
-            }
-        }
         .onChange(of: liveStream.content.count) { _ in
             onStreamGrowth()
         }
         .onChange(of: liveStream.reasoning.count) { _ in
+            onStreamGrowth()
+        }
+        .onChange(of: liveStream.segments.count) { _ in
             onStreamGrowth()
         }
         .onChange(of: liveStream.liveToolSummary) { _ in

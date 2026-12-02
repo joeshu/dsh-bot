@@ -246,7 +246,7 @@ export class SQLiteSessionPersistence extends SessionPersistence {
   openDatabase({ runMigrations = false } = {}) {
     if (this._db) return this._db
     const db = new DatabaseSync(databasePath)
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;')
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 200; PRAGMA journal_size_limit = 2097152;')
     this._db = db
     if (runMigrations) {
       db.exec(`

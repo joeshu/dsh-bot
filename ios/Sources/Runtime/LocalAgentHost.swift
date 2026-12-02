@@ -144,7 +144,7 @@ public final class LocalAgentHost: ObservableObject {
             self.turnId = turnId
             self.effectiveApiBaseURL = effectiveApiBaseURL
             self.streamState = StreamingTurnState()
-            self.streamState.begin(sessionId: sessionId, steerNote: steerNote)
+            self.streamState.begin(sessionId: sessionId, turnId: turnId, steerNote: steerNote)
         }
     }
 
@@ -887,20 +887,109 @@ public final class LocalAgentHost: ObservableObject {
     }
 
     public func listLLMProviders() async -> [LLMProviderRecord] {
-        guard let res = try? await channel?.request("providers.list", params: [:], timeoutSeconds: 8),
-              let rows = res["providers"] as? [[String: Any]] else { return [] }
-        return rows.compactMap { r in
-            guard let id = r["id"] as? String, let name = r["name"] as? String else { return nil }
-            return LLMProviderRecord(
-                id: id,
-                name: name,
-                protocolKind: r["protocol"] as? String ?? "openai",
-                baseUrl: r["baseUrl"] as? String ?? "",
-                keychainAccount: r["keychainAccount"] as? String ?? "provider.api_key.\(id)",
-                models: r["models"] as? [String] ?? [],
-                isDefault: r["isDefault"] as? Bool ?? false
+        var result: [LLMProviderRecord] = []
+        if let res = try? await channel?.request("providers.list", params: [:], timeoutSeconds: 8),
+           let rows = res["providers"] as? [[String: Any]] {
+            result = rows.compactMap { r in
+                guard let id = r["id"] as? String, let name = r["name"] as? String else { return nil }
+                return LLMProviderRecord(
+                    id: id,
+                    name: name,
+                    protocolKind: r["protocol"] as? String ?? "openai",
+                    baseUrl: r["baseUrl"] as? String ?? "",
+                    keychainAccount: r["keychainAccount"] as? String ?? "provider.api_key.\(id)",
+                    models: r["models"] as? [String] ?? [],
+                    isDefault: r["isDefault"] as? Bool ?? false
+                )
+            }
+        }
+
+        // Auto-reconcile any endpoint previously saved via legacy ModelServiceSettingsView / ProviderProfileStore
+        // or the active host.apiBaseURL so users NEVER have to configure two separate menus.
+        func normalizedBase(_ raw: String) -> String {
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .lowercased()
+        }
+        var knownBases = Set(result.map { normalizedBase($0.baseUrl) })
+
+        let legacyProfiles = ProviderProfileStore.shared.profiles
+        for profile in legacyProfiles {
+            let trimmedBase = profile.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = normalizedBase(trimmedBase)
+            guard !norm.isEmpty, !knownBases.contains(norm) else { continue }
+            let isOfficial = norm.contains("deepseek.com")
+            if isOfficial && result.contains(where: { $0.id == "deepseek" }) {
+                continue
+            }
+            var cached = Self.loadCachedModels(for: trimmedBase)
+            if !profile.defaultModel.isEmpty && !cached.contains(profile.defaultModel) {
+                cached.insert(profile.defaultModel, at: 0)
+            }
+            if cached.isEmpty {
+                cached = isOfficial ? [ModelProvider.defaultModel, ModelProvider.thinkingModel] : [ModelProvider.defaultModel]
+            }
+            let pid = profile.id.isEmpty ? "legacy-\(abs(norm.hashValue))" : profile.id
+            let proto = isOfficial ? "deepseek" : (norm.contains("anthropic") ? "anthropic" : "openai")
+            let isDef = normalizedBase(apiBaseURL) == norm
+            let rec = LLMProviderRecord(
+                id: pid,
+                name: profile.name.isEmpty ? (URL(string: trimmedBase)?.host ?? "自定义厂商") : profile.name,
+                protocolKind: proto,
+                baseUrl: trimmedBase,
+                keychainAccount: "provider.api_key.\(pid)",
+                models: cached,
+                isDefault: isDef && !result.contains(where: \.isDefault)
+            )
+            result.append(rec)
+            knownBases.insert(norm)
+            _ = try? await channel?.request(
+                "providers.upsert",
+                params: [
+                    "id": rec.id,
+                    "name": rec.name,
+                    "protocol": rec.protocolKind,
+                    "baseUrl": rec.baseUrl,
+                    "models": rec.models,
+                    "isDefault": rec.isDefault
+                ],
+                timeoutSeconds: 6
             )
         }
+
+        // Also reconcile active host.apiBaseURL if it isn't in the list yet.
+        let activeBase = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeNorm = normalizedBase(activeBase)
+        if !activeNorm.isEmpty, !knownBases.contains(activeNorm),
+           !(activeNorm.contains("deepseek.com") && result.contains(where: { $0.id == "deepseek" })) {
+            let hostName = URL(string: activeBase)?.host ?? "当前自定义服务"
+            let pid = "custom-\(hostName.replacingOccurrences(of: ".", with: "-"))"
+            let activeModels = models.isEmpty ? [bots.first(where: \.isMain)?.model ?? ModelProvider.defaultModel] : models
+            let rec = LLMProviderRecord(
+                id: pid,
+                name: hostName,
+                protocolKind: activeNorm.contains("anthropic") ? "anthropic" : "openai",
+                baseUrl: activeBase,
+                keychainAccount: "provider.api_key.\(pid)",
+                models: activeModels,
+                isDefault: true
+            )
+            result.append(rec)
+            _ = try? await channel?.request(
+                "providers.upsert",
+                params: [
+                    "id": rec.id,
+                    "name": rec.name,
+                    "protocol": rec.protocolKind,
+                    "baseUrl": rec.baseUrl,
+                    "models": rec.models,
+                    "isDefault": true
+                ],
+                timeoutSeconds: 6
+            )
+        }
+
+        return result
     }
 
     public struct SessionBoundModelRoute: Sendable, Equatable {
@@ -920,22 +1009,62 @@ public final class LocalAgentHost: ObservableObject {
         models: [String],
         isDefault: Bool = false
     ) async {
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModels = models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         _ = try? await channel?.request(
             "providers.upsert",
             params: [
                 "id": id,
                 "name": name,
                 "protocol": protocolKind,
-                "baseUrl": baseUrl,
-                "models": models,
+                "baseUrl": trimmedBase,
+                "models": cleanModels,
                 "isDefault": isDefault
             ],
             timeoutSeconds: 8
         )
+        // Single Source of Truth: keep endpoint cache, ProviderProfileStore, active apiBaseURL,
+        // and DSH model catalog in lockstep so configuring once works everywhere immediately.
+        if !trimmedBase.isEmpty && !cleanModels.isEmpty {
+            Self.saveCachedModels(cleanModels, for: trimmedBase)
+        }
+        if !trimmedBase.isEmpty {
+            let existingProfile = ProviderProfileStore.shared.profiles.first {
+                $0.id == id || $0.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedBase.lowercased()
+            }
+            let profile = ProviderProfile(
+                id: existingProfile?.id ?? id,
+                name: name,
+                apiBaseURL: trimmedBase,
+                defaultModel: cleanModels.first ?? existingProfile?.defaultModel ?? "",
+                protocolKind: protocolKind == "anthropic" ? "anthropic" : "openai-compat",
+                supportsTools: true
+            )
+            ProviderProfileStore.shared.upsert(profile)
+        }
+        if isDefault && !trimmedBase.isEmpty {
+            if apiBaseURL != trimmedBase {
+                apiBaseURL = trimmedBase
+            }
+            if !cleanModels.isEmpty {
+                self.models = cleanModels
+                let mainModel = bots.first(where: \.isMain)?.model ?? ""
+                if mainModel.isEmpty || !cleanModels.contains(mainModel) {
+                    applyModelToAllBots(cleanModels[0])
+                }
+            }
+            await syncProviderModelCatalogToDSH()
+        } else if !trimmedBase.isEmpty && apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedBase.lowercased() {
+            if !cleanModels.isEmpty {
+                self.models = cleanModels
+            }
+            await syncProviderModelCatalogToDSH()
+        }
     }
 
     public func deleteLLMProvider(id: String) async {
         _ = try? await channel?.request("providers.delete", params: ["id": id], timeoutSeconds: 8)
+        ProviderProfileStore.shared.delete(id: id)
         for (sid, route) in sessionBoundRoutes where route.providerId == id {
             sessionBoundRoutes.removeValue(forKey: sid)
         }
@@ -949,6 +1078,9 @@ public final class LocalAgentHost: ObservableObject {
         _ = try keychain.setSecret(account: provider.keychainAccount, value: trimmed)
         if let mp = try? ModelProvider(provider.baseUrl) {
             try keychain.saveModelKey(trimmed, provider: mp)
+        }
+        Task { @MainActor [weak self] in
+            await self?.syncProviderModelCatalogToDSH()
         }
     }
 
@@ -5217,9 +5349,9 @@ public final class LocalAgentHost: ObservableObject {
         ctx.flushScheduled = false
         var grew = false
         if !ctx.pendingReasoningBuffer.isEmpty {
-            ctx.streamState.reasoning += ctx.pendingReasoningBuffer
+            ctx.streamState.appendReasoning(ctx.pendingReasoningBuffer)
             ctx.pendingReasoningBuffer = ""
-            if ctx.streamState.content.isEmpty && !ctx.sentCancellation {
+            if !ctx.sentCancellation {
                 ctx.streamState.phase = .thinking
             }
             ctx.streamState.liveToolSummary = nil
@@ -5515,6 +5647,10 @@ public final class LocalAgentHost: ObservableObject {
                 case "chat.tool_draft":
                     guard !ctx.sentCancellation else { continue }
                     ctx.lastActivityAt = Date()
+                    if !ctx.pendingReasoningBuffer.isEmpty || !ctx.pendingContentBuffer.isEmpty {
+                        self.flushPendingStreamBuffers(for: sessionId)
+                    }
+                    ctx.streamState.sealLastSegmentIfNeeded()
                     let draftName = params["toolName"] as? String ?? "工具"
                     let argChars = params["argChars"] as? Int ?? 0
                     let preview = (params["preview"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5696,6 +5832,11 @@ public final class LocalAgentHost: ObservableObject {
         let redactedArgs = (params["arguments"] as? String).map { SecretRedactor.redactCommonTokens($0) }
         let redactedResult = (params["result"] as? String).map { SecretRedactor.redactCommonTokens($0) }
         if phase == "started" {
+            // Flush any buffered speech/thinking first so it seals BEFORE this tool group in chronological order.
+            if !ctx.pendingReasoningBuffer.isEmpty || !ctx.pendingContentBuffer.isEmpty {
+                flushPendingStreamBuffers(for: sessionId)
+            }
+            ctx.streamState.recordToolCall(callId: callId)
             ctx.streamState.phase = .toolRunning(toolName)
             if let action = DSHToolActivity.extractActionSummary(
                 toolName: toolName,
@@ -5706,6 +5847,8 @@ public final class LocalAgentHost: ObservableObject {
             } else {
                 ctx.streamState.liveToolSummary = nil
             }
+        } else {
+            ctx.streamState.recordToolCall(callId: callId)
         }
         if let index = dshToolActivities.firstIndex(where: {
             $0.sessionId == sessionId && $0.callId == callId
@@ -5714,7 +5857,9 @@ public final class LocalAgentHost: ObservableObject {
             if let arguments = redactedArgs { dshToolActivities[index].arguments = arguments }
             if let result = redactedResult { dshToolActivities[index].result = result }
             if let fileSummary = params["fileSummary"] as? String { dshToolActivities[index].fileSummary = fileSummary }
-            if let timestamp = params["timestamp"] { dshToolActivities[index].timestamp = Self.sessionDate(timestamp) }
+            if phase == "started", let timestamp = params["timestamp"] {
+                dshToolActivities[index].timestamp = Self.sessionDate(timestamp)
+            }
             if let sequence = params["sequence"] as? Int { dshToolActivities[index].sequence = sequence }
             if let callSequence = params["callSequence"] as? Int { dshToolActivities[index].callSequence = callSequence }
             if let durationMs = params["durationMs"] as? Int { dshToolActivities[index].durationMs = durationMs }

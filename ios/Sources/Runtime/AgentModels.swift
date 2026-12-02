@@ -671,14 +671,34 @@ public enum StreamTurnPhase: Equatable, Sendable {
 }
 
 /// Isolated high-frequency observable for the active streaming turn so 60fps token
+/// One chronological item inside an active streaming turn, preserving exact
+/// interleaved order: thinking -> speech -> tool group -> thinking -> speech -> ...
+public enum StreamingSegmentKind: Equatable {
+    case thinking(text: String, isComplete: Bool, durationSeconds: Int?)
+    case text(text: String, stableBlocks: [String], liveTail: String, isComplete: Bool)
+    case toolGroup(callIds: [String])
+}
+
+public struct StreamingSegment: Identifiable, Equatable {
+    public let id: String
+    public var kind: StreamingSegmentKind
+
+    public init(id: String, kind: StreamingSegmentKind) {
+        self.id = id
+        self.kind = kind
+    }
+}
+
 /// flushes only re-render `StreamingTurnRow` and never invalidate the entire chat history.
 @MainActor
 public final class StreamingTurnState: ObservableObject {
     @Published public var sessionId: String?
+    @Published public var turnId: String?
     @Published public var content: String = ""
     @Published public var stableBlocks: [String] = []
     @Published public var liveTail: String = ""
     @Published public var reasoning: String = ""
+    @Published public var segments: [StreamingSegment] = []
     @Published public var phase: StreamTurnPhase = .connecting
     @Published public var firstTokenMs: Int?
     @Published public var charsPerSecond: Int = 0
@@ -693,14 +713,25 @@ public final class StreamingTurnState: ObservableObject {
     private var currentBlockLines: [String] = []
     private var pendingLineBuffer = ""
 
+    // Incremental parser state for the active `.text` segment
+    private var segFenceChar: Character? = nil
+    private var segFenceLength: Int = 0
+    private var segTailBuffer = ""
+    private var segCurrentBlockLines: [String] = []
+    private var segPendingLineBuffer = ""
+    private var activeThinkingStartedAt: Date? = nil
+    private var nextSegmentCounter: Int = 0
+
     public init() {}
 
-    public func begin(sessionId: String, steerNote: String? = nil) {
+    public func begin(sessionId: String, turnId: String? = nil, steerNote: String? = nil) {
         self.sessionId = sessionId
+        self.turnId = turnId
         self.content = ""
         self.stableBlocks = []
         self.liveTail = ""
         self.reasoning = ""
+        self.segments = []
         self.phase = .connecting
         self.firstTokenMs = nil
         self.charsPerSecond = 0
@@ -713,6 +744,81 @@ public final class StreamingTurnState: ObservableObject {
         self.tailBuffer = ""
         self.currentBlockLines = []
         self.pendingLineBuffer = ""
+        self.resetSegmentTextParser()
+        self.activeThinkingStartedAt = nil
+        self.nextSegmentCounter = 0
+    }
+
+    private func resetSegmentTextParser() {
+        segFenceChar = nil
+        segFenceLength = 0
+        segTailBuffer = ""
+        segCurrentBlockLines = []
+        segPendingLineBuffer = ""
+    }
+
+    private func makeSegmentId(_ prefix: String) -> String {
+        nextSegmentCounter += 1
+        return "\(prefix)_\(nextSegmentCounter)"
+    }
+
+    public func sealLastSegmentIfNeeded() {
+        guard let lastIndex = segments.indices.last else { return }
+        switch segments[lastIndex].kind {
+        case .thinking(let text, let isComplete, _):
+            if !isComplete {
+                let dur: Int? = activeThinkingStartedAt.map { max(1, Int(Date().timeIntervalSince($0).rounded())) }
+                activeThinkingStartedAt = nil
+                segments[lastIndex].kind = .thinking(text: text, isComplete: true, durationSeconds: dur)
+            }
+        case .text(let text, var blocks, let tail, let isComplete):
+            if !isComplete {
+                let remaining = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remaining.isEmpty {
+                    blocks.append(remaining)
+                }
+                segments[lastIndex].kind = .text(text: text, stableBlocks: blocks, liveTail: "", isComplete: true)
+                resetSegmentTextParser()
+            }
+        case .toolGroup:
+            break
+        }
+    }
+
+    /// Appends reasoning delta in exact chronological order.
+    public func appendReasoning(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        reasoning += delta
+        if let lastIndex = segments.indices.last,
+           case .thinking(let existing, false, _) = segments[lastIndex].kind {
+            segments[lastIndex].kind = .thinking(text: existing + delta, isComplete: false, durationSeconds: nil)
+        } else {
+            sealLastSegmentIfNeeded()
+            activeThinkingStartedAt = Date()
+            segments.append(StreamingSegment(
+                id: makeSegmentId("think"),
+                kind: .thinking(text: delta, isComplete: false, durationSeconds: nil)
+            ))
+        }
+    }
+
+    /// Records a tool call at its exact chronological position in the turn timeline,
+    /// sealing any preceding thinking or speech segment first.
+    public func recordToolCall(callId: String) {
+        guard !callId.isEmpty else { return }
+        if let lastIndex = segments.indices.last,
+           case .toolGroup(var ids) = segments[lastIndex].kind {
+            if !ids.contains(callId) {
+                ids.append(callId)
+                segments[lastIndex].kind = .toolGroup(callIds: ids)
+            }
+        } else {
+            sealLastSegmentIfNeeded()
+            segments.append(StreamingSegment(
+                id: makeSegmentId("tools"),
+                kind: .toolGroup(callIds: [callId])
+            ))
+        }
     }
 
     private static func parseFenceMarker(_ trimmed: String) -> (Character, Int, Bool)? {
@@ -736,12 +842,16 @@ public final class StreamingTurnState: ObservableObject {
         return false
     }
 
-    /// Incrementally appends streaming content in O(delta) time, sealing completed paragraphs,
-    /// headings, horizontal rules, and long non-table/non-fence blocks into `stableBlocks`
-    /// so rich Markdown renders progressively while streaming.
-    public func appendContent(_ delta: String) {
-        guard !delta.isEmpty else { return }
-        content += delta
+    private static func appendMarkdownDelta(
+        _ delta: String,
+        stableBlocks: inout [String],
+        liveTail: inout String,
+        fenceChar: inout Character?,
+        fenceLength: inout Int,
+        tailBuffer: inout String,
+        currentBlockLines: inout [String],
+        pendingLineBuffer: inout String
+    ) {
         pendingLineBuffer += delta
 
         guard delta.contains("\n") else {
@@ -816,12 +926,74 @@ public final class StreamingTurnState: ObservableObject {
         }
     }
 
+    /// Incrementally appends streaming content in O(delta) time, sealing completed paragraphs,
+    /// headings, horizontal rules, and long non-table/non-fence blocks into `stableBlocks`
+    /// and updating the active chronological `.text` segment.
+    public func appendContent(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        content += delta
+        Self.appendMarkdownDelta(
+            delta,
+            stableBlocks: &stableBlocks,
+            liveTail: &liveTail,
+            fenceChar: &fenceChar,
+            fenceLength: &fenceLength,
+            tailBuffer: &tailBuffer,
+            currentBlockLines: &currentBlockLines,
+            pendingLineBuffer: &pendingLineBuffer
+        )
+
+        if let lastIndex = segments.indices.last,
+           case .text(let existing, var segBlocks, var segTail, false) = segments[lastIndex].kind {
+            Self.appendMarkdownDelta(
+                delta,
+                stableBlocks: &segBlocks,
+                liveTail: &segTail,
+                fenceChar: &segFenceChar,
+                fenceLength: &segFenceLength,
+                tailBuffer: &segTailBuffer,
+                currentBlockLines: &segCurrentBlockLines,
+                pendingLineBuffer: &segPendingLineBuffer
+            )
+            segments[lastIndex].kind = .text(
+                text: existing + delta,
+                stableBlocks: segBlocks,
+                liveTail: segTail,
+                isComplete: false
+            )
+        } else {
+            // Trim phantom leading newlines injected between steps so a fresh speech bubble starts cleanly.
+            let trimmedLeading = String(delta.drop(while: { $0 == "\n" || $0 == "\r" }))
+            guard !trimmedLeading.isEmpty else { return }
+            sealLastSegmentIfNeeded()
+            resetSegmentTextParser()
+            var segBlocks: [String] = []
+            var segTail = ""
+            Self.appendMarkdownDelta(
+                trimmedLeading,
+                stableBlocks: &segBlocks,
+                liveTail: &segTail,
+                fenceChar: &segFenceChar,
+                fenceLength: &segFenceLength,
+                tailBuffer: &segTailBuffer,
+                currentBlockLines: &segCurrentBlockLines,
+                pendingLineBuffer: &segPendingLineBuffer
+            )
+            segments.append(StreamingSegment(
+                id: makeSegmentId("text"),
+                kind: .text(text: trimmedLeading, stableBlocks: segBlocks, liveTail: segTail, isComplete: false)
+            ))
+        }
+    }
+
     public func reset() {
         sessionId = nil
+        turnId = nil
         content = ""
         stableBlocks = []
         liveTail = ""
         reasoning = ""
+        segments = []
         phase = .connecting
         firstTokenMs = nil
         charsPerSecond = 0
@@ -834,6 +1006,9 @@ public final class StreamingTurnState: ObservableObject {
         tailBuffer = ""
         currentBlockLines = []
         pendingLineBuffer = ""
+        resetSegmentTextParser()
+        activeThinkingStartedAt = nil
+        nextSegmentCounter = 0
     }
 }
 

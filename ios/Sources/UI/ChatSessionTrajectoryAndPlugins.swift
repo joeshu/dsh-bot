@@ -1391,7 +1391,10 @@ struct MessageWorkspaceFileCards: View {
             guard !raw.isEmpty, !raw.contains(".."), seen.insert(raw).inserted else { continue }
             let url = workspace.appendingPathComponent(raw).standardizedFileURL
             let filesRoot = workspace.appendingPathComponent("files", isDirectory: true).standardizedFileURL.path
-            guard url.path.hasPrefix(filesRoot),
+            guard url.path.hasPrefix(filesRoot) else { continue }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                  !isDir.boolValue,
                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let size = attrs[.size] as? NSNumber else { continue }
             out.append(ResolvedFile(

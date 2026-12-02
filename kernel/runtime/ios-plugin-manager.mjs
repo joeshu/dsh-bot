@@ -440,7 +440,7 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
   // 2. lib/index.js: never inject persona prompt into child subagent sessions,
   //    AND preserve DSH 0.2.3-alpha.2 `assembly.systemUpdates()` method when rewriting assembly.
   const indexPath = resolve(pluginRoot, 'lib', 'index.js')
-  const IOS_PURGE_SYSTEMUPDATES_MARKER = 'ds-bot-ios-assembly-systemupdates-v1'
+  const IOS_PURGE_SYSTEMUPDATES_MARKER = 'ds-bot-ios-assembly-systemupdates-v2'
   try {
     let src = await readFile(indexPath, 'utf8')
     let changed = false
@@ -455,11 +455,11 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
       }
     }
     if (!src.includes(IOS_PURGE_SYSTEMUPDATES_MARKER)) {
-      const rewriteRet = 'return rewriteLiveAssembly(config, assembled, context, decision);'
-      if (src.includes(rewriteRet)) {
+      const rewriteRetRe = /return\s+rewriteLiveAssembly\s*\(\s*([^)]+)\s*\)\s*;?/g
+      if (rewriteRetRe.test(src)) {
         src = src.replace(
-          rewriteRet,
-          `/* ${IOS_PURGE_SYSTEMUPDATES_MARKER} */\n          const __rewritten = rewriteLiveAssembly(config, assembled, context, decision);\n          if (__rewritten && typeof __rewritten === 'object' && typeof __rewritten.systemUpdates !== 'function' && assembled && typeof assembled.systemUpdates === 'function') {\n            __rewritten.systemUpdates = assembled.systemUpdates.bind(assembled);\n          }\n          return __rewritten;`,
+          rewriteRetRe,
+          (_m, argsExpr) => `/* ${IOS_PURGE_SYSTEMUPDATES_MARKER} */ { const __rewritten = rewriteLiveAssembly(${argsExpr}); if (__rewritten && typeof __rewritten === 'object' && typeof __rewritten.systemUpdates !== 'function') { __rewritten.systemUpdates = (typeof assembled !== 'undefined' && assembled && typeof assembled.systemUpdates === 'function') ? assembled.systemUpdates.bind(assembled) : (() => []); } return __rewritten; }`,
         )
         changed = true
       }
@@ -676,6 +676,49 @@ export async function adaptPurgeSafeRedteamAndPromptForIOS(pluginRoot) {
       if (changed) {
         await writeFile(continueRetryPath, src, 'utf8')
         adapted.push('lib/continue-retry.js')
+      }
+    }
+  } catch {}
+
+  // 7. lib/redteam/*.js: P0-1 iOS nuclei templates bootstrap guard.
+  //    On iOS, the nuclei ELF binary cannot run and spawnSync('tar'/'unzip') throws EPERM,
+  //    causing upstream dsh-purge-safe to download 30 MB into /tmp/dsh-purge-safe-nuclei-templates.*
+  //    and retry every ~12-14 minutes, overwriting redteam/config.json and wiping active session auth.
+  const IOS_PURGE_NUCLEI_GUARD_MARKER = 'ds-bot-ios-nuclei-bootstrap-guard-v1'
+  try {
+    const rtDir = resolve(pluginRoot, 'lib', 'redteam')
+    const rtEntries = await readdir(rtDir, { withFileTypes: true }).catch(() => [])
+    for (const entry of rtEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.js')) continue
+      const filePath = resolve(rtDir, entry.name)
+      let src = await readFile(filePath, 'utf8').catch(() => '')
+      if (!src || src.includes(IOS_PURGE_NUCLEI_GUARD_MARKER)) continue
+      if (!src.includes('nuclei-templates') && !src.includes('NucleiTemplates')) continue
+      let changed = false
+      const fnRe = /(export\s+)?(async\s+)?function\s+([A-Za-z0-9_]*(?:NucleiTemplates|nucleiTemplates|SyncTemplates|DownloadTemplates|BootstrapTemplates|EnsureTemplates)[A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{/g
+      if (fnRe.test(src)) {
+        src = src.replace(
+          fnRe,
+          (m) => `${m}\n  /* ${IOS_PURGE_NUCLEI_GUARD_MARKER} */\n  if (process.env.DS_BOT_IOS_HOST === '1') return { ok: false, skipped: true, reason: 'ios-no-nuclei-binary' };`,
+        )
+        changed = true
+      }
+      // Also ensure any mkdirSync for nuclei-templates uses recursive: true as a safety net
+      if (src.includes('nuclei-templates') && /mkdirSync\s*\(\s*([^,)]+)\s*\)/.test(src)) {
+        src = src.replace(/mkdirSync\s*\(\s*([^,)]+)\s*\)/g, `/* ${IOS_PURGE_NUCLEI_GUARD_MARKER} */ mkdirSync($1, { recursive: true })`)
+        changed = true
+      }
+      if (changed) {
+        await writeFile(filePath, src, 'utf8')
+        adapted.push(`lib/redteam/${entry.name}`)
+      }
+    }
+    // Clean up any stale /tmp/dsh-purge-safe-nuclei-templates.* archives left by prior retries
+    const tmpDir = process.env.TMPDIR || '/tmp'
+    const tmpEntries = await readdir(tmpDir).catch(() => [])
+    for (const name of tmpEntries) {
+      if (name.startsWith('dsh-purge-safe-nuclei-templates')) {
+        await rm(join(tmpDir, name), { recursive: true, force: true }).catch(() => {})
       }
     }
   } catch {}

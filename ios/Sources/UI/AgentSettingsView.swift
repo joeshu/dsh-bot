@@ -102,7 +102,14 @@ public struct SettingsAndExploreTabView: View {
                     NavigationLink {
                         ProviderSettingsView(host: host)
                     } label: {
-                        Label("多厂商与模型管理（Keychain 隔离）", systemImage: "cpu.fill")
+                        settingsRow(
+                            icon: "cpu.fill",
+                            color: keyConfigured ? DSTheme.success : DSTheme.warning,
+                            title: "模型服务、厂商与凭据",
+                            subtitle: host.usesOfficialModels ? "DeepSeek 官方 · 支持多厂商一键切换" : host.apiBaseURL,
+                            badge: keyConfigured ? "已就绪" : "待配置",
+                            badgeColor: keyConfigured ? DSTheme.success : DSTheme.warning
+                        )
                     }
                     NavigationLink {
                         UsageDashboardView(host: host)
@@ -113,18 +120,6 @@ public struct SettingsAndExploreTabView: View {
                         SessionOrganizerView(host: host)
                     } label: {
                         Label("会话文件夹、标签与导出", systemImage: "folder.badge.gearshape")
-                    }
-                    NavigationLink {
-                        ModelServiceSettingsView(host: host)
-                    } label: {
-                        settingsRow(
-                            icon: "key.fill",
-                            color: keyConfigured ? DSTheme.success : DSTheme.warning,
-                            title: "模型服务与 Keychain 凭据",
-                            subtitle: host.usesOfficialModels ? "DeepSeek 官方 · Anthropic 兼容通道" : host.apiBaseURL,
-                            badge: keyConfigured ? "已配置" : "未配置",
-                            badgeColor: keyConfigured ? DSTheme.success : DSTheme.warning
-                        )
                     }
 
                     NavigationLink {
@@ -281,6 +276,7 @@ public struct SettingsAndExploreTabView: View {
             .navigationTitle("设置")
             .onAppear {
                 memoryGovernor.refreshSnapshot()
+                Task { keyConfigured = await host.hasSavedAPIKey() }
             }
             .task {
                 keyConfigured = await host.hasSavedAPIKey()

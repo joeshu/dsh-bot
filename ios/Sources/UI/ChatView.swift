@@ -34,8 +34,8 @@ private enum ChatTranscriptRow: Identifiable {
     var sequence: Int? {
         switch self {
         case .message(let message): return message.sequence
-        case .tool(let activity): return activity.sequence
-        case .toolBurst(let items): return items.first?.sequence
+        case .tool(let activity): return activity.callSequence ?? activity.sequence
+        case .toolBurst(let items): return items.first?.callSequence ?? items.first?.sequence
         case .approval(let audit): return audit.sequence
         }
     }
@@ -190,17 +190,25 @@ public struct ChatView: View {
         isLocked ? [] : host.messages(for: activeSessionId)
     }
 
+    private var activeStreamingTurnId: String? {
+        guard host.isSessionStreaming(activeSessionId) else { return nil }
+        return host.liveStream(for: activeSessionId).turnId
+    }
+
     private var transcriptRows: [ChatTranscriptRow] {
         let messages = sessionMessages.map(ChatTranscriptRow.message)
-        let activities = (isLocked ? [] : host.dshToolActivities.filter { $0.sessionId == activeSessionId })
+        let activeTurnId = activeStreamingTurnId
+        let activities = (isLocked ? [] : host.dshToolActivities.filter {
+            $0.sessionId == activeSessionId && (activeTurnId == nil || $0.turnId != activeTurnId)
+        })
             .map(ChatTranscriptRow.tool)
         let approvalAudits = (isLocked ? [] : host.dshApprovalAudits.filter { $0.sessionId == activeSessionId })
             .map(ChatTranscriptRow.approval)
         let sorted = (messages + activities + approvalAudits).sorted { left, right in
-            if left.timestamp != right.timestamp { return left.timestamp < right.timestamp }
             if let leftSequence = left.sequence, let rightSequence = right.sequence, leftSequence != rightSequence {
                 return leftSequence < rightSequence
             }
+            if left.timestamp != right.timestamp { return left.timestamp < right.timestamp }
             if left.sequence != nil && right.sequence == nil { return true }
             if left.sequence == nil && right.sequence != nil { return false }
             return left.id < right.id
@@ -1255,10 +1263,24 @@ public struct ChatView: View {
         }
 
         if host.isSessionStreaming(activeSessionId) {
+            let live = host.liveStream(for: activeSessionId)
+            let activeTools = isLocked ? [] : host.dshToolActivities.filter {
+                $0.sessionId == activeSessionId && live.turnId != nil && $0.turnId == live.turnId
+            }
             StreamingTurnRow(
                 botName: liveBot.name,
-                liveStream: host.liveStream(for: activeSessionId),
-                collapseThinkingByDefault: host.collapseThinkingByDefault
+                liveStream: live,
+                collapseThinkingByDefault: host.collapseThinkingByDefault,
+                activeTurnActivities: activeTools,
+                onViewToolFull: { activity in activeSheet = .history(.tool(activity)) },
+                onOpenFile: { path in
+                    let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+                    if let url = URL(string: encoded), let resolved = host.resolveWorkspaceDocumentURL(from: url) {
+                        previewAttachment = resolved
+                    } else {
+                        actionStatus = "未在工作区 files/ 找到文件：\(path)"
+                    }
+                }
             ) {
                 scrollToBottomIfFollowing(proxy: proxy)
             }

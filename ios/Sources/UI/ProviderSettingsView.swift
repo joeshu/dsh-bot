@@ -110,17 +110,57 @@ public struct ProviderSettingsView: View {
         self.host = host
     }
 
+    private var defaultProvider: LLMProviderRecord? {
+        providers.first(where: \.isDefault) ?? providers.first
+    }
+
+    private var currentGlobalDefaultModel: String {
+        host.bots.first(where: \.isMain)?.model ?? host.bots.first?.model ?? ""
+    }
+
     public var body: some View {
         List {
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(DSTheme3.activeTeal)
-                        .padding(.top, 1)
-                    Text("所有厂商 API Key 均写入 iOS Keychain 并同步到会话路由，支持自动拉取 /models、连通性测速与按会话独立切模型。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if let def = defaultProvider {
+                let defHasKey = keyConfiguredById[def.id] == true
+                Section("当前默认模型服务（一次配置 · 全会话通用）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: defHasKey ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(defHasKey ? DSTheme3.activeTeal : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(def.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(currentGlobalDefaultModel.isEmpty ? def.baseUrl : "默认模型：\(currentGlobalDefaultModel)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(defHasKey ? "编辑凭据" : "去配密钥") {
+                                editorTarget = EditorTarget(existing: def)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(defHasKey ? DSTheme3.activeTeal : .orange)
+                            .controlSize(.small)
+                        }
+                        Text("API Key 统一存于 iOS Keychain 并自动同步到所有会话、模型选择器与自检引擎，无需在多处重复填写。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } else {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(DSTheme3.activeTeal)
+                            .padding(.top, 1)
+                        Text("所有厂商 API Key 均写入 iOS Keychain 并自动同步至会话路由，支持自动拉取 /models、连通性测速与按会话独立切模型。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -145,13 +185,13 @@ public struct ProviderSettingsView: View {
                 }
             }
 
-            Section("已配置厂商（\(providers.count)）") {
+            Section("全部厂商与模型（\(providers.count) · 点击模型可设为全局默认）") {
                 ForEach(providers) { provider in
                     providerCard(provider)
                 }
             }
         }
-        .navigationTitle("多厂商与模型管理")
+        .navigationTitle("模型服务与厂商管理")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 DSActionButton("新增厂商", icon: "plus", variant: .glass) {
@@ -230,16 +270,42 @@ public struct ProviderSettingsView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
-            // Model chips strip
+            // Interactive model chips: tap any model to make this provider + model the global default
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(provider.models, id: \.self) { m in
-                        Text(m)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.primary)
+                        let isCurrentGlobal = provider.isDefault && currentGlobalDefaultModel == m
+                        Button {
+                            Task {
+                                await host.upsertLLMProvider(
+                                    id: provider.id,
+                                    name: provider.name,
+                                    protocolKind: provider.protocolKind,
+                                    baseUrl: provider.baseUrl,
+                                    models: provider.models,
+                                    isDefault: true
+                                )
+                                host.applyModelToAllBots(m)
+                                statusBanner = "已切换全局默认：\(provider.name) · \(m)"
+                                DSHaptics.notify(.success)
+                                await reloadProviders()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                if isCurrentGlobal {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(DSTheme3.activeTeal)
+                                }
+                                Text(m)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(isCurrentGlobal ? DSTheme3.activeTeal : Color.primary)
+                            }
                             .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.10), in: Capsule())
+                            .padding(.vertical, 3.5)
+                            .background(isCurrentGlobal ? DSTheme3.activeTeal.opacity(0.14) : Color.secondary.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -255,7 +321,7 @@ public struct ProviderSettingsView: View {
                 Button {
                     editorTarget = EditorTarget(existing: provider)
                 } label: {
-                    Label("编辑", systemImage: "slider.horizontal.3")
+                    Label("编辑与密钥", systemImage: "slider.horizontal.3")
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
@@ -273,7 +339,7 @@ public struct ProviderSettingsView: View {
                         } else {
                             Image(systemName: "bolt.horizontal.circle")
                         }
-                        Text(isProbing ? "测试中" : "测试")
+                        Text(isProbing ? "测速中" : "测速/拉取")
                     }
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 9)
@@ -295,7 +361,7 @@ public struct ProviderSettingsView: View {
                                 models: provider.models,
                                 isDefault: true
                             )
-                            statusBanner = "已将 \(provider.name) 设为默认厂商"
+                            statusBanner = "已将 \(provider.name) 设为默认厂商并同步全部会话"
                             DSHaptics.notify(.success)
                             await reloadProviders()
                         }
@@ -351,7 +417,27 @@ public struct ProviderSettingsView: View {
             probeStatusById[provider.id] = "✗ \(err)（\(res.latencyMs) ms）"
             DSHaptics.notify(.error)
         } else {
-            probeStatusById[provider.id] = "✓ HTTP \(res.statusCode) · \(res.latencyMs) ms · 远端发现 \(res.models.count) 个模型"
+            // Merge any newly discovered models automatically so users don't need a second step
+            var merged = provider.models
+            var addedCount = 0
+            for m in res.models where !merged.contains(m) {
+                merged.append(m)
+                addedCount += 1
+            }
+            if addedCount > 0 {
+                await host.upsertLLMProvider(
+                    id: provider.id,
+                    name: provider.name,
+                    protocolKind: provider.protocolKind,
+                    baseUrl: provider.baseUrl,
+                    models: merged,
+                    isDefault: provider.isDefault
+                )
+                await reloadProviders()
+                probeStatusById[provider.id] = "✓ HTTP \(res.statusCode) · \(res.latencyMs) ms · 已自动同步新增 \(addedCount) 个模型（共 \(merged.count) 个）"
+            } else {
+                probeStatusById[provider.id] = "✓ HTTP \(res.statusCode) · \(res.latencyMs) ms · 远端共 \(res.models.count) 个模型（已是最新）"
+            }
             DSHaptics.notify(.success)
         }
     }
@@ -674,7 +760,8 @@ private struct ProviderEditorSheet: View {
 }
 
 /// Feature 3 (Redesigned): Unified Per-Session Model Picker grouped by provider.
-/// Includes search, key-configured badges, capability tags, and 1-tap jump to Manage Providers.
+/// Includes search, pinned favorite models, ready-first sorting, inline key/provider setup,
+/// capability tags, and 1-tap jump to Manage Providers.
 public struct ModelPickerSheet: View {
     @ObservedObject var host: LocalAgentHost
     let sessionId: String
@@ -687,6 +774,12 @@ public struct ModelPickerSheet: View {
     @State private var currentProviderId = ""
     @State private var searchQuery = ""
     @State private var showManageProviders = false
+    @State private var quickEditProvider: QuickEditTarget?
+
+    private struct QuickEditTarget: Identifiable {
+        let id = UUID()
+        let existing: LLMProviderRecord?
+    }
 
     public init(
         host: LocalAgentHost,
@@ -698,9 +791,43 @@ public struct ModelPickerSheet: View {
         self.onSelected = onSelected
     }
 
+    private var sortedProviders: [LLMProviderRecord] {
+        providers.sorted { lhs, rhs in
+            let lKey = keyConfiguredById[lhs.id] == true
+            let rKey = keyConfiguredById[rhs.id] == true
+            if lKey != rKey { return lKey }
+            if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private struct FavoriteEntry: Identifiable {
+        let id: String
+        let provider: LLMProviderRecord
+        let model: String
+    }
+
+    private var favoriteEntries: [FavoriteEntry] {
+        guard searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let favs = host.favoriteModels
+        guard !favs.isEmpty else { return [] }
+        var out: [FavoriteEntry] = []
+        var seen = Set<String>()
+        for fav in favs {
+            for p in sortedProviders where p.models.contains(fav) {
+                let key = "\(p.id)::\(fav)"
+                if seen.insert(key).inserted {
+                    out.append(FavoriteEntry(id: key, provider: p, model: fav))
+                }
+                break
+            }
+        }
+        return out
+    }
+
     private var filteredProviders: [(provider: LLMProviderRecord, models: [String])] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return providers.compactMap { provider in
+        return sortedProviders.compactMap { provider in
             if q.isEmpty {
                 return (provider, provider.models)
             }
@@ -712,16 +839,129 @@ public struct ModelPickerSheet: View {
         }
     }
 
+    private func selectModel(_ model: String, on provider: LLMProviderRecord, alsoSetGlobalDefault: Bool = false) {
+        DSHaptics.impact(.light)
+        Task {
+            if alsoSetGlobalDefault {
+                await host.upsertLLMProvider(
+                    id: provider.id,
+                    name: provider.name,
+                    protocolKind: provider.protocolKind,
+                    baseUrl: provider.baseUrl,
+                    models: provider.models,
+                    isDefault: true
+                )
+                host.applyModelToAllBots(model)
+            }
+            await host.bindSessionModel(
+                sessionId: sessionId,
+                providerId: provider.id,
+                model: model,
+                baseUrl: provider.baseUrl,
+                models: provider.models
+            )
+            onSelected(provider.id, model)
+            dismiss()
+        }
+    }
+
+    @ViewBuilder
+    private func modelOptionRow(model: String, provider: LLMProviderRecord, showProviderBadge: Bool = false) -> some View {
+        let isSelected = currentProviderId == provider.id && currentModel == model
+        let isFav = host.isFavoriteModel(model)
+        HStack(spacing: 8) {
+            Button {
+                selectModel(model, on: provider)
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(model)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if showProviderBadge {
+                                Text(provider.name)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                        }
+                        let badges = modelCapabilityBadges(model)
+                        if !badges.isEmpty {
+                            HStack(spacing: 4) {
+                                ForEach(badges, id: \.self) { badge in
+                                    Text(badge)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.10), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(DSTheme3.activeTeal)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                host.toggleFavoriteModel(model)
+                DSHaptics.impact(.light)
+            } label: {
+                Image(systemName: isFav ? "star.fill" : "star")
+                    .font(.caption)
+                    .foregroundStyle(isFav ? Color.orange : Color.secondary.opacity(0.55))
+                    .padding(5)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isFav ? "取消常用模型" : "设为常用模型")
+        }
+        .contextMenu {
+            Button {
+                selectModel(model, on: provider, alsoSetGlobalDefault: false)
+            } label: {
+                Label("仅当前会话使用", systemImage: "bubble.left.and.bubble.right")
+            }
+            Button {
+                selectModel(model, on: provider, alsoSetGlobalDefault: true)
+            } label: {
+                Label("设为所有会话全局默认", systemImage: "star.circle.fill")
+            }
+            Button {
+                host.toggleFavoriteModel(model)
+            } label: {
+                Label(isFav ? "取消常用收藏" : "加入顶部常用模型", systemImage: isFav ? "star.slash" : "star")
+            }
+        }
+    }
+
     public var body: some View {
         NavigationStack {
             List {
+                if !favoriteEntries.isEmpty {
+                    Section("常用模型（一键切换）") {
+                        ForEach(favoriteEntries) { entry in
+                            modelOptionRow(model: entry.model, provider: entry.provider, showProviderBadge: true)
+                        }
+                    }
+                }
+
                 if filteredProviders.isEmpty {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(searchQuery.isEmpty ? "暂无已配置模型厂商" : "未找到匹配「\(searchQuery)」的模型")
                                 .font(.subheadline.weight(.medium))
-                            Button("前往多厂商与模型管理") {
-                                showManageProviders = true
+                            Button("新增厂商并配置密钥") {
+                                quickEditProvider = QuickEditTarget(existing: nil)
                             }
                             .font(.caption.weight(.semibold))
                         }
@@ -733,63 +973,36 @@ public struct ModelPickerSheet: View {
                         let hasKey = keyConfiguredById[provider.id] == true
                         Section {
                             ForEach(group.models, id: \.self) { model in
-                                Button {
-                                    DSHaptics.impact(.light)
-                                    Task {
-                                        await host.bindSessionModel(
-                                            sessionId: sessionId,
-                                            providerId: provider.id,
-                                            model: model,
-                                            baseUrl: provider.baseUrl,
-                                            models: provider.models
-                                        )
-                                        onSelected(provider.id, model)
-                                        dismiss()
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(model)
-                                                .font(.subheadline.weight(currentModel == model && currentProviderId == provider.id ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                            let badges = modelCapabilityBadges(model)
-                                            if !badges.isEmpty {
-                                                HStack(spacing: 4) {
-                                                    ForEach(badges, id: \.self) { badge in
-                                                        Text(badge)
-                                                            .font(.caption2)
-                                                            .foregroundStyle(.secondary)
-                                                            .padding(.horizontal, 5)
-                                                            .padding(.vertical, 1)
-                                                            .background(Color.secondary.opacity(0.10), in: Capsule())
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Spacer()
-                                        if currentProviderId == provider.id && currentModel == model {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(DSTheme3.activeTeal)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                }
+                                modelOptionRow(model: model, provider: provider)
                             }
                         } header: {
                             HStack(spacing: 6) {
                                 Text(provider.name)
                                     .font(.caption.weight(.semibold))
+                                if provider.isDefault {
+                                    Text("默认")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(DSTheme3.activeTeal)
+                                }
                                 Text("· \(protocolDisplayName(provider.protocolKind))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(hasKey ? "已配密钥" : "未配密钥")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(hasKey ? DSTheme3.activeTeal : .orange)
+                                if hasKey {
+                                    Text("就绪")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(DSTheme3.activeTeal)
+                                } else {
+                                    Button("去配密钥") {
+                                        quickEditProvider = QuickEditTarget(existing: provider)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                }
                             }
                             .textCase(nil)
                         } footer: {
-                            Text(provider.baseUrl)
+                            Text("\(provider.baseUrl) · 长按模型可设为全局默认")
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.tertiary)
                         }
@@ -803,11 +1016,29 @@ public struct ModelPickerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("管理厂商") {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        quickEditProvider = QuickEditTarget(existing: nil)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("新增模型厂商")
+
+                    Button("管理") {
                         showManageProviders = true
                     }
                     .font(.subheadline.weight(.medium))
+                }
+            }
+            .sheet(item: $quickEditProvider, onDismiss: {
+                Task { await reloadState() }
+            }) { target in
+                ProviderEditorSheet(
+                    host: host,
+                    existing: target.existing,
+                    hasSavedKey: target.existing.map { keyConfiguredById[$0.id] == true } ?? false
+                ) { _ in
+                    Task { await reloadState() }
                 }
             }
             .sheet(isPresented: $showManageProviders, onDismiss: {
@@ -843,6 +1074,9 @@ public struct ModelPickerSheet: View {
         } else if let route = await host.resolveSessionModelRoute(sessionId: sessionId) {
             currentProviderId = route.providerId
             currentModel = route.model
+        } else if let mainModel = host.bots.first(where: \.isMain)?.model {
+            currentModel = mainModel
+            currentProviderId = list.first(where: \.isDefault)?.id ?? ""
         }
     }
 }

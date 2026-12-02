@@ -1306,6 +1306,9 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
         }
         const now = Date.now()
         const isStart = chunk.type === 'tool-input-start' || chunk.type === 'tool-call-streaming-start'
+        if (isStart) {
+          flushPendingDeltas()
+        }
         if (active.draftToolName && (isStart || now - (active.lastToolDraftNotifiedAt ?? 0) >= 120)) {
           active.lastToolDraftNotifiedAt = now
           rpc.notify('chat.tool_draft', {
@@ -1893,28 +1896,59 @@ async function boot() {
   } catch (error) {
     ctx?.logger?.warn?.(`Pure-JS workspaceFiles.search patch skipped: ${String(error)}`)
   }
+  const installSystemUpdatesGuard = (sp) => {
+    if (!sp || typeof sp !== 'object' || sp.__dsbotSystemUpdatesGuarded) return
+    const lastUpdatesBySession = new WeakMap()
+    const wrapAssemble = (fn) => {
+      if (typeof fn !== 'function' || fn.__dsbotSystemUpdatesWrapped) return fn
+      const wrapped = async function (...args) {
+        const out = await fn.apply(this, args)
+        const sessionObj = args[0]?.session
+        if (out && typeof out === 'object') {
+          if (typeof out.systemUpdates === 'function') {
+            if (sessionObj && typeof sessionObj === 'object') {
+              lastUpdatesBySession.set(sessionObj, out.systemUpdates.bind(out))
+            }
+          } else {
+            const recovered = (sessionObj && typeof sessionObj === 'object') ? lastUpdatesBySession.get(sessionObj) : undefined
+            out.systemUpdates = typeof recovered === 'function' ? recovered : (() => [])
+          }
+        }
+        return out
+      }
+      wrapped.__dsbotSystemUpdatesWrapped = true
+      return wrapped
+    }
+    try {
+      let currentAssemble = typeof sp.assemble === 'function' ? wrapAssemble(sp.assemble.bind(sp)) : undefined
+      Object.defineProperty(sp, 'assemble', {
+        configurable: true,
+        enumerable: true,
+        get() { return currentAssemble },
+        set(nextFn) { currentAssemble = typeof nextFn === 'function' ? wrapAssemble(nextFn) : nextFn },
+      })
+      sp.__dsbotSystemUpdatesGuarded = true
+    } catch {
+      try {
+        if (typeof sp.assemble === 'function') {
+          sp.assemble = wrapAssemble(sp.assemble.bind(sp))
+          sp.__dsbotSystemUpdatesGuarded = true
+        }
+      } catch {}
+    }
+  }
+  try { installSystemUpdatesGuard(ctx.systemPrompt) } catch {}
+
   ctx.on('agent/created', function ({ agent } = {}) {
     try { guardIOSPluginFollowupLoops(agent) } catch {}
     const agentCtx = this?.tools ? this : agent?.ctx
     if (!agentCtx || agentCtx.__dsbotToolsMounted) return
     agentCtx.__dsbotToolsMounted = true
-    // Host-level safeguard: if a third-party system-prompt/assemble listener (e.g. dsh-purge-safe)
-    // shallow-clones the assembly object and strips DSH 0.2.3-alpha.2's `systemUpdates()` method,
-    // restore a safe iterable `systemUpdates` method so PTC / Redteam / Standard modes never crash.
-    try {
-      const sp = agentCtx.systemPrompt
-      if (sp && typeof sp.assemble === 'function' && !sp.__dsbotSystemUpdatesGuarded) {
-        const origAssemble = sp.assemble.bind(sp)
-        sp.assemble = async function (...args) {
-          const out = await origAssemble(...args)
-          if (out && typeof out === 'object' && typeof out.systemUpdates !== 'function') {
-            out.systemUpdates = () => []
-          }
-          return out
-        }
-        sp.__dsbotSystemUpdatesGuarded = true
-      }
-    } catch {}
+    // Host-level safeguard: if a third-party system-prompt/assemble listener or monkey-patch
+    // (e.g. dsh-purge-safe) strips DSH 0.2.3-alpha.2's `systemUpdates()` method, restore it
+    // even when the plugin patches `systemPrompt.assemble` after `agent/created`.
+    try { installSystemUpdatesGuard(agentCtx.systemPrompt) } catch {}
+    try { installSystemUpdatesGuard(ctx.systemPrompt) } catch {}
     const sid = String(agent?.session?.id ?? '')
     // presetForSession() reads the session's COMMITTED preset selection and
     // returns null when none was selected — mount() does not record one, which
@@ -2881,8 +2915,25 @@ rpc.handle('chat.send', async (params) => {
   if (runtime.activeTurns.has(targetId) || runtime.activeTurns.size >= MAX_CONCURRENT_TURNS) {
     throw new Error('Another DSH turn is already running')
   }
-  if (ctx?.agents?.get?.(targetId)?.status === 'running') {
-    throw new Error('该会话正在 Web 工作台运行中，请等待完成或停止后再发送。')
+  const existingAgent = ctx?.agents?.get?.(targetId)
+  if (existingAgent?.status === 'running') {
+    // Brief grace wait in case the previous turn or background cleanup is finishing right now.
+    await Promise.race([
+      existingAgent.whenIdle?.().catch(() => {}),
+      new Promise((r) => setTimeout(r, 600)),
+    ])
+    // If still running and owned by native iOS (no active native turn, e.g. stuck after an error
+    // or plugin background follow-up), cancel the stale step cleanly instead of deadlocking the chat.
+    if (existingAgent.status === 'running' && runtime.activeAgents.has(targetId) && !runtime.activeTurns.has(targetId)) {
+      try { existingAgent.cancel?.({ kind: 'user' }) } catch {}
+      await Promise.race([
+        existingAgent.whenIdle?.().catch(() => {}),
+        new Promise((r) => setTimeout(r, 2_500)),
+      ])
+    }
+    if (existingAgent.status === 'running') {
+      throw new Error('该会话正在 Web 工作台运行中，请等待完成或停止后再发送。')
+    }
   }
   if (runtime.pluginMutationInProgress || runtime.profileRestartRequired) throw new Error('The DSH profile is changing')
   const preparation = {

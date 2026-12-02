@@ -52,13 +52,13 @@ public enum CapabilityRecommender {
             preferredModes: ["standard", "creator"]
         ),
         Rule(
-            toolName: "pyodide-data-pack",
-            sourceKind: "pyodide-wheel",
-            subtitle: "离线 Python 数据分析",
+            toolName: "diffutils",
+            sourceKind: "alpine-apk",
+            subtitle: "离线文件差异对比",
             riskTier: .l0ReadOnly,
-            extensions: ["csv", "tsv", "parquet", "xlsx"],
-            keywords: ["csv", "pandas", "numpy", "统计", "图表"],
-            preferredModes: ["ptc-python"]
+            extensions: ["patch", "diff", "csv", "tsv"],
+            keywords: ["diff", "对比", "差异", "补丁"],
+            preferredModes: ["standard", "creator"]
         ),
         Rule(
             toolName: "sqlite",

@@ -209,6 +209,8 @@ async function collectRedactedRuntimeInspect(context, runtime, exec) {
   const diskSkillSet = new Set()
   const skillScanDirs = [
     join(workspace, 'skills'),
+    join(workspace, 'files', 'skills'),
+    join(workspace, 'redteam', 'skills'),
     join(profileDir, 'node_modules', 'dsh-purge-safe', 'skills', 'redteam'),
   ]
   for (const dir of skillScanDirs) {
