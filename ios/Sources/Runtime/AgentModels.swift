@@ -260,8 +260,20 @@ public struct DSHToolActivity: Identifiable, Equatable {
                 return ok ? "执行成功" : "执行失败"
             }
         }
+        // Clean XML-wrapped file tool outputs such as `<path>/private/var/.../files/report.md</path>`
+        if trimmed.hasPrefix("<path>"),
+           let closeRange = trimmed.range(of: "</path>") {
+            let rawPath = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 6)..<closeRange.lowerBound])
+            let displayPath = Self.cleanSandboxPath(rawPath)
+            switch toolName {
+            case "write", "workspace_write": return "已写入 \(displayPath)"
+            case "edit", "workspace_edit", "apply_patch", "patch": return "已更新 \(displayPath)"
+            case "read", "workspace_read": return "已读取 \(displayPath)"
+            default: return displayPath
+            }
+        }
         let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: true)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { Self.cleanSandboxPath($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { !$0.isEmpty }
         guard let first = lines.first else { return nil }
         let preview = Self.compactSummary(first, maxLength: 52)
@@ -269,6 +281,16 @@ public struct DSHToolActivity: Identifiable, Equatable {
             return "\(preview)（共 \(lines.count) 行）"
         }
         return preview
+    }
+
+    private static func cleanSandboxPath(_ text: String) -> String {
+        var out = text
+        if let filesRange = out.range(of: "/Documents/dsh-home/files/") {
+            out = "files/" + String(out[filesRange.upperBound...])
+        } else if let homeRange = out.range(of: "/Documents/dsh-home/") {
+            out = String(out[homeRange.upperBound...])
+        }
+        return out
     }
 
     public var phaseLabel: String {

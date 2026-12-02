@@ -121,3 +121,29 @@ test('v2.6.27-FilePreview: CodeEditorPreviewSheet & FilePreviewSupport provide I
   assert.ok(sheet.includes('wrapLines: wrapLines'), 'CodeEditorPreviewSheet must wire soft-wrap toggle')
 })
 
+test('v2.6.28-EnvAuditAndStreamPolish: APKINDEX D:/p: dependency resolver, node_exec top-level import rewrite, clean XML resultSummary, approval prefix strip, and chat_bottom auto-follow fix', () => {
+  const apk = read('ios/Sources/Runtime/ApkOverlayManager.swift')
+  assert.ok(apk.includes('rawLine.hasPrefix("D:")') && apk.includes('rawLine.hasPrefix("p:")'), 'HostAlpineAPKInstaller must parse D: and p: from APKINDEX')
+  assert.ok(apk.includes('libncursesw'), 'sqlite fallback deps must include libncursesw')
+
+  const worker = read('kernel/runtime/ios-host-package/node-sandbox-worker.mjs')
+  assert.ok(worker.includes('function rewriteTopLevelImports('), 'node-sandbox-worker.mjs must rewrite top-level ESM imports')
+
+  const pyTool = read('kernel/runtime/ios-host-package/ios-python-tool.mjs')
+  assert.ok(pyTool.includes('returns a `dict`'), 'python_exec description must document dt.http_request dict return')
+
+  const models = read('ios/Sources/Runtime/AgentModels.swift')
+  assert.ok(models.includes('trimmed.hasPrefix("<path>")') && models.includes('cleanSandboxPath'), 'resultSummary must strip XML <path> and iOS sandbox paths')
+
+  const host = read('ios/Sources/Runtime/LocalAgentHost.swift')
+  assert.ok(host.includes('var firstStreamTokenAt: Date?'), 'ActiveTurnContext must track firstStreamTokenAt')
+  assert.ok(host.includes('compactApproval.hasPrefix("在隔离的")'), 'Approval liveToolSummary must strip verbose boilerplate prefix')
+  assert.ok(host.includes('private func respondToApprovalSilently('), 'Auto-approval must resolve silently without flashing pendingApprovals')
+  assert.ok(host.includes('public func resolveWorkspaceDocumentURL(from url: URL)'), 'LocalAgentHost must resolve chat document links')
+
+  const chat = read('ios/Sources/UI/ChatView.swift')
+  assert.ok(!chat.includes('.onDisappear { followsLiveOutput = false }'), 'chat_bottom must not flip followsLiveOutput=false on stream growth')
+  assert.ok(chat.includes('OpenURLAction') && chat.includes('resolveWorkspaceDocumentURL(from: url)'), 'ChatView must intercept document links via OpenURLAction')
+})
+
+

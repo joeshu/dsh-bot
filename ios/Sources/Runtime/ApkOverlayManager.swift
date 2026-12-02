@@ -123,23 +123,28 @@ public enum HostAlpineAPKInstaller {
     public static let alpineBranch = "v3.23"
     public static let defaultToolboxPackages = ["jq", "ripgrep", "sqlite", "file", "patch", "diffutils"]
 
-    /// Curated Alpine v3.23 aarch64 package -> direct non-baseline dependencies map
-    /// so offline `apk add --no-network` resolves cleanly without guest network access.
+    /// Curated Alpine v3.23 aarch64 package -> direct non-baseline dependencies fallback.
     private static let knownDependencies: [String: [String]] = [
         "jq": ["oniguruma"],
         "ripgrep": ["libgcc", "pcre2"],
-        "sqlite": ["sqlite-libs", "readline", "ncurses-libs", "ncurses-terminfo-base"],
+        "sqlite": ["sqlite-libs", "readline", "libncursesw", "ncurses-terminfo-base"],
         "git": ["libcurl", "libexpat", "pcre2", "nghttp2-libs", "brotli-libs", "libidn2", "libunistring", "libpsl", "zstd-libs", "c-ares"],
         "curl": ["libcurl", "nghttp2-libs", "brotli-libs", "libidn2", "libunistring", "libpsl", "zstd-libs", "c-ares"],
         "file": ["libmagic"],
         "openssl": [],
         "patch": [],
         "diffutils": [],
-        "bc": ["readline", "ncurses-libs", "ncurses-terminfo-base"],
+        "bc": ["readline", "libncursesw", "ncurses-terminfo-base"],
         "tree": [],
     ]
 
-    /// Downloads the requested Alpine aarch64 packages + dependencies into `files/.apk-cache/`
+    /// Base packages / virtuals already provided by the embedded Alpine rootfs.
+    private static let baseRootfsProvides: Set<String> = [
+        "so:libc.musl-aarch64.so.1", "musl", "busybox", "/bin/sh", "alpine-baselayout",
+        "alpine-baselayout-data", "alpine-keys", "apk-tools", "scanelf", "libc-utils",
+    ]
+
+    /// Downloads the requested Alpine aarch64 packages + full transitive dependencies into `files/.apk-cache/`
     /// via iOS host `URLSession`, then installs them offline inside iSH.
     public static func install(
         packages rawPackages: [String],
@@ -153,18 +158,6 @@ public enum HostAlpineAPKInstaller {
             throw ARM64GuestPTYProtocolError.guestRejected("请至少指定一个有效的 Alpine 软件包名（如 jq、ripgrep、sqlite、git）。")
         }
 
-        // Expand direct dependencies in topological order (deps first).
-        var ordered: [String] = []
-        var seen: Set<String> = []
-        func addWithDeps(_ pkg: String) {
-            guard seen.insert(pkg).inserted else { return }
-            for dep in knownDependencies[pkg] ?? [] {
-                addWithDeps(dep)
-            }
-            ordered.append(pkg)
-        }
-        for pkg in requested { addWithDeps(pkg) }
-
         let cacheDir = workspaceFilesURL.appendingPathComponent(".apk-cache", isDirectory: true)
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
@@ -174,13 +167,40 @@ public enum HostAlpineAPKInstaller {
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 
-        // Resolve exact package filenames from Alpine v3.23 main/community APKINDEX via host.
-        let indexMap = try await fetchPackageFilenameMap(session: session)
+        // Resolve exact package filenames + D:/p: dependency graph from Alpine v3.23 main/community APKINDEX via host.
+        let index = try await fetchPackageIndex(session: session)
+
+        // Expand transitive dependencies in topological order (deps first), capped at 36 packages for safety.
+        var ordered: [String] = []
+        var seen: Set<String> = []
+        let maxPackages = 36
+        func addWithDeps(_ pkgName: String) {
+            guard ordered.count < maxPackages else { return }
+            let resolved = index.entries[pkgName] != nil ? pkgName : (index.provides[pkgName] ?? pkgName)
+            guard !baseRootfsProvides.contains(resolved), seen.insert(resolved).inserted else { return }
+            for dep in knownDependencies[resolved] ?? [] {
+                addWithDeps(dep)
+            }
+            if let entry = index.entries[resolved] {
+                for rawDep in entry.depends {
+                    let depToken = stripVersionConstraint(rawDep)
+                    guard !depToken.isEmpty, !depToken.hasPrefix("!"), !baseRootfsProvides.contains(depToken) else { continue }
+                    if let provider = index.entries[depToken] != nil ? depToken : index.provides[depToken] {
+                        addWithDeps(provider)
+                    }
+                }
+            }
+            if ordered.count < maxPackages {
+                ordered.append(resolved)
+            }
+        }
+        for pkg in requested { addWithDeps(pkg) }
+
         var downloadedNames: [String] = []
         var missingNames: [String] = []
 
         for pkg in ordered {
-            guard let entry = indexMap[pkg] else {
+            guard let entry = index.entries[pkg] else {
                 missingNames.append(pkg)
                 continue
             }
@@ -218,40 +238,68 @@ public enum HostAlpineAPKInstaller {
     private struct IndexEntry {
         let filename: String
         let url: URL
+        let depends: [String]
+    }
+
+    private struct PackageIndex {
+        let entries: [String: IndexEntry]
+        let provides: [String: String]
+    }
+
+    private static func stripVersionConstraint(_ token: String) -> String {
+        for sep in ["=", "<", ">", "~"] {
+            if let idx = token.firstIndex(of: Character(sep)) {
+                return String(token[..<idx])
+            }
+        }
+        return token
     }
 
     /// Fetches Alpine `APKINDEX.tar.gz` from `main` and `community` repositories via host URLSession
-    /// and extracts `P:<name>` + `V:<version>` pairs for aarch64.
-    private static func fetchPackageFilenameMap(session: URLSession) async throws -> [String: IndexEntry] {
-        var result: [String: IndexEntry] = [:]
+    /// and extracts `P:<name>`, `V:<version>`, `D:<depends>`, and `p:<provides>` for aarch64.
+    private static func fetchPackageIndex(session: URLSession) async throws -> PackageIndex {
+        var entries: [String: IndexEntry] = [:]
+        var provides: [String: String] = [:]
         for repo in ["main", "community"] {
             let base = "https://dl-cdn.alpinelinux.org/alpine/\(alpineBranch)/\(repo)/aarch64"
             guard let indexURL = URL(string: "\(base)/APKINDEX.tar.gz") else { continue }
             let (gzData, resp) = try await session.data(from: indexURL)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200, !gzData.isEmpty else { continue }
-            // Decompress via iSH guest or pure-Swift? Actually parse via gzip/tar? Wait: iOS has zlib/Compression!
-            // Better: stage APKINDEX.tar.gz in tmp and parse APKINDEX lines using Foundation/zlib via ISHRawDeflate or gzip!
             if let indexText = decompressAPKIndex(gzData) {
                 var curName: String?
                 var curVer: String?
+                var curDeps: [String] = []
+                var curProvides: [String] = []
                 for rawLine in indexText.split(separator: "\n", omittingEmptySubsequences: false) {
                     if rawLine.isEmpty {
-                        if let n = curName, let v = curVer, result[n] == nil,
+                        if let n = curName, let v = curVer, entries[n] == nil,
                            let pkgURL = URL(string: "\(base)/\(n)-\(v).apk") {
-                            result[n] = IndexEntry(filename: "\(n)-\(v).apk", url: pkgURL)
+                            entries[n] = IndexEntry(filename: "\(n)-\(v).apk", url: pkgURL, depends: curDeps)
+                            for prov in curProvides {
+                                let key = stripVersionConstraint(prov)
+                                if !key.isEmpty && provides[key] == nil {
+                                    provides[key] = n
+                                }
+                            }
                         }
                         curName = nil
                         curVer = nil
+                        curDeps = []
+                        curProvides = []
                     } else if rawLine.hasPrefix("P:") {
                         curName = String(rawLine.dropFirst(2))
                     } else if rawLine.hasPrefix("V:") {
                         curVer = String(rawLine.dropFirst(2))
+                    } else if rawLine.hasPrefix("D:") {
+                        curDeps = rawLine.dropFirst(2).split(separator: " ").map(String.init)
+                    } else if rawLine.hasPrefix("p:") {
+                        curProvides = rawLine.dropFirst(2).split(separator: " ").map(String.init)
                     }
                 }
             }
         }
-        return result
+        return PackageIndex(entries: entries, provides: provides)
     }
 
     /// Extracts the `APKINDEX` text entry from an Alpine `APKINDEX.tar.gz` (concatenated gzip streams).

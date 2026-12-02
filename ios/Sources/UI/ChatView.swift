@@ -118,6 +118,7 @@ public struct ChatView: View {
     @State private var attachedFiles: [LocalAgentHost.AttachedWorkspaceFile] = []
     /// F1: File attachment opened for QuickLook / Markdown / numbered text / image preview.
     @State private var previewAttachment: LocalAgentHost.AttachedWorkspaceFile?
+    @State private var selectableCopyMessage: ChatMessageItem?
     #if canImport(PencilKit) && canImport(UIKit)
     /// F4: Attached image opened directly in PencilKit MarkupCanvas.
     @State private var markupAttachment: LocalAgentHost.AttachedWorkspaceFile?
@@ -638,6 +639,9 @@ public struct ChatView: View {
             CodeEditorPreviewSheet(fileURL: url, fileName: file.fileName, onSaved: {})
             #endif
         }
+        .sheet(item: $selectableCopyMessage) { msg in
+            SelectableMessageTextSheet(content: msg.content, reasoning: msg.reasoning)
+        }
         #if canImport(PencilKit) && canImport(UIKit)
         .fullScreenCover(item: $markupAttachment) { file in
             let url = host.workspaceFileURL(relativePath: file.relativePath)
@@ -1026,7 +1030,11 @@ public struct ChatView: View {
                                         }
                                         Image(systemName: "arrow.down")
                                             .font(.system(size: 11, weight: .bold))
-                                        Text(host.isSessionStreaming(activeSessionId) ? "回到最新输出" : "回到底部")
+                                        let liveCount = host.liveStream(for: activeSessionId).content.count
+                                        let label = host.isSessionStreaming(activeSessionId)
+                                            ? (liveCount > 0 ? "回到最新 · \(liveCount) 字" : "回到最新输出")
+                                            : "回到底部"
+                                        Text(label)
                                             .font(typography.metaCaptionFont.weight(.semibold))
                                     }
                                     .foregroundStyle(.primary)
@@ -1087,10 +1095,24 @@ public struct ChatView: View {
                 conversationPendingSection
                 Color.clear.frame(height: 1).id("chat_bottom")
                     .onAppear { followsLiveOutput = true }
-                    .onDisappear { followsLiveOutput = false }
             }
             .padding()
         }
+        .environment(\.openURL, OpenURLAction { url in
+            let scheme = (url.scheme ?? "").lowercased()
+            if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+                return .systemAction
+            }
+            if let resolved = host.resolveWorkspaceDocumentURL(from: url) {
+                previewAttachment = resolved
+                return .handled
+            }
+            let fallbackName = (url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent)
+            if !fallbackName.isEmpty {
+                actionStatus = "未在工作区 files/ 找到文档：\(fallbackName)"
+            }
+            return .handled
+        })
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
@@ -1126,11 +1148,11 @@ public struct ChatView: View {
         }
         .onChange(of: host.dshToolActivities.count) { _ in
             guard followsLiveOutput else { return }
-            withAnimation { proxy.scrollTo("chat_bottom", anchor: .bottom) }
+            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("chat_bottom", anchor: .bottom) }
         }
         .onChange(of: host.dshApprovalAudits.count) { _ in
             guard followsLiveOutput else { return }
-            withAnimation { proxy.scrollTo("chat_bottom", anchor: .bottom) }
+            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("chat_bottom", anchor: .bottom) }
         }
         .onDisappear {
             speechInput.stop()
@@ -1200,14 +1222,32 @@ public struct ChatView: View {
             case .message(let msg):
                 messageRow(msg).id(msg.id)
             case .tool(let activity):
-                DSHToolActivityCard(activity: activity) {
-                    activeSheet = .history(.tool(activity))
-                }
+                DSHToolActivityCard(
+                    activity: activity,
+                    onViewFull: { activeSheet = .history(.tool(activity)) },
+                    onOpenFile: { path in
+                        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+                        if let url = URL(string: encoded), let resolved = host.resolveWorkspaceDocumentURL(from: url) {
+                            previewAttachment = resolved
+                        } else {
+                            actionStatus = "未在工作区 files/ 找到文件：\(path)"
+                        }
+                    }
+                )
                 .id(activity.id)
             case .toolBurst(let burst):
-                DSHToolBurstCard(activities: burst) { activity in
-                    activeSheet = .history(.tool(activity))
-                }
+                DSHToolBurstCard(
+                    activities: burst,
+                    onViewFull: { activity in activeSheet = .history(.tool(activity)) },
+                    onOpenFile: { path in
+                        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+                        if let url = URL(string: encoded), let resolved = host.resolveWorkspaceDocumentURL(from: url) {
+                            previewAttachment = resolved
+                        } else {
+                            actionStatus = "未在工作区 files/ 找到文件：\(path)"
+                        }
+                    }
+                )
                 .id(row.id)
             case .approval(let audit):
                 DSHApprovalAuditCard(audit: audit).id(audit.id)
@@ -1508,6 +1548,7 @@ public struct ChatView: View {
                     Text(msg.reasoning)
                         .font(.caption)
                         .foregroundColor(.secondary)
+                        .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
                 }
@@ -1549,6 +1590,11 @@ public struct ChatView: View {
                         DSHaptics.impact(.light)
                     } label: {
                         Label(msg.historyPreview == true ? "复制预览" : "复制全文", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        selectableCopyMessage = msg
+                    } label: {
+                        Label("自由选字复制", systemImage: "text.cursor")
                     }
                     Button {
                         Task {
@@ -1631,6 +1677,9 @@ public struct ChatView: View {
                     canRegenerate: !host.isSessionStreaming(activeSessionId) && msg.id == sessionMessages.last(where: { $0.role != "user" })?.id,
                     onRegenerate: {
                         Task { await host.regenerateLastReply(sessionId: activeSessionId, model: selectedModel) }
+                    },
+                    onSelectCopy: {
+                        selectableCopyMessage = msg
                     }
                 )
             }

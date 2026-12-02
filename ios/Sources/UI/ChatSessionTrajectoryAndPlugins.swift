@@ -1512,6 +1512,7 @@ struct MessageFooterActionBar: View {
     let timestamp: Date
     let canRegenerate: Bool
     let onRegenerate: () -> Void
+    var onSelectCopy: (() -> Void)? = nil
     @State private var copied = false
 
     var body: some View {
@@ -1534,7 +1535,7 @@ struct MessageFooterActionBar: View {
                             .font(DSTypographySettings.shared.metaCaptionFont.weight(.medium))
                     }
                 }
-                .foregroundStyle(copied ? DSTheme.success : .secondary)
+                .foregroundStyle(copied ? DSTheme.success : Color.secondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(copied ? DSTheme.success.opacity(0.12) : DSTheme.surfaceSecondary.opacity(0.55))
@@ -1542,6 +1543,24 @@ struct MessageFooterActionBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("复制回复")
+
+            if let onSelectCopy {
+                Button(action: onSelectCopy) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "text.cursor")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("选字")
+                            .font(DSTypographySettings.shared.metaCaptionFont.weight(.medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(DSTheme.surfaceSecondary.opacity(0.55))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("自由选字复制")
+            }
 
             Button {
                 shareText(text)
@@ -1596,6 +1615,197 @@ struct MessageFooterActionBar: View {
         #endif
     }
 }
+
+/// Native `UITextView`-backed sheet allowing free partial drag-selection and copying of any
+/// exact word, line, command, or paragraph from a chat message (plus optional reasoning tab).
+public struct SelectableMessageTextSheet: View {
+    let content: String
+    let reasoning: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: Int = 0
+    @State private var selectedExcerpt: String = ""
+    @State private var copiedBanner: String?
+
+    public init(content: String, reasoning: String = "") {
+        self.content = content
+        self.reasoning = reasoning
+    }
+
+    private var activeText: String {
+        selectedTab == 1 && !reasoning.isEmpty ? reasoning : content
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if !reasoning.isEmpty {
+                    Picker("内容区", selection: $selectedTab) {
+                        Text("回复正文（\(content.count) 字）").tag(0)
+                        Text("深度思考（\(reasoning.count) 字）").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "text.cursor")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(DSTheme.brand)
+                    Text(
+                        selectedExcerpt.isEmpty
+                            ? "长按或双击任意文字，拖动蓝色选区句柄即可自由选择复制"
+                            : "已选中 \(selectedExcerpt.count) 字"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(selectedExcerpt.isEmpty ? Color.secondary : DSTheme.brand)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(DSTheme.surfaceSecondary.opacity(0.65))
+                .overlay(alignment: .bottom) { Divider() }
+
+                #if canImport(UIKit)
+                SelectableNativeTextView(text: activeText, selectedText: $selectedExcerpt)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #else
+                ScrollView {
+                    Text(activeText)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                }
+                #endif
+
+                if let copiedBanner {
+                    Text(copiedBanner)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DSTheme.success)
+                        .padding(.vertical, 6)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = activeText
+                        #endif
+                        DSHaptics.notify(.success)
+                        copiedBanner = "已复制全文（\(activeText.count) 字）"
+                    } label: {
+                        Label("复制全文", systemImage: "doc.on.doc")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(DSTheme.surfaceSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        let target = selectedExcerpt.isEmpty ? activeText : selectedExcerpt
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = target
+                        #endif
+                        DSHaptics.notify(.success)
+                        copiedBanner = selectedExcerpt.isEmpty
+                            ? "已复制全文（\(target.count) 字）"
+                            : "已复制所选内容（\(target.count) 字）"
+                    } label: {
+                        Label(
+                            selectedExcerpt.isEmpty ? "复制所选" : "复制所选（\(selectedExcerpt.count) 字）",
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(selectedExcerpt.isEmpty ? DSTheme.brand.opacity(0.45) : DSTheme.brand)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selectedExcerpt.isEmpty)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(DSTheme.surfacePrimary)
+                .overlay(alignment: .top) { Divider() }
+            }
+            .navigationTitle("自由选字复制")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+#if canImport(UIKit)
+private struct SelectableNativeTextView: UIViewRepresentable {
+    let text: String
+    @Binding var selectedText: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selectedText: $selectedText)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.alwaysBounceVertical = true
+        tv.backgroundColor = .clear
+        tv.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 24, right: 12)
+        tv.delegate = context.coordinator
+        applyStyledText(to: tv)
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            applyStyledText(to: uiView)
+            uiView.selectedRange = NSRange(location: 0, length: 0)
+            DispatchQueue.main.async { selectedText = "" }
+        }
+    }
+
+    private func applyStyledText(to tv: UITextView) {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 5
+        tv.attributedText = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: UIFont.preferredFont(forTextStyle: .body),
+                .foregroundColor: UIColor.label,
+                .paragraphStyle: style,
+            ]
+        )
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        @Binding var selectedText: String
+        init(selectedText: Binding<String>) { _selectedText = selectedText }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let range = textView.selectedRange
+            guard range.length > 0,
+                  let swiftRange = Range(range, in: textView.text ?? "") else {
+                if !selectedText.isEmpty {
+                    DispatchQueue.main.async { self.selectedText = "" }
+                }
+                return
+            }
+            let picked = String((textView.text ?? "")[swiftRange])
+            if picked != selectedText {
+                DispatchQueue.main.async { self.selectedText = picked }
+            }
+        }
+    }
+}
+#endif
 
 /// Live `@` mention autocomplete palette for referencing workspace `files/` or other non-private chats.
 struct ChatAtMentionPalette: View {

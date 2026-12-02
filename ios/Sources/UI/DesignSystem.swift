@@ -184,6 +184,7 @@ public struct DSMarkdownText: View, Equatable {
     @State private var copiedBlockId: Int?
     @State private var savedBlockId: Int?
     @State private var expandedCodeIds: Set<Int> = []
+    @State private var wrappedCodeIds: Set<Int> = []
 
     public init(_ raw: String) {
         self.raw = raw
@@ -294,7 +295,37 @@ public struct DSMarkdownText: View, Equatable {
         let lines = body.components(separatedBy: .newlines)
         let isLong = lines.count > 24
         let isExpanded = expandedCodeIds.contains(id)
+        let isWrapped = wrappedCodeIds.contains(id)
         let displayedLines = (isLong && !isExpanded) ? Array(lines.prefix(18)) : lines
+        let lowerLang = lang.lowercased()
+        let isDiff = lowerLang == "diff" || lowerLang == "patch"
+
+        @ViewBuilder
+        func codeLinesStack() -> some View {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(displayedLines.enumerated()), id: \.offset) { idx, line in
+                    let diffBg: Color = {
+                        guard isDiff else { return .clear }
+                        if line.hasPrefix("+") && !line.hasPrefix("+++") { return Color.green.opacity(0.10) }
+                        if line.hasPrefix("-") && !line.hasPrefix("---") { return Color.red.opacity(0.10) }
+                        return .clear
+                    }()
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(idx + 1)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .frame(minWidth: 22, alignment: .trailing)
+                        Text(Self.highlightCodeLine(line, lang: lang))
+                            .font(typography.codeBlockFont)
+                            .fixedSize(horizontal: !isWrapped, vertical: true)
+                            .frame(maxWidth: isWrapped ? .infinity : nil, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 0.5)
+                    .background(diffBg)
+                }
+            }
+        }
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -309,13 +340,23 @@ public struct DSMarkdownText: View, Equatable {
                 }
                 .foregroundColor(.secondary)
                 Spacer()
+                Button {
+                    if isWrapped { wrappedCodeIds.remove(id) } else { wrappedCodeIds.insert(id) }
+                    DSHaptics.impact(.light)
+                } label: {
+                    Image(systemName: "text.word.spacing")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isWrapped ? DSTheme.brand : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(isWrapped ? "关闭自动换行" : "开启自动换行")
                 if !isPrivateSession {
                     Button {
                         saveCodeSnippetToWorkspace(lang: lang, body: body, blockId: id)
                     } label: {
                         Label(savedBlockId == id ? "已存入" : "存工作区", systemImage: savedBlockId == id ? "checkmark.circle.fill" : "folder.badge.plus")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(savedBlockId == id ? DSTheme.success : .secondary)
+                            .foregroundStyle(savedBlockId == id ? DSTheme.success : Color.secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -339,19 +380,12 @@ public struct DSMarkdownText: View, Equatable {
                 }
                 .buttonStyle(.plain)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(displayedLines.enumerated()), id: \.offset) { idx, line in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("\(idx + 1)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(minWidth: 22, alignment: .trailing)
-                            Text(Self.highlightCodeLine(line, lang: lang))
-                                .font(typography.codeBlockFont)
-                                .textSelection(.enabled)
-                        }
-                    }
+            Divider().opacity(0.45)
+            if isWrapped {
+                codeLinesStack()
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    codeLinesStack()
                 }
             }
             if isLong {
@@ -403,14 +437,26 @@ public struct DSMarkdownText: View, Equatable {
         }
     }
 
-    private static let codeKeywordRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"\b(?:func|struct|class|enum|let|var|if|else|guard|return|async|await|try|catch|import|public|private|const|function|def|for|while|switch|case|export|default|true|false|nil|null)\b"#
-    )
+    private static func normalizedHighlightExt(for lang: String) -> String {
+        switch lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "python", "py", "py3": return "py"
+        case "javascript", "js", "mjs", "cjs", "jsx": return "js"
+        case "typescript", "ts", "tsx": return "ts"
+        case "shell", "bash", "zsh", "sh": return "sh"
+        case "yaml", "yml": return "yml"
+        case "markdown", "md": return "md"
+        case "rust", "rs": return "rs"
+        case "golang", "go": return "go"
+        case "c++", "cpp", "cxx", "cc", "c": return "cpp"
+        case "": return "js"
+        default: return lang.lowercased()
+        }
+    }
 
     private static func highlightCodeLine(_ line: String, lang: String) -> AttributedString {
-        var attr = AttributedString(line)
         let lowerLang = lang.lowercased()
         if lowerLang == "diff" || lowerLang == "patch" {
+            var attr = AttributedString(line)
             if line.hasPrefix("+") && !line.hasPrefix("+++") {
                 attr.foregroundColor = .green
                 return attr
@@ -423,22 +469,9 @@ public struct DSMarkdownText: View, Equatable {
                 attr.foregroundColor = .blue
                 return attr
             }
-        }
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("--") {
-            attr.foregroundColor = .secondary
             return attr
         }
-        if let regex = Self.codeKeywordRegex {
-            let ns = line as NSString
-            for match in regex.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
-                if let r = Range(match.range, in: line),
-                   let ar = Range(r, in: attr) {
-                    attr[ar].foregroundColor = .indigo
-                }
-            }
-        }
-        return attr
+        return DSCodeSyntaxHighlighter.highlightLine(line, fileExtension: normalizedHighlightExt(for: lang))
     }
 
     private static func splitTableRow(_ line: String) -> [String] {

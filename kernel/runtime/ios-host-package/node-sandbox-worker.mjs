@@ -203,9 +203,16 @@ const sandboxConsole = {
   table: (data) => appendChunk('stdout', `${util.inspect(data, { depth: 4, maxArrayLength: 100 })}\n`),
 }
 
-// 4. Transpile TypeScript (Node 24 native stripTypeScriptTypes) & run async script
+// 4. Rewrite simple top-level ESM imports into dynamic `await import(...)`, transpile TS, & run async script
+function rewriteTopLevelImports(source) {
+  return String(source ?? '')
+    .replace(/^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+(['"][^'"]+['"])\s*;?/gm, 'const $1 = await import($2);')
+    .replace(/^\s*import\s+(\{[^}]+\})\s+from\s+(['"][^'"]+['"])\s*;?/gm, 'const $1 = await import($2);')
+    .replace(/^\s*import\s+([A-Za-z_$][\w$]*)\s+from\s+(['"][^'"]+['"])\s*;?/gm, 'const { default: $1 } = await import($2);')
+}
+
 async function run() {
-  let executableCode = String(code ?? '')
+  let executableCode = rewriteTopLevelImports(code)
   if (language === 'ts' || language === 'typescript') {
     if (typeof stripTypeScriptTypes !== 'function') {
       throw new Error('Node 24 stripTypeScriptTypes is unavailable in this runtime.')
@@ -216,7 +223,7 @@ async function run() {
   }
 
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-  const fn = new AsyncFunction(
+  const buildFn = (body) => new AsyncFunction(
     'console',
     'workspace',
     'openSQLite',
@@ -226,8 +233,24 @@ async function run() {
     'URL',
     'TextEncoder',
     'TextDecoder',
-    '"use strict";\n' + executableCode
+    '"use strict";\n' + body
   )
+  let fn
+  const trimmedCode = executableCode.trim()
+  if (
+    trimmedCode
+    && !trimmedCode.includes('\n')
+    && !/\breturn\b/.test(trimmedCode)
+    && !/\b(const|let|var|function|class|for|while|if|switch|try|throw)\b/.test(trimmedCode)
+  ) {
+    try {
+      fn = buildFn(`return (${trimmedCode.replace(/;\s*$/, '')});`)
+    } catch {
+      fn = buildFn(executableCode)
+    }
+  } else {
+    fn = buildFn(executableCode)
+  }
 
   const returnValue = await fn(
     sandboxConsole,

@@ -130,6 +130,7 @@ public final class LocalAgentHost: ObservableObject {
         var pendingContentBuffer = ""
         var flushScheduled = false
         var startedAt = Date()
+        var firstStreamTokenAt: Date?
         var lastActivityAt = Date()
         var firstTokenMs: Int?
         var lastDraftSavedAt: Date = .distantPast
@@ -1997,8 +1998,74 @@ public final class LocalAgentHost: ObservableObject {
 
     /// F1/F4: Resolves an attached workspace file's local URL under `workspace/files/`.
     public func workspaceFileURL(relativePath: String) -> URL {
-        workspace.appendingPathComponent("files", isDirectory: true)
-            .appendingPathComponent(relativePath, isDirectory: false)
+        let normalized = relativePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^\./"#, with: "", options: .regularExpression)
+        let stripped = normalized.hasPrefix("files/") ? String(normalized.dropFirst("files/".count)) : normalized
+        return workspace.appendingPathComponent("files", isDirectory: true)
+            .appendingPathComponent(stripped, isDirectory: false)
+    }
+
+    /// Resolves any chat Markdown link (`files/...`, `/workspace/...`, `file://...`, `sandbox:/...`, or bare filename)
+    /// into an `AttachedWorkspaceFile` inside `workspace/files/` so tapping document links in chat opens `CodeEditorPreviewSheet`.
+    public func resolveWorkspaceDocumentURL(from url: URL) -> AttachedWorkspaceFile? {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+            return nil
+        }
+
+        let filesRoot = workspace.appendingPathComponent("files", isDirectory: true).standardizedFileURL
+        var raw = scheme == "file" ? url.path : url.absoluteString
+        raw = raw.removingPercentEncoding ?? raw
+        for prefix in ["sandbox://", "sandbox:", "file://"] {
+            if raw.lowercased().hasPrefix(prefix) {
+                raw = String(raw.dropFirst(prefix.count))
+            }
+        }
+        if let qIdx = raw.firstIndex(of: "?") { raw = String(raw[..<qIdx]) }
+        if let hIdx = raw.firstIndex(of: "#") { raw = String(raw[..<hIdx]) }
+        raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+
+        var candidateRel: String?
+        if let r = raw.range(of: "/Documents/dsh-home/files/") {
+            candidateRel = String(raw[r.upperBound...])
+        } else if raw.hasPrefix("/workspace/") {
+            candidateRel = String(raw.dropFirst("/workspace/".count))
+        } else if raw.hasPrefix("workspace/") {
+            candidateRel = String(raw.dropFirst("workspace/".count))
+        } else if raw.hasPrefix("/files/") {
+            candidateRel = String(raw.dropFirst("/files/".count))
+        } else if raw.hasPrefix("files/") {
+            candidateRel = String(raw.dropFirst("files/".count))
+        } else if raw.hasPrefix("./files/") {
+            candidateRel = String(raw.dropFirst("./files/".count))
+        } else if raw.hasPrefix("./") {
+            candidateRel = String(raw.dropFirst(2))
+        } else if !raw.hasPrefix("/") {
+            candidateRel = raw
+        } else if raw.hasPrefix(filesRoot.path + "/") {
+            candidateRel = String(raw.dropFirst((filesRoot.path + "/").count))
+        }
+
+        guard let rel = candidateRel?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !rel.isEmpty else {
+            return nil
+        }
+
+        let candidateURL = filesRoot.appendingPathComponent(rel, isDirectory: false).standardizedFileURL
+        guard candidateURL.path.hasPrefix(filesRoot.path + "/") else { return nil }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: candidateURL.path)[.size] as? Int) ?? 0
+        return AttachedWorkspaceFile(
+            relativePath: rel,
+            fileName: candidateURL.lastPathComponent,
+            byteCount: size,
+            inlineText: nil
+        )
     }
 
     #if canImport(UIKit)
@@ -5168,10 +5235,15 @@ public final class LocalAgentHost: ObservableObject {
             grew = true
         }
         if grew {
-            let elapsed = max(0.25, Date().timeIntervalSince(ctx.startedAt))
-            ctx.streamState.elapsedSeconds = Int(elapsed)
+            let now = Date()
+            if ctx.firstStreamTokenAt == nil {
+                ctx.firstStreamTokenAt = now
+            }
+            let wallElapsed = max(0.25, now.timeIntervalSince(ctx.startedAt))
+            let genElapsed = max(0.25, now.timeIntervalSince(ctx.firstStreamTokenAt ?? ctx.startedAt))
+            ctx.streamState.elapsedSeconds = Int(wallElapsed)
             let totalChars = ctx.streamState.content.count + ctx.streamState.reasoning.count
-            ctx.streamState.charsPerSecond = max(1, Int(Double(totalChars) / elapsed))
+            ctx.streamState.charsPerSecond = max(1, Int(Double(totalChars) / genElapsed))
             checkpointStreamingDraftIfNeeded(for: ctx)
         }
     }
@@ -5491,36 +5563,65 @@ public final class LocalAgentHost: ObservableObject {
             || lowerTool.hasPrefix("redteam_") || lowerTool.hasPrefix("browser_")
 
         let approval = PendingApproval(id: id, sessionId: sessionId, turnId: turnId, tool: tool, summary: summary, isDSH: params["source"] as? String == "dsh")
-        pendingApprovals.append(approval)
-        ctx.streamState.phase = .awaitingApproval(tool)
-        let compactApproval = summary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !compactApproval.isEmpty {
-            ctx.streamState.liveToolSummary = "\(tool): \(String(compactApproval.prefix(80)))"
-        }
 
+        // Evaluate automatic policies BEFORE mutating `pendingApprovals` or `streamState.phase`
+        // so auto-approved / auto-blocked tool calls never flash an approval card on screen.
         if botMode == "readOnly" && isWriteOrMutate {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 只读保护拦截：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApproval(id: id, approved: false) }
+            Task { await respondToApprovalSilently(approval, approved: false) }
             return
         }
 
-        // In autoReview mode, auto-approve routine terminal/Python commands inside the sandbox
-        // while still requiring explicit human approval for destructive L2 patterns.
         let isHighRiskDestructive = Self.isHighRiskDestructiveApproval(tool: lowerTool, summary: summary)
         if botMode == "autoReview" && !isHighRiskDestructive {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 沙盒免打扰放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApproval(id: id, approved: true) }
+            Task { await respondToApprovalSilently(approval, approved: true) }
             return
         }
 
         if autoReviewEnabled && !isWriteOrMutate {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 只读自动审查放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApproval(id: id, approved: true) }
+            Task { await respondToApprovalSilently(approval, approved: true) }
             return
         }
+
+        pendingApprovals.append(approval)
+        ctx.streamState.phase = .awaitingApproval(tool)
+        var compactApproval = summary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if compactApproval.hasPrefix("在隔离的") || compactApproval.hasPrefix("允许") || compactApproval.hasPrefix("Run ") {
+            if let colonRange = compactApproval.range(of: ": ") ?? compactApproval.range(of: "：") {
+                let tail = String(compactApproval[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { compactApproval = tail }
+            }
+        }
+        if !compactApproval.isEmpty {
+            ctx.streamState.liveToolSummary = "\(tool): \(String(compactApproval.prefix(84)))"
+        }
+    }
+
+    private func respondToApprovalSilently(_ approval: PendingApproval, approved: Bool) async {
+        let id = approval.id
+        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id) else { return }
+        guard let ctx = activeTurnsBySession[approval.sessionId],
+              approval.turnId == ctx.turnId, !ctx.sentCancellation else { return }
+        inFlightRequestIDs.insert(id)
+        defer { inFlightRequestIDs.remove(id) }
+        let params: [String: Any] = [
+            "approvalId": id,
+            "turnId": approval.turnId,
+            "sessionId": approval.sessionId,
+            "approved": approved,
+        ]
+        if approval.isDSH {
+            _ = try? await channel?.request("approval.respond", params: params)
+        } else {
+            _ = try? await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
+        }
+        if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
+        resolvedRequestIDs.insert(id)
     }
 
     private static func isHighRiskDestructiveApproval(tool: String, summary: String) -> Bool {
