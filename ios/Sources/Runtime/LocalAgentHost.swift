@@ -902,7 +902,23 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
-    public func upsertLLMProvider(id: String, name: String, protocolKind: String, baseUrl: String, models: [String]) async {
+    public struct SessionBoundModelRoute: Sendable, Equatable {
+        public let providerId: String
+        public let model: String
+        public let baseUrl: String
+        public let models: [String]
+    }
+
+    public var sessionBoundRoutes: [String: SessionBoundModelRoute] = [:]
+
+    public func upsertLLMProvider(
+        id: String,
+        name: String,
+        protocolKind: String,
+        baseUrl: String,
+        models: [String],
+        isDefault: Bool = false
+    ) async {
         _ = try? await channel?.request(
             "providers.upsert",
             params: [
@@ -910,7 +926,8 @@ public final class LocalAgentHost: ObservableObject {
                 "name": name,
                 "protocol": protocolKind,
                 "baseUrl": baseUrl,
-                "models": models
+                "models": models,
+                "isDefault": isDefault
             ],
             timeoutSeconds: 8
         )
@@ -918,14 +935,166 @@ public final class LocalAgentHost: ObservableObject {
 
     public func deleteLLMProvider(id: String) async {
         _ = try? await channel?.request("providers.delete", params: ["id": id], timeoutSeconds: 8)
+        for (sid, route) in sessionBoundRoutes where route.providerId == id {
+            sessionBoundRoutes.removeValue(forKey: sid)
+        }
     }
 
-    public func bindSessionModel(sessionId: String, providerId: String, model: String) async {
+    /// Saves a provider API key to BOTH its `provider.api_key.<id>` Keychain account AND the
+    /// endpoint-scoped `ModelProvider(baseUrl)` account read by DSH `credential.resolve`.
+    public func saveProviderAPIKey(provider: LLMProviderRecord, apiKey: String) throws {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        _ = try keychain.setSecret(account: provider.keychainAccount, value: trimmed)
+        if let mp = try? ModelProvider(provider.baseUrl) {
+            try keychain.saveModelKey(trimmed, provider: mp)
+        }
+    }
+
+    /// Checks whether an API key is configured in either `provider.keychainAccount` or the
+    /// endpoint-scoped `ModelProvider(baseUrl)` Keychain entry.
+    public func hasProviderAPIKey(_ provider: LLMProviderRecord) async -> Bool {
+        if let res = try? await keychain.getSecret(account: provider.keychainAccount, requireBiometrics: false),
+           let val = res["value"] as? String,
+           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let mp = try? ModelProvider(provider.baseUrl),
+           let val = try? await keychain.modelKey(provider: mp, migrateOfficialKey: migrateOfficialKey),
+           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves a provider's saved API key (without biometric prompt) for `/models` discovery & probe.
+    public func resolveProviderAPIKey(baseUrl: String, keychainAccount: String?) async -> String? {
+        if let acct = keychainAccount, !acct.isEmpty,
+           let res = try? await keychain.getSecret(account: acct, requireBiometrics: false),
+           let val = res["value"] as? String,
+           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return val.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let mp = try? ModelProvider(baseUrl),
+           let val = try? await keychain.modelKey(provider: mp, migrateOfficialKey: migrateOfficialKey),
+           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return val.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    /// Probes a provider endpoint and fetches its available models list (`/models` or `/v1/models`).
+    public func fetchRemoteProviderModels(
+        baseUrl: String,
+        apiKey: String? = nil,
+        keychainAccount: String? = nil,
+        protocolKind: String = "openai"
+    ) async -> (models: [String], latencyMs: Int, statusCode: Int, error: String?) {
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmedBase.isEmpty else {
+            return ([], 0, 0, "Base URL 不能为空")
+        }
+        let resolvedKey: String? = {
+            if let k = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty { return k }
+            return nil
+        }()
+        let finalKey: String?
+        if let resolvedKey {
+            finalKey = resolvedKey
+        } else {
+            finalKey = await resolveProviderAPIKey(baseUrl: trimmedBase, keychainAccount: keychainAccount)
+        }
+
+        let candidatePaths: [String] = trimmedBase.lowercased().hasSuffix("/v1")
+            ? ["\(trimmedBase)/models"]
+            : ["\(trimmedBase)/v1/models", "\(trimmedBase)/models"]
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 12
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        var lastCode = 0
+        var lastErr: String?
+        let start = Date()
+        for urlStr in candidatePaths {
+            guard let url = URL(string: urlStr) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 10
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let key = finalKey, !key.isEmpty {
+                if protocolKind.lowercased() == "anthropic" {
+                    req.setValue(key, forHTTPHeaderField: "x-api-key")
+                    req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                } else {
+                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                }
+            }
+            do {
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                lastCode = code
+                if code == 200 {
+                    var parsed: [String] = []
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        if let arr = obj["data"] as? [[String: Any]] {
+                            parsed = arr.compactMap { $0["id"] as? String }
+                        } else if let arr = obj["models"] as? [[String: Any]] {
+                            parsed = arr.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+                        }
+                    }
+                    let unique = Array(Set(parsed.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+                    return (unique, ms, code, nil)
+                } else if code == 401 || code == 403 {
+                    return ([], ms, code, "鉴权失败（HTTP \(code)），请检查 API Key")
+                } else {
+                    lastErr = "HTTP \(code)"
+                }
+            } catch {
+                lastErr = error.localizedDescription
+            }
+        }
+        let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+        return ([], ms, lastCode, lastErr ?? "无法连接端点")
+    }
+
+    public func bindSessionModel(
+        sessionId: String,
+        providerId: String,
+        model: String,
+        baseUrl: String? = nil,
+        models: [String]? = nil
+    ) async {
         _ = try? await channel?.request(
             "providers.session.bindModel",
             params: ["sessionId": sessionId, "providerId": providerId, "model": model],
             timeoutSeconds: 8
         )
+        let resolvedBase: String
+        let resolvedModels: [String]
+        if let baseUrl, !baseUrl.isEmpty {
+            resolvedBase = baseUrl
+            resolvedModels = models ?? [model]
+        } else if let route = await resolveSessionModelRoute(sessionId: sessionId) {
+            resolvedBase = route.baseURL
+            resolvedModels = models ?? [model]
+        } else {
+            resolvedBase = apiBaseURL
+            resolvedModels = models ?? [model]
+        }
+        sessionBoundRoutes[sessionId] = SessionBoundModelRoute(
+            providerId: providerId,
+            model: model,
+            baseUrl: resolvedBase,
+            models: resolvedModels
+        )
+        let rootId = resolveAddress(sessionId)?.botID ?? sessionId
+        if let idx = bots.firstIndex(where: { $0.id == rootId }) {
+            bots[idx].model = model
+            persistWorkspace()
+        }
     }
 
     public func resolveSessionModelRoute(sessionId: String) async -> (providerId: String, model: String, baseURL: String)? {
@@ -2081,7 +2250,24 @@ public final class LocalAgentHost: ObservableObject {
             guard let pid = targetBot?.providerProfileId, !pid.isEmpty else { return nil }
             return ProviderProfileStore.shared.profiles.first(where: { $0.id == pid })
         }()
-        let effectiveURL = effectiveApiBaseURL(for: targetBot)
+        var boundRoute = sessionBoundRoutes[targetSessionId]
+        if boundRoute == nil, let resolved = await resolveSessionModelRoute(sessionId: targetSessionId),
+           !resolved.baseURL.isEmpty {
+            let entry = SessionBoundModelRoute(
+                providerId: resolved.providerId,
+                model: resolved.model,
+                baseUrl: resolved.baseURL,
+                models: [resolved.model]
+            )
+            sessionBoundRoutes[targetSessionId] = entry
+            boundRoute = entry
+        }
+        let effectiveURL: String = {
+            if let bound = boundRoute, !bound.baseUrl.isEmpty {
+                return bound.baseUrl
+            }
+            return effectiveApiBaseURL(for: targetBot)
+        }()
         if activeTurnsBySession.values.contains(where: { $0.effectiveApiBaseURL != effectiveURL }) {
             lastErrorSessionId = targetSessionId
             lastStreamError = "当前有其他模型服务商地址的会话正在生成，请等待其完成后再并发发送不同服务商的请求。"
@@ -2152,7 +2338,15 @@ public final class LocalAgentHost: ObservableObject {
         }
         let effectiveCustomTools = (targetProfile?.supportsTools ?? true) && customTools
         let effectiveSupportsTools = targetProfile?.supportsTools ?? true
-        let endpointModels = orderedAvailableModels(for: effectiveURL)
+        var endpointModels = orderedAvailableModels(for: effectiveURL)
+        if let bound = boundRoute {
+            for m in bound.models where !endpointModels.contains(m) {
+                endpointModels.append(m)
+            }
+        }
+        if !model.isEmpty && !endpointModels.contains(model) {
+            endpointModels.insert(model, at: 0)
+        }
         var groupContextText = ""
         if bot?.isGroup == true {
             var parts: [String] = []

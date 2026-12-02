@@ -263,10 +263,21 @@ public struct ChatView: View {
             }
         }
         .task(id: "\(isLocked)-\(activeSessionId)") {
-            if !isLocked { await loadHistory() }
+            if !isLocked {
+                if let route = await host.resolveSessionModelRoute(sessionId: activeSessionId), !route.model.isEmpty {
+                    selectedModel = route.model
+                }
+                await loadHistory()
+            }
         }
         .navigationTitle(liveBot.name)
-        .onChange(of: liveBot.model) { selectedModel = host.modelSelection($0) }
+        .onChange(of: liveBot.model) { nextModel in
+            if host.sessionBoundRoutes[activeSessionId] != nil {
+                selectedModel = nextModel
+            } else {
+                selectedModel = host.modelSelection(nextModel)
+            }
+        }
         .onChange(of: selectedModel) { nextModel in
             host.setBotModel(sessionId: liveBot.id, model: nextModel)
         }
@@ -281,7 +292,11 @@ public struct ChatView: View {
                 host.setDraftInput(nextText, for: activeSessionId, isPrivate: liveBot.isPrivate)
             }
         }
-        .onChange(of: host.apiBaseURL) { _ in selectedModel = host.modelSelection(liveBot.model) }
+        .onChange(of: host.apiBaseURL) { _ in
+            if host.sessionBoundRoutes[activeSessionId] == nil {
+                selectedModel = host.modelSelection(liveBot.model)
+            }
+        }
         .onChange(of: speechInput.errorMessage) { err in
             if let err, !err.isEmpty { actionStatus = err }
         }
@@ -778,13 +793,8 @@ public struct ChatView: View {
         case .sessionConfig:
             ChatSessionConfigSheet(host: host, bot: liveBot, selectedModel: $selectedModel)
         case .modelPicker:
-            EndpointModelPickerSheet(
-                host: host,
-                model: $selectedModel,
-                title: "切换当前对话模型",
-                endpointURL: host.effectiveApiBaseURL(for: liveBot)
-            ) { chosen in
-                host.applyModelToAllBots(chosen)
+            ModelPickerSheet(host: host, sessionId: activeSessionId) { _, newModel in
+                selectedModel = newModel
             }
         case .rulesEditor:
             SessionRulesEditorSheet(workspace: host.workspace)
