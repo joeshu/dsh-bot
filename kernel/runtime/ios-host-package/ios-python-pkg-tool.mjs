@@ -233,9 +233,16 @@ export function mountIOSPythonPkgTool(ctx) {
           throw new Error('User did not approve python_pkg install.')
         }
       }
-      const installed = await installPurePythonFromPyPI(pkgName, args?.version, sitePackagesDir, exec.signal)
-      return {
-        output: `已安装纯 Python 包 ${installed.name}==${installed.version}（${installed.filename}，共 ${installed.fileCount} 个文件），可直接 import 使用。`,
+      try {
+        const installed = await installPurePythonFromPyPI(pkgName, args?.version, sitePackagesDir, exec.signal)
+        return {
+          output: `已安装纯 Python 包 ${installed.name}==${installed.version}（${installed.filename}，共 ${installed.fileCount} 个文件），可直接 import 使用。`,
+        }
+      } catch (err) {
+        const detail = err instanceof Error
+          ? `${err.message}${err.cause ? ` (${err.cause instanceof Error ? err.cause.message : String(err.cause)})` : ''}`
+          : (typeof err === 'object' && err !== null ? (err.message || JSON.stringify(err)) : String(err))
+        throw new Error(`python_pkg install '${pkgName}' 失败：${detail}`)
       }
     },
   }))

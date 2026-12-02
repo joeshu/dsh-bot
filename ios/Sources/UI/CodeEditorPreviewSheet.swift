@@ -27,6 +27,11 @@ public struct CodeEditorPreviewSheet: View {
     @State private var textContent = ""
     @State private var isEditing = false
     @State private var showLineNumbers = true
+    @State private var wrapLines: Bool
+    @State private var fontSize: CGFloat = 12.5
+    @State private var showSearchBar = false
+    @State private var searchQuery = ""
+    @State private var copiedRecently = false
     @State private var activeRenderer: DSBotFileRenderer
     @State private var statusBanner: String?
     #if canImport(PencilKit) && canImport(UIKit)
@@ -37,11 +42,29 @@ public struct CodeEditorPreviewSheet: View {
         DSBotFileRenderer.candidates(for: fileName)
     }
     private var ext: String { fileURL.pathExtension.lowercased() }
+    private var languageInfo: DSCodeLanguage { DSCodeLanguage.detect(fileExtension: ext) }
     private var isImage: Bool { activeRenderer == .image }
     private var isWebPreview: Bool { activeRenderer == .webPreview }
     private var isPDF: Bool { activeRenderer == .pdf }
     private var isQuickLook: Bool { activeRenderer == .quickLook }
     private var isEditableText: Bool { activeRenderer == .text || activeRenderer == .markdown || activeRenderer == .webPreview }
+
+    private var lineCount: Int {
+        textContent.isEmpty ? 0 : textContent.components(separatedBy: "\n").count
+    }
+
+    private var formattedSize: String {
+        let bytes = textContent.utf8.count
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+        return String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    private var searchMatchCount: Int {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return 0 }
+        return textContent.components(separatedBy: "\n").filter { $0.localizedCaseInsensitiveContains(q) }.count
+    }
 
     #if canImport(UIKit)
     public init(
@@ -56,6 +79,8 @@ public struct CodeEditorPreviewSheet: View {
         self.onSaved = onSaved
         self.onOpenInTerminal = onOpenInTerminal
         self.onAnnotatedImage = onAnnotatedImage
+        let ext = fileURL.pathExtension.lowercased()
+        self._wrapLines = State(initialValue: DSCodeLanguage.detect(fileExtension: ext).defaultWrap)
         self._activeRenderer = State(initialValue: DSBotFileRenderer.candidates(for: fileName).first ?? .text)
     }
     #else
@@ -69,9 +94,186 @@ public struct CodeEditorPreviewSheet: View {
         self.fileName = fileName
         self.onSaved = onSaved
         self.onOpenInTerminal = onOpenInTerminal
+        let ext = fileURL.pathExtension.lowercased()
+        self._wrapLines = State(initialValue: DSCodeLanguage.detect(fileExtension: ext).defaultWrap)
         self._activeRenderer = State(initialValue: DSBotFileRenderer.candidates(for: fileName).first ?? .text)
     }
     #endif
+
+    @ViewBuilder
+    private var textControlsBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(languageInfo.accent)
+                        .frame(width: 7, height: 7)
+                    Text(languageInfo.displayName)
+                        .font(.caption.weight(.semibold))
+                    Text("· \(lineCount) 行 · \(formattedSize)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if activeRenderer == .text && !isEditing {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            showSearchBar.toggle()
+                            if !showSearchBar { searchQuery = "" }
+                        }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(showSearchBar ? DSTheme.brand : Color.secondary)
+                            .frame(width: 26, height: 24)
+                            .background(showSearchBar ? DSTheme.brand.opacity(0.14) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("文件内搜索")
+
+                    Button {
+                        wrapLines.toggle()
+                        DSHaptics.impact(.light)
+                    } label: {
+                        Image(systemName: "text.word.spacing")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(wrapLines ? DSTheme.brand : Color.secondary)
+                            .frame(width: 26, height: 24)
+                            .background(wrapLines ? DSTheme.brand.opacity(0.14) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(wrapLines ? "关闭自动换行" : "开启自动换行")
+
+                    Button {
+                        showLineNumbers.toggle()
+                        DSHaptics.impact(.light)
+                    } label: {
+                        Image(systemName: "list.number")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(showLineNumbers ? DSTheme.brand : Color.secondary)
+                            .frame(width: 26, height: 24)
+                            .background(showLineNumbers ? DSTheme.brand.opacity(0.14) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(showLineNumbers ? "隐藏行号" : "显示行号")
+
+                    HStack(spacing: 2) {
+                        Button {
+                            fontSize = max(10.5, fontSize - 1)
+                        } label: {
+                            Text("A-")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            fontSize = min(18, fontSize + 1)
+                        } label: {
+                            Text("A+")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .background(DSTheme.surfacePrimary.opacity(0.8))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+
+                if ext == "json" && !isEditing {
+                    Button {
+                        formatJSONIfPossible()
+                    } label: {
+                        Image(systemName: "curlybraces")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(DSTheme.brand)
+                            .frame(width: 26, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("格式化 JSON")
+                }
+
+                #if canImport(UIKit)
+                Button {
+                    UIPasteboard.general.string = textContent
+                    copiedRecently = true
+                    statusBanner = "已复制全部内容（\(lineCount) 行）"
+                    DSHaptics.impact(.light)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copiedRecently = false
+                    }
+                } label: {
+                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(copiedRecently ? DSTheme.success : DSTheme.brand)
+                        .frame(width: 26, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("复制全文")
+                #endif
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+
+            if showSearchBar && activeRenderer == .text && !isEditing {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("在当前文件中搜索关键词…", text: $searchQuery)
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !searchQuery.isEmpty {
+                        Text("命中 \(searchMatchCount) 行")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(searchMatchCount > 0 ? DSTheme.brand : Color.secondary)
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(DSTheme.surfacePrimary)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 7)
+            }
+        }
+        .background(DSTheme.surfaceSecondary.opacity(0.75))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private func formatJSONIfPossible() {
+        guard let data = textContent.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let formatted = String(data: pretty, encoding: .utf8) else {
+            statusBanner = "JSON 格式无效，无法美化"
+            return
+        }
+        textContent = formatted
+        statusBanner = "已美化 JSON 排版"
+        DSHaptics.notify(.success)
+    }
 
     public var body: some View {
         NavigationStack {
@@ -85,6 +287,10 @@ public struct CodeEditorPreviewSheet: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal, DSTheme3.s16)
                     .padding(.vertical, 8)
+                }
+
+                if isEditableText && (activeRenderer == .text || activeRenderer == .markdown) {
+                    textControlsBar
                 }
 
                 Group {
@@ -137,20 +343,19 @@ public struct CodeEditorPreviewSheet: View {
                         #endif
                     } else if isEditing {
                         TextEditor(text: $textContent)
-                            .font(DSTheme3.monoFootnote)
+                            .font(.system(size: fontSize, design: .monospaced))
                             .padding(DSTheme3.s12)
                     } else if activeRenderer == .markdown {
                         DSBotMarkdownPreviewView(markdown: textContent)
-                    } else if showLineNumbers {
-                        DSBotNumberedTextPreviewView(text: textContent, showLineNumbers: true)
                     } else {
-                        ScrollView {
-                            Text(Self.highlightSyntax(textContent, ext: ext))
-                                .font(DSTheme3.monoFootnote)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(DSTheme3.s16)
-                        }
+                        DSBotNumberedTextPreviewView(
+                            text: textContent,
+                            fileExtension: ext,
+                            showLineNumbers: showLineNumbers,
+                            wrapLines: wrapLines,
+                            fontSize: fontSize,
+                            searchQuery: searchQuery
+                        )
                     }
                 }
 
@@ -201,7 +406,12 @@ public struct CodeEditorPreviewSheet: View {
                             Button {
                                 showLineNumbers.toggle()
                             } label: {
-                                Label(showLineNumbers ? "隐藏行号（高亮视图）" : "显示行号", systemImage: "list.number")
+                                Label(showLineNumbers ? "隐藏行号" : "显示行号", systemImage: "list.number")
+                            }
+                            Button {
+                                wrapLines.toggle()
+                            } label: {
+                                Label(wrapLines ? "关闭自动换行" : "开启自动换行", systemImage: "text.word.spacing")
                             }
                         }
                         #if canImport(UIKit)
@@ -247,31 +457,6 @@ public struct CodeEditorPreviewSheet: View {
             #endif
         }
     }
-
-    private static let keywords = [
-        "import", "export", "function", "async", "await", "const", "let", "return", "class",
-        "struct", "public", "private", "func", "var", "if", "else", "guard", "for", "def", "try", "catch",
-    ]
-
-    private static func highlightSyntax(_ code: String, ext: String) -> AttributedString {
-        var attr = AttributedString(code)
-        guard ["swift", "js", "mjs", "ts", "py", "json", "sh", "md"].contains(ext) else { return attr }
-        for kw in keywords {
-            let pattern = "\\b\(kw)\\b"
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let ns = code as NSString
-                for match in regex.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
-                    if let swiftRange = Range(match.range, in: code),
-                       let attrStart = AttributedString.Index(swiftRange.lowerBound, within: attr),
-                       let attrEnd = AttributedString.Index(swiftRange.upperBound, within: attr) {
-                        attr[attrStart..<attrEnd].foregroundColor = DSTheme3.brandAdaptive
-                        attr[attrStart..<attrEnd].font = .footnote.monospaced().weight(.semibold)
-                    }
-                }
-            }
-        }
-        return attr
-    }
 }
 
 #if canImport(PDFKit) && canImport(UIKit)
@@ -280,9 +465,11 @@ private struct PDFKitPreviewRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
+        view.displayMode = .singlePageContinuous
         view.document = PDFDocument(url: url)
         return view
     }
     func updateUIView(_ uiView: PDFView, context: Context) {}
 }
 #endif
+

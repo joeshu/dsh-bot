@@ -421,7 +421,13 @@ function apply(context) {
         query: { type: 'string', description: 'Optional case-insensitive substring filter over title and content.' },
         limit: { type: 'number', description: 'Maximum entries to return (1–100, default 30).' },
       },
-      timeoutMs: 15_000, execute: (args, exec) => bridge('memory_list', args, exec),
+      timeoutMs: 15_000, execute: (args, exec) => {
+        const sanitized = { ...(args && typeof args === 'object' ? args : {}) }
+        if (typeof sanitized.query === 'string' && !sanitized.query.trim()) {
+          delete sanitized.query
+        }
+        return bridge('memory_list', sanitized, exec)
+      },
     }),
     defineTool({
       ...common, name: 'group_todo_add', description: 'Add a user-approved task to the current group bot checklist.',

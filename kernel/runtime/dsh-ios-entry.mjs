@@ -1246,6 +1246,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       pendingReasoning = ''
       pendingTurnId = ''
       if (!turnIdForFlush || !active) return
+      active.lastDeltaFlushedAt = Date.now()
       if (active.done) {
         if (!forceFinal && active.finalDeltaFlushed) return
         active.finalDeltaFlushed = true
@@ -1259,6 +1260,19 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       }
       rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning })
     }
+    function extractPartialToolPreview(raw) {
+      if (!raw || typeof raw !== 'string') return ''
+      const match = raw.match(/"(?:command|cmd|code|script|file_path|path|url|query|pattern|title|action)"\s*:\s*"((?:\\.|[^"\\]){1,90})/)
+      if (match && match[1]) {
+        return match[1]
+          .replace(/\\n/g, ' ')
+          .replace(/\\t/g, ' ')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\')
+          .trim()
+      }
+      return ''
+    }
     agentCtx.on('agent/assistant-stream', ({ frame }) => {
       if (frame?.type !== 'chunk') return
       const active = runtime.activeTurns.get(id)
@@ -1266,18 +1280,51 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       active.flushDelta = flushPendingDeltas
       const chunk = frame.chunk
       if (chunk.type === 'text-delta' && chunk.text) {
+        active.draftToolName = ''
+        active.draftToolArgs = ''
         pendingTurnId = active.turnId
+        if (active.needsParagraphBreak && !chunk.text.startsWith('\n')) {
+          pendingContent += '\n\n'
+        }
+        active.needsParagraphBreak = false
+        active.hasStreamedContentInStep = true
         pendingContent += chunk.text
       } else if (chunk.type === 'reasoning-delta' && chunk.text) {
         pendingTurnId = active.turnId
         pendingReasoning += chunk.text
+      } else if (
+        chunk.type === 'tool-input-start'
+        || chunk.type === 'tool-call-streaming-start'
+        || chunk.type === 'tool-input-delta'
+        || chunk.type === 'tool-call-delta'
+      ) {
+        const name = String(chunk.toolName ?? chunk.name ?? active.draftToolName ?? '').trim()
+        if (name) active.draftToolName = name
+        const deltaText = String(chunk.inputTextDelta ?? chunk.argsTextDelta ?? chunk.delta ?? chunk.text ?? '')
+        if (deltaText) {
+          active.draftToolArgs = ((active.draftToolArgs ?? '') + deltaText).slice(0, 1024)
+        }
+        const now = Date.now()
+        const isStart = chunk.type === 'tool-input-start' || chunk.type === 'tool-call-streaming-start'
+        if (active.draftToolName && (isStart || now - (active.lastToolDraftNotifiedAt ?? 0) >= 120)) {
+          active.lastToolDraftNotifiedAt = now
+          rpc.notify('chat.tool_draft', {
+            sessionId: botId,
+            turnId: active.turnId,
+            toolName: active.draftToolName,
+            argChars: (active.draftToolArgs ?? '').length,
+            preview: extractPartialToolPreview(active.draftToolArgs ?? ''),
+          })
+        }
+        return
       } else {
         return
       }
-      if (pendingContent.length + pendingReasoning.length >= 512) {
+      const now = Date.now()
+      if (now - (active.lastDeltaFlushedAt ?? 0) >= 16 || pendingContent.length + pendingReasoning.length >= 96) {
         flushPendingDeltas()
       } else if (!deltaFlushTimer) {
-        deltaFlushTimer = setTimeout(flushPendingDeltas, 24)
+        deltaFlushTimer = setTimeout(flushPendingDeltas, 16)
       }
     })
     const toolNamesByCall = new Map()
@@ -1289,6 +1336,14 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       if (!active || active.done) return
       if (event?.type === 'tool/call' || event?.type === 'approval/asked' || event?.type === 'turn/end') {
         flushPendingDeltas()
+      }
+      if (event?.type === 'tool/call') {
+        active.draftToolName = ''
+        active.draftToolArgs = ''
+        if (active.hasStreamedContentInStep) {
+          active.needsParagraphBreak = true
+          active.hasStreamedContentInStep = false
+        }
       }
       if (event?.type === 'approval/asked') {
         const id = String(event.data?.id ?? '')

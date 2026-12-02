@@ -75,14 +75,23 @@ public struct DSHToolActivity: Identifiable, Equatable {
         case "web_search": return "联网搜索"
         case "web_fetch": return "网页抓取"
         case "terminal_exec": return "终端命令"
+        case "terminal_session": return "终端会话"
+        case "terminal_job_start": return "终端后台任务"
         case "python_exec", "run_code": return "Python 执行"
         case "python_job_start": return "Python 后台任务"
+        case "python_pkg": return "Python 包管理"
+        case "node_exec": return "Node.js 执行"
+        case "node_job_start": return "Node.js 后台任务"
         case "js_eval": return "JS 沙盒"
         case "read", "workspace_read": return "读取文件"
         case "write", "workspace_write": return "写入文件"
         case "edit", "workspace_edit", "apply_patch", "patch": return "编辑文件"
         case "glob", "grep", "workspace_list", "workspace_search": return "搜索工作区"
         case "memory_save": return "保存记忆"
+        case "memory_list": return "查询记忆"
+        case "ios_runtime_inspect": return "运行时自检"
+        case "device_status": return "设备状态"
+        case "apk_install": return "安装离线包"
         case "remote_mcp_list", "remote_mcp_call": return "远程 MCP"
         case "subagent": return "子智能体"
         case "git_workspace": return "工作区 Git"
@@ -102,6 +111,164 @@ public struct DSHToolActivity: Identifiable, Equatable {
             if toolName.hasPrefix("redteam_") { return "红队工具" }
             return "插件/扩展工具"
         }
+    }
+
+    public var actionSummary: String? {
+        Self.extractActionSummary(toolName: toolName, arguments: arguments, fileSummary: fileSummary)
+    }
+
+    public static func extractActionSummary(toolName: String, arguments: String, fileSummary: String? = nil) -> String? {
+        if let fs = fileSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !fs.isEmpty {
+            return compactSummary(fs)
+        }
+        let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedArgs.isEmpty else { return nil }
+        guard let data = trimmedArgs.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return compactSummary(trimmedArgs)
+        }
+        func str(_ keys: [String]) -> String? {
+            for k in keys {
+                if let v = dict[k] as? String {
+                    let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { return t }
+                }
+            }
+            return nil
+        }
+        switch toolName {
+        case "terminal_exec", "terminal_job_start":
+            if let cmd = str(["command", "cmd", "script"]) {
+                return compactSummary(firstMeaningfulLine(cmd))
+            }
+        case "terminal_session":
+            let act = str(["action"]) ?? "exec"
+            if let cmd = str(["command", "input", "cmd"]) {
+                return compactSummary("\(act): \(firstMeaningfulLine(cmd))")
+            }
+            return compactSummary(act)
+        case "python_exec", "python_job_start", "run_code", "node_exec", "node_job_start", "js_eval":
+            if let code = str(["code", "script", "expression"]) {
+                return compactSummary(firstMeaningfulLine(code))
+            }
+        case "read", "write", "edit", "delete", "workspace_read", "workspace_write", "workspace_edit":
+            if let p = str(["file_path", "path", "target_file"]) {
+                return compactSummary(p)
+            }
+        case "grep", "glob", "workspace_search", "workspace_list":
+            let pat = str(["pattern", "query", "glob"])
+            let p = str(["path", "directory"])
+            if let pat, let p { return compactSummary("\(pat) @ \(p)") }
+            if let pat { return compactSummary(pat) }
+            if let p { return compactSummary(p) }
+        case "web_fetch", "browser_open":
+            if let u = str(["url", "uri"]) { return compactSummary(u) }
+        case "web_search", "memory_list":
+            if let q = str(["query", "q", "keyword"]) { return compactSummary(q) }
+        case "memory_save":
+            if let t = str(["title", "content"]) { return compactSummary(t) }
+        case "python_pkg":
+            let act = str(["action"]) ?? "list"
+            if let pkg = str(["packageName", "package"]) { return compactSummary("\(act) \(pkg)") }
+            return compactSummary(act)
+        case "apk_install":
+            if let pkgs = dict["packages"] as? [String], !pkgs.isEmpty {
+                return compactSummary(pkgs.joined(separator: ", "))
+            }
+            if let p = str(["package", "packages"]) { return compactSummary(p) }
+        case "subagent":
+            if let d = str(["description", "prompt", "task"]) { return compactSummary(d) }
+        default:
+            break
+        }
+        if let fallback = str(["command", "cmd", "file_path", "path", "url", "query", "pattern", "action", "title", "target", "host", "name"]) {
+            return compactSummary(firstMeaningfulLine(fallback))
+        }
+        return nil
+    }
+
+    private static func firstMeaningfulLine(_ text: String) -> String {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if let comment = lines.first(where: { $0.hasPrefix("#") || $0.hasPrefix("//") }) {
+            let cleaned = comment.drop(while: { $0 == "#" || $0 == "/" || $0 == " " })
+            if !cleaned.isEmpty { return String(cleaned) }
+        }
+        if let nonImport = lines.first(where: { !$0.hasPrefix("import ") && !$0.hasPrefix("from ") }) {
+            return nonImport
+        }
+        return lines.first ?? text
+    }
+
+    private static func compactSummary(_ text: String, maxLength: Int = 72) -> String {
+        let singleLine = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if singleLine.count <= maxLength { return singleLine }
+        return String(singleLine.prefix(maxLength - 1)) + "…"
+    }
+
+    public var categoryIcon: String {
+        switch toolName {
+        case "terminal_exec", "terminal_session", "terminal_job_start": return "terminal.fill"
+        case "python_exec", "python_job_start", "run_code": return "chevron.left.forwardslash.chevron.right"
+        case "node_exec", "node_job_start", "js_eval": return "bolt.horizontal.fill"
+        case "read", "workspace_read", "write", "workspace_write", "edit", "workspace_edit", "apply_patch", "patch", "delete": return "doc.text.fill"
+        case "grep", "glob", "workspace_search", "workspace_list": return "magnifyingglass"
+        case "web_fetch", "web_search": return "globe"
+        case "memory_save", "memory_list": return "brain.head.profile"
+        case "ios_runtime_inspect", "device_status": return "stethoscope"
+        case "apk_install", "python_pkg": return "shippingbox.fill"
+        case "subagent": return "person.2.fill"
+        case "git_workspace": return "arrow.triangle.branch"
+        default:
+            if toolName.hasPrefix("browser_") { return "safari.fill" }
+            if toolName.hasPrefix("redteam_") { return "shield.lefthalf.filled" }
+            if toolName.hasPrefix("remote_mcp") { return "network" }
+            return "wrench.and.screwdriver.fill"
+        }
+    }
+
+    public var resultSummary: String? {
+        guard phase == "completed" || phase == "failed" || phase == "cancelled" else { return nil }
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let data = trimmed.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let err = dict["error"] as? String, !err.isEmpty {
+                return Self.compactSummary(err, maxLength: 56)
+            }
+            if let msg = dict["message"] as? String, !msg.isEmpty {
+                return Self.compactSummary(msg, maxLength: 56)
+            }
+            if let status = dict["status"] as? Int {
+                return "HTTP \(status)"
+            }
+            if let exitCode = dict["exitCode"] as? Int {
+                return "exit \(exitCode)"
+            }
+            if let count = dict["count"] as? Int {
+                return "共 \(count) 项"
+            }
+            if let total = dict["total"] as? Int {
+                return "共 \(total) 条"
+            }
+            if let ok = dict["ok"] as? Bool {
+                return ok ? "执行成功" : "执行失败"
+            }
+        }
+        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let first = lines.first else { return nil }
+        let preview = Self.compactSummary(first, maxLength: 52)
+        if lines.count > 1 {
+            return "\(preview)（共 \(lines.count) 行）"
+        }
+        return preview
     }
 
     public var phaseLabel: String {
@@ -449,6 +616,7 @@ public struct BotProfile: Identifiable, Codable, Equatable, Sendable {
 public enum StreamTurnPhase: Equatable, Sendable {
     case connecting
     case thinking
+    case preparingTool(String, Int)
     case toolRunning(String)
     case awaitingApproval(String)
     case generating
@@ -458,7 +626,9 @@ public enum StreamTurnPhase: Equatable, Sendable {
         switch self {
         case .connecting: return "正在连接模型…"
         case .thinking: return "深度思考中…"
-        case .toolRunning(let name): return "正在调用工具 \(name)…"
+        case .preparingTool(let name, let chars):
+            return chars > 0 ? "正在编写 \(name) 参数（\(chars) 字）…" : "正在准备调用 \(name)…"
+        case .toolRunning(let name): return "正在执行 \(name)…"
         case .awaitingApproval(let tool): return "等待审批 \(tool)"
         case .generating: return "正在生成"
         case .cancelling: return "正在安全停止…"
@@ -469,6 +639,7 @@ public enum StreamTurnPhase: Equatable, Sendable {
         switch self {
         case .connecting: return "antenna.radiowaves.left.and.right"
         case .thinking: return "brain"
+        case .preparingTool: return "wand.and.stars"
         case .toolRunning: return "gearshape.2.fill"
         case .awaitingApproval: return "checkmark.shield"
         case .generating: return "sparkles"
@@ -477,7 +648,7 @@ public enum StreamTurnPhase: Equatable, Sendable {
     }
 }
 
-/// Isolated high-frequency observable for the active streaming turn so 30fps token
+/// Isolated high-frequency observable for the active streaming turn so 60fps token
 /// flushes only re-render `StreamingTurnRow` and never invalidate the entire chat history.
 @MainActor
 public final class StreamingTurnState: ObservableObject {
@@ -492,6 +663,7 @@ public final class StreamingTurnState: ObservableObject {
     @Published public var elapsedSeconds: Int = 0
     @Published public var startedAt: Date?
     @Published public var recentSteerNote: String?
+    @Published public var liveToolSummary: String?
 
     private var fenceChar: Character? = nil
     private var fenceLength: Int = 0
@@ -513,6 +685,7 @@ public final class StreamingTurnState: ObservableObject {
         self.elapsedSeconds = 0
         self.startedAt = Date()
         self.recentSteerNote = steerNote
+        self.liveToolSummary = nil
         self.fenceChar = nil
         self.fenceLength = 0
         self.tailBuffer = ""
@@ -531,8 +704,19 @@ public final class StreamingTurnState: ObservableObject {
         return (first, count, rest.isEmpty)
     }
 
-    /// Incrementally appends streaming content in O(delta) time, sealing completed paragraphs
-    /// outside open CommonMark fenced code blocks into `stableBlocks` without rescanning previous lines.
+    private static func isHeadingOrRule(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("# ") || trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") || trimmed.hasPrefix("#### ") {
+            return true
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            return true
+        }
+        return false
+    }
+
+    /// Incrementally appends streaming content in O(delta) time, sealing completed paragraphs,
+    /// headings, horizontal rules, and long non-table/non-fence blocks into `stableBlocks`
+    /// so rich Markdown renders progressively while streaming.
     public func appendContent(_ delta: String) {
         guard !delta.isEmpty else { return }
         content += delta
@@ -551,6 +735,15 @@ public final class StreamingTurnState: ObservableObject {
         pendingLineBuffer = parts.popLast() ?? ""
         var sealedAny = false
 
+        func flushCurrentBlock() {
+            let candidate = currentBlockLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty {
+                stableBlocks.append(candidate)
+                sealedAny = true
+            }
+            currentBlockLines.removeAll(keepingCapacity: true)
+        }
+
         for line in parts {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let (ch, count, isClosingOnly) = Self.parseFenceMarker(trimmed) {
@@ -558,21 +751,34 @@ public final class StreamingTurnState: ObservableObject {
                     if ch == activeChar && count >= fenceLength && isClosingOnly {
                         fenceChar = nil
                         fenceLength = 0
+                        currentBlockLines.append(line)
+                        flushCurrentBlock()
+                        continue
                     }
                 } else {
+                    if !currentBlockLines.isEmpty {
+                        flushCurrentBlock()
+                    }
                     fenceChar = ch
                     fenceLength = count
                 }
                 currentBlockLines.append(line)
             } else if fenceChar == nil && trimmed.isEmpty {
-                let candidate = currentBlockLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty {
-                    stableBlocks.append(candidate)
-                    sealedAny = true
+                flushCurrentBlock()
+            } else if fenceChar == nil && Self.isHeadingOrRule(trimmed) {
+                if !currentBlockLines.isEmpty {
+                    flushCurrentBlock()
                 }
-                currentBlockLines.removeAll(keepingCapacity: true)
+                currentBlockLines.append(line)
+                flushCurrentBlock()
             } else {
                 currentBlockLines.append(line)
+                // Outside fenced code blocks and pipe tables, seal after 6 completed lines
+                // so long lists/sections render as full Markdown while streaming.
+                let isTableLine = trimmed.hasPrefix("|") || trimmed.contains(" | ")
+                if fenceChar == nil && !isTableLine && currentBlockLines.count >= 6 {
+                    flushCurrentBlock()
+                }
             }
         }
 
@@ -600,6 +806,7 @@ public final class StreamingTurnState: ObservableObject {
         elapsedSeconds = 0
         startedAt = nil
         recentSteerNote = nil
+        liveToolSummary = nil
         fenceChar = nil
         fenceLength = 0
         tailBuffer = ""

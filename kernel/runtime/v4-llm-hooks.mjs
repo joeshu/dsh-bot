@@ -151,16 +151,22 @@ export function wireV4LLMHooks({
   // Shared helper: record token usage & cost ledger
   const recordUsage = (payload = {}) => {
     if (!costTracker || typeof costTracker.recordCall !== 'function') return null
-    const usage = payload.usage ?? payload.message?.usage ?? payload.data?.usage ?? null
+    const streamUsage = payload.data?.stream?.usage ?? payload.stream?.usage ?? null
+    const usage = payload.usage
+      ?? payload.message?.usage
+      ?? payload.data?.message?.usage
+      ?? payload.data?.usage
+      ?? streamUsage
+      ?? null
     if (!usage || typeof usage !== 'object') return null
-    const inputTokens = Number(usage.inputTokens ?? usage.prompt_tokens ?? usage.input_tokens ?? 0)
+    const inputTokens = Number(usage.inputTokens ?? usage.promptTokens ?? usage.prompt_tokens ?? usage.input_tokens ?? 0)
     const cacheReadTokens = Number(usage.cacheReadTokens ?? usage.prompt_cache_hit_tokens ?? usage.cache_read_input_tokens ?? 0)
-    const outputTokens = Number(usage.outputTokens ?? usage.completion_tokens ?? usage.output_tokens ?? 0)
+    const outputTokens = Number(usage.outputTokens ?? usage.completionTokens ?? usage.completion_tokens ?? usage.output_tokens ?? 0)
     if (inputTokens <= 0 && outputTokens <= 0) return null
     const sessionId = String(payload.sessionId ?? payload.session?.id ?? 'main')
     const route = providerRouter?.resolveRoute?.(sessionId) ?? null
     const providerId = String(payload.providerId ?? route?.providerId ?? 'deepseek')
-    const model = String(payload.model ?? payload.message?.model ?? route?.model ?? 'deepseek-chat')
+    const model = String(payload.model ?? payload.message?.model ?? payload.data?.message?.model ?? payload.data?.model ?? route?.model ?? 'deepseek-chat')
     try {
       const result = costTracker.recordCall({
         sessionId,
@@ -215,9 +221,26 @@ export function wireV4LLMHooks({
   register('llm/response', (payload = {}) => {
     recordUsage(payload)
   })
-  register('session/event', (event = {}) => {
-    if (event?.type === 'assistant/message' || event?.type === 'llm/usage') {
-      recordUsage(event)
+  register('session/event', (first = {}, second = null) => {
+    // Cordis/DSH emits ('session/event', session, event); unit tests may emit ('session/event', event).
+    const session = second && typeof second === 'object' ? first : null
+    const event = second && typeof second === 'object' ? second : first
+    if (!event || typeof event !== 'object') return
+    const type = event.type
+    if (
+      type === 'assistant/message'
+      || type === 'message/assistant'
+      || type === 'llm/usage'
+      || event.usage
+      || event.data?.usage
+      || event.data?.message?.usage
+      || event.data?.stream?.usage
+    ) {
+      recordUsage({
+        ...event,
+        sessionId: event.sessionId ?? session?.id ?? 'main',
+        timestamp: Number.isSafeInteger(event.time) ? event.time : event.timestamp,
+      })
     }
   })
 

@@ -190,7 +190,22 @@ public struct DSHToolActivityCard: View {
                 }
                 DSStatusBadge(activity.phaseLabel, color: statusTint)
             }
-            if let workspacePathSummary {
+            if let actionSummary = activity.actionSummary {
+                HStack(spacing: 5) {
+                    Image(systemName: activity.phase == "started" ? "play.fill" : activity.categoryIcon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(activity.phase == "started" ? DSTheme.brand : .secondary)
+                    Text(actionSummary)
+                        .font(DSTypographySettings.shared.metaCaptionFont.monospaced())
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(DSTheme.surfacePrimary.opacity(0.7))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let workspacePathSummary {
                 Label {
                     Text("工作区 · \(workspacePathSummary)").lineLimit(2)
                 } icon: {
@@ -199,8 +214,24 @@ public struct DSHToolActivityCard: View {
                 .font(DSTypographySettings.shared.metaCaptionFont)
                 .foregroundStyle(activity.phase == "completed" ? DSTheme.brand : .secondary)
             }
-            if activity.phase == "failed", !activity.result.isEmpty {
-                Text(activity.result)
+            if activity.phase == "completed", let resultSummary = activity.resultSummary {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(DSTheme.success)
+                    Text(resultSummary)
+                        .font(DSTypographySettings.shared.metaCaptionFont)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DSTheme.success.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if activity.phase == "failed", !activity.result.isEmpty {
+                Text(activity.resultSummary ?? activity.result)
                     .font(DSTypographySettings.shared.metaCaptionFont)
                     .foregroundStyle(DSTheme.danger)
                     .lineLimit(2)
@@ -292,6 +323,7 @@ public struct DSHToolBurstCard: View {
     let activities: [DSHToolActivity]
     let onViewFull: (DSHToolActivity) -> Void
     @State private var isExpanded = false
+    @State private var runningElapsedSec: Int = 0
 
     public init(activities: [DSHToolActivity], onViewFull: @escaping (DSHToolActivity) -> Void) {
         self.activities = activities
@@ -318,6 +350,14 @@ public struct DSHToolBurstCard: View {
             counts[item.toolName, default: 0] += 1
         }
         return order.map { ($0, counts[$0] ?? 1) }
+    }
+
+    private var recentActionSteps: [DSHToolActivity] {
+        let withSummary = activities.filter { ($0.actionSummary?.isEmpty == false) }
+        if !withSummary.isEmpty {
+            return Array(withSummary.suffix(3))
+        }
+        return Array(activities.suffix(2))
     }
 
     private var totalDurationLabel: String? {
@@ -352,7 +392,8 @@ public struct DSHToolBurstCard: View {
                                 .foregroundStyle(statusTint)
                         }
                         if let running = runningActivity {
-                            Text("正在执行 \(running.toolName)（第 \(activities.count) 步）…")
+                            let elapsedSuffix = runningElapsedSec >= 1 ? " · \(runningElapsedSec)s" : ""
+                            Text("正在\(running.displayLabel)（第 \(activities.count) 步\(elapsedSuffix)）…")
                                 .font(DSTypographySettings.shared.toolCardFont)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -371,6 +412,56 @@ public struct DSHToolBurstCard: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
                     }
+
+                    if !isExpanded && !recentActionSteps.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(recentActionSteps) { step in
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: step.phase == "started" ? step.categoryIcon : (step.phase == "failed" ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(step.phase == "started" ? DSTheme.brand : (step.phase == "failed" ? DSTheme.danger : DSTheme.success))
+                                            .frame(width: 11)
+                                        Text(step.displayLabel)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        if let summary = step.actionSummary {
+                                            Text(summary)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.primary.opacity(0.84))
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if let dur = step.formattedDuration {
+                                            Text(dur)
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    if let resSummary = step.resultSummary {
+                                        HStack(spacing: 4) {
+                                            Text("↳")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(step.phase == "failed" ? DSTheme.danger : Color.secondary.opacity(0.65))
+                                                .padding(.leading, 14)
+                                            Text(resSummary)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(step.phase == "failed" ? DSTheme.danger : Color.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(DSTheme.surfacePrimary.opacity(0.68))
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(toolSummaryPills, id: \.name) { pill in
@@ -417,6 +508,16 @@ public struct DSHToolBurstCard: View {
                 .strokeBorder(statusTint.opacity(0.24), lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .task(id: runningActivity?.id) {
+            guard let running = runningActivity else {
+                runningElapsedSec = 0
+                return
+            }
+            while !Task.isCancelled {
+                runningElapsedSec = max(0, Int(Date().timeIntervalSince(running.timestamp)))
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 }
 
@@ -450,7 +551,7 @@ public struct StreamingTurnRow: View {
         if let ttft = liveStream.firstTokenMs {
             parts.append("首字 \(ttft)ms")
         }
-        if liveStream.charsPerSecond > 0, !liveStream.content.isEmpty {
+        if liveStream.charsPerSecond > 0, (!liveStream.content.isEmpty || !liveStream.reasoning.isEmpty) {
             parts.append("\(liveStream.charsPerSecond) 字/秒")
         }
         if !liveStream.content.isEmpty {
@@ -462,6 +563,26 @@ public struct StreamingTurnRow: View {
             parts.append("\(liveElapsedSeconds)s")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var liveReasoningTailPreview: String {
+        let trimmed = liveStream.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let suffix = trimmed.count > 140 ? "…" + String(trimmed.suffix(140)) : trimmed
+        return suffix.replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        let withCursor = raw + " ▍"
+        if let attr = try? AttributedString(
+            markdown: withCursor,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            return Text(attr)
+        }
+        return Text(withCursor)
     }
 
     public var body: some View {
@@ -500,28 +621,60 @@ public struct StreamingTurnRow: View {
                     .lineLimit(1)
             }
 
+            if let toolSummary = liveStream.liveToolSummary, !toolSummary.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: liveStream.phase.icon)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DSTheme.brand)
+                    Text(toolSummary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(DSTheme.brand.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(DSTheme.brand.opacity(0.18), lineWidth: 0.6)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
             if !liveStream.reasoning.isEmpty {
                 let title = liveStream.content.isEmpty
                     ? "深度思考中…（\(liveStream.reasoning.count) 字）"
                     : "已完成思考（\(liveStream.reasoning.count) 字）"
-                DisclosureGroup(
-                    title,
-                    isExpanded: Binding(
-                        get: { expandReasoning },
-                        set: { next in
-                            userToggledReasoning = true
-                            expandReasoning = next
-                        }
-                    )
-                ) {
-                    Text(liveStream.reasoning)
-                        .font(DSTypographySettings.shared.metaCaptionFont)
-                        .lineSpacing(3)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
+                VStack(alignment: .leading, spacing: 5) {
+                    DisclosureGroup(
+                        title,
+                        isExpanded: Binding(
+                            get: { expandReasoning },
+                            set: { next in
+                                userToggledReasoning = true
+                                expandReasoning = next
+                            }
+                        )
+                    ) {
+                        Text(liveStream.reasoning)
+                            .font(DSTypographySettings.shared.metaCaptionFont)
+                            .lineSpacing(3)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    }
+                    .font(DSTypographySettings.shared.toolCardFont)
+
+                    if !expandReasoning && liveStream.content.isEmpty && !liveReasoningTailPreview.isEmpty {
+                        Text(liveReasoningTailPreview + " ▍")
+                            .font(DSTypographySettings.shared.metaCaptionFont)
+                            .foregroundStyle(.secondary.opacity(0.85))
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                .font(DSTypographySettings.shared.toolCardFont)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(DSTheme.surfaceSecondary.opacity(0.8))
@@ -538,7 +691,7 @@ public struct StreamingTurnRow: View {
                         DSMarkdownText(block).equatable()
                     }
                     if !liveStream.liveTail.isEmpty {
-                        Text(liveStream.liveTail + " ▍")
+                        inlineMarkdownText(liveStream.liveTail)
                             .font(DSTypographySettings.shared.chatBodyFont)
                             .lineSpacing(DSTypographySettings.shared.lineSpacing)
                             .foregroundStyle(.primary)
@@ -576,6 +729,9 @@ public struct StreamingTurnRow: View {
             onStreamGrowth()
         }
         .onChange(of: liveStream.reasoning.count) { _ in
+            onStreamGrowth()
+        }
+        .onChange(of: liveStream.liveToolSummary) { _ in
             onStreamGrowth()
         }
     }

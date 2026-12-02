@@ -1140,7 +1140,7 @@ public struct ChatView: View {
     private func scrollToBottomIfFollowing(proxy: ScrollViewProxy) {
         guard followsLiveOutput, host.isSessionStreaming(activeSessionId) else { return }
         let now = Date()
-        if now.timeIntervalSince(lastScrollAt) >= 0.12 {
+        if now.timeIntervalSince(lastScrollAt) >= 0.06 {
             lastScrollAt = now
             proxy.scrollTo("chat_bottom", anchor: .bottom)
         }

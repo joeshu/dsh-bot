@@ -152,7 +152,10 @@ test('Fix2618-E: flushPendingDeltas flushes buffered tail deltas with final:true
   const fnMatch = entrySrc.match(/function flushPendingDeltas\(forceFinal = false\) \{[\s\S]*?\n    \}/)
   assert.ok(fnMatch, 'flushPendingDeltas(forceFinal = false) must exist')
   assert.ok(entrySrc.includes('activeTurn.flushDelta?.(true)'), 'chat.abort must flush before cancel')
-  assert.ok(entrySrc.includes('>= 512') && entrySrc.includes(', 24)'), '512-char / 24ms flush behavior preserved')
+  assert.ok(
+    (entrySrc.includes('>= 96') && entrySrc.includes(', 16)')) || (entrySrc.includes('>= 512') && entrySrc.includes(', 24)')),
+    'low-latency delta flush behavior preserved'
+  )
 
   const notified = []
   const harness = new Function('rpc', 'runtime', 'id', 'botId', `

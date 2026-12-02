@@ -829,9 +829,28 @@ public final class AppSelfCheckStore: ObservableObject {
         var targets: [SelfCheckModelTarget] = []
         var seen = Set<String>()
 
-        // 1. Active endpoint default model (M01: marked isDefault = true)
+        // 0. Main session's actively bound custom provider route (if any) takes primary priority
+        let mainBot = host.bots.first(where: \.isMain) ?? host.bots.first
+        if let mainBot, let bound = host.sessionBoundRoutes[mainBot.id] {
+            let boundBase = bound.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let boundModel = bound.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !boundBase.isEmpty, !boundModel.isEmpty {
+                let key = "\(boundBase)|\(boundModel)"
+                if seen.insert(key).inserted {
+                    targets.append(SelfCheckModelTarget(
+                        id: key,
+                        profileName: "当前绑定厂商（\(bound.providerId)）",
+                        apiBaseURL: boundBase,
+                        modelId: boundModel,
+                        isDefault: true
+                    ))
+                }
+            }
+        }
+
+        // 1. Active endpoint default model (M01: marked isDefault = true only if no custom bound route is active)
         let activeBase = host.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeModel = (host.bots.first(where: \.isMain)?.model ?? host.bots.first?.model ?? host.models.first ?? "")
+        let activeModel = (mainBot?.model ?? host.models.first ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let activeProfileLabel = host.usesOfficialModels ? "DeepSeek 官方（当前）" : "当前自定义端点"
         if !activeBase.isEmpty, !activeModel.isEmpty {
@@ -842,7 +861,7 @@ public final class AppSelfCheckStore: ObservableObject {
                     profileName: activeProfileLabel,
                     apiBaseURL: activeBase,
                     modelId: activeModel,
-                    isDefault: true
+                    isDefault: targets.isEmpty
                 ))
             }
         }
@@ -970,16 +989,32 @@ public final class AppSelfCheckStore: ObservableObject {
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanSnippet = SelfCheckRedactor.redactText(String(rawSnippet.prefix(180)))
-                let reasonTag = (http.statusCode == 401 || http.statusCode == 403) ? "key 或权限问题" : "上游请求失败"
+                let reasonTag: String
+                let fixHint: String
+                switch http.statusCode {
+                case 401, 403:
+                    reasonTag = "key 或权限问题"
+                    fixHint = "key 或权限问题：请在「多厂商与模型管理」重新核对 API Key 与模型权限。"
+                case 402:
+                    reasonTag = "账户余额不足"
+                    fixHint = "API Key 认证已通过，但该服务商账户余额不足（HTTP 402）。请前往服务商控制台充值，或在「多厂商与模型管理」切换默认厂商。"
+                case 404:
+                    reasonTag = "模型不存在或路径不匹配"
+                    fixHint = "端点返回 404，请检查模型 ID 拼写或 Base URL 是否缺少 /v1。"
+                case 429:
+                    reasonTag = "触发限流"
+                    fixHint = "上游返回 429 频率或并发限流，稍后重试即可。"
+                default:
+                    reasonTag = "上游请求失败"
+                    fixHint = "请检查模型 ID 与中继兼容协议（未重试，防止配额浪费）。"
+                }
                 appendResult(SelfCheckItemResult(
                     id: "model_\(target.id)",
                     category: "aiModels",
                     title: "模型：\(target.modelId)",
                     status: failSeverity,
                     evidence: "\(safeHost) · HTTP \(http.statusCode) · \(reasonTag) · \(cleanSnippet)",
-                    fixHint: (http.statusCode == 401 || http.statusCode == 403)
-                        ? "key 或权限问题：请在「模型服务与 Keychain 凭据」重新核对 API Key 与模型权限。"
-                        : "请检查模型 ID 与中继兼容协议（未重试，防止配额浪费）。",
+                    fixHint: fixHint,
                     durationMs: elapsedMs(since: start)
                 ))
                 return

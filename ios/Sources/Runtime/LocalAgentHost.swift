@@ -5155,6 +5155,7 @@ public final class LocalAgentHost: ObservableObject {
             if ctx.streamState.content.isEmpty && !ctx.sentCancellation {
                 ctx.streamState.phase = .thinking
             }
+            ctx.streamState.liveToolSummary = nil
             grew = true
         }
         if !ctx.pendingContentBuffer.isEmpty {
@@ -5163,6 +5164,7 @@ public final class LocalAgentHost: ObservableObject {
             if !ctx.sentCancellation {
                 ctx.streamState.phase = .generating
             }
+            ctx.streamState.liveToolSummary = nil
             grew = true
         }
         if grew {
@@ -5176,9 +5178,14 @@ public final class LocalAgentHost: ObservableObject {
 
     private func scheduleStreamFlushIfNeeded(for sessionId: String) {
         guard let ctx = activeTurnsBySession[sessionId], !ctx.flushScheduled else { return }
+        // Zero-delay flush for the very first token so streaming starts immediately
+        if ctx.streamState.content.isEmpty && ctx.streamState.reasoning.isEmpty {
+            flushPendingStreamBuffers(for: sessionId)
+            return
+        }
         ctx.flushScheduled = true
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 33_000_000) // ~30 FPS coalescing
+            try? await Task.sleep(nanoseconds: 16_000_000) // ~60 FPS coalescing
             self?.flushPendingStreamBuffers(for: sessionId)
         }
     }
@@ -5433,6 +5440,20 @@ public final class LocalAgentHost: ObservableObject {
                     ctx.pendingReasoningBuffer += params["reasoning"] as? String ?? ""
                     ctx.pendingContentBuffer += params["content"] as? String ?? ""
                     self.scheduleStreamFlushIfNeeded(for: sessionId)
+                case "chat.tool_draft":
+                    guard !ctx.sentCancellation else { continue }
+                    ctx.lastActivityAt = Date()
+                    let draftName = params["toolName"] as? String ?? "工具"
+                    let argChars = params["argChars"] as? Int ?? 0
+                    let preview = (params["preview"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    ctx.streamState.phase = .preparingTool(draftName, argChars)
+                    if !preview.isEmpty {
+                        ctx.streamState.liveToolSummary = "\(draftName): \(preview)"
+                    } else if argChars > 0 {
+                        ctx.streamState.liveToolSummary = "\(draftName) · 已生成 \(argChars) 字参数…"
+                    } else {
+                        ctx.streamState.liveToolSummary = "准备调用 \(draftName)…"
+                    }
                 case "chat.done":
                     if let err = params["error"] as? String {
                         self.lastErrorSessionId = sessionId
@@ -5472,6 +5493,10 @@ public final class LocalAgentHost: ObservableObject {
         let approval = PendingApproval(id: id, sessionId: sessionId, turnId: turnId, tool: tool, summary: summary, isDSH: params["source"] as? String == "dsh")
         pendingApprovals.append(approval)
         ctx.streamState.phase = .awaitingApproval(tool)
+        let compactApproval = summary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !compactApproval.isEmpty {
+            ctx.streamState.liveToolSummary = "\(tool): \(String(compactApproval.prefix(80)))"
+        }
 
         if botMode == "readOnly" && isWriteOrMutate {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 只读保护拦截：\(tool)", at: 0)
@@ -5567,11 +5592,20 @@ public final class LocalAgentHost: ObservableObject {
               let callId = params["callId"] as? String, !callId.isEmpty else { return }
         let phase = params["phase"] as? String ?? "started"
         let toolName = params["toolName"] as? String ?? "DSH tool"
-        if phase == "started" {
-            ctx.streamState.phase = .toolRunning(toolName)
-        }
         let redactedArgs = (params["arguments"] as? String).map { SecretRedactor.redactCommonTokens($0) }
         let redactedResult = (params["result"] as? String).map { SecretRedactor.redactCommonTokens($0) }
+        if phase == "started" {
+            ctx.streamState.phase = .toolRunning(toolName)
+            if let action = DSHToolActivity.extractActionSummary(
+                toolName: toolName,
+                arguments: redactedArgs ?? "",
+                fileSummary: params["fileSummary"] as? String
+            ) {
+                ctx.streamState.liveToolSummary = "\(toolName): \(action)"
+            } else {
+                ctx.streamState.liveToolSummary = nil
+            }
+        }
         if let index = dshToolActivities.firstIndex(where: {
             $0.sessionId == sessionId && $0.callId == callId
         }) {

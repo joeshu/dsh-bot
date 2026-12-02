@@ -162,6 +162,6 @@ test('OPT-1, OPT-2, OPT-5: Ported Swift modules, attribution headers, wiring, an
   assert.match(cardsSwift, /let cut = OutputCut\(activity\.result\)/)
 
   const projectYml = readFileSync(join(repoRoot, 'ios', 'project.yml'), 'utf8')
-  assert.match(projectYml, /MARKETING_VERSION:\s*"2\.6\.26"/)
-  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"80"/)
+  assert.match(projectYml, /MARKETING_VERSION:\s*"2\.6\.27"/)
+  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"81"/)
 })
