@@ -30,7 +30,13 @@ globalThis.fetch = async (input, init) => {
   }
   if (!url.pathname.endsWith('/messages')) throw new Error('Unexpected fixture endpoint')
   const blocks = request.messages.flatMap((message) => Array.isArray(message.content) ? message.content : [])
-  const label = blocks.find((block) => block.type === 'text' && block.text.startsWith('fixture human prompt:'))?.text
+  // The provider uses a string for simple messages and content blocks for mixed turns.
+  // Match only the synthetic user label on its own line; reminders can follow it.
+  const userText = request.messages.filter((message) => message.role === 'user').flatMap((message) =>
+    typeof message.content === 'string' ? [message.content]
+      : Array.isArray(message.content) ? message.content.filter((block) => block.type === 'text').map((block) => block.text) : [])
+  const label = userText.flatMap((text) => typeof text === 'string' ? text.split(/\r?\n/) : [])
+    .find((line) => /^fixture human prompt:(off|denied|allowed)$/.test(line))
   const result = blocks.find((block) => block.type === 'tool_result')
   const toolNames = request.tools?.map((tool) => tool.name) ?? []
   log({ kind: 'model', label, toolNames, result })
@@ -125,6 +131,8 @@ def main():
                 if label != "allowed":
                     assert not requests, "Search sent without approval"
 
+            observed_labels = {row.get("label") for row in entries if row["kind"] == "model"}
+            assert {f"fixture human prompt:{name}" for name in ("off", "denied", "allowed")} <= observed_labels, observed_labels
             off = next(row for row in entries if row.get("label") == "fixture human prompt:off")
             assert "web_search" not in off["toolNames"]
             assert [row["turnId"] for row in approvals] == ["denied", "allowed"], approvals
