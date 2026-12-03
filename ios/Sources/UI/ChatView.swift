@@ -7,6 +7,17 @@ import PhotosUI
 import UIKit
 #endif
 
+private extension View {
+    @ViewBuilder
+    func initialChatAnchor(searching: Bool) -> some View {
+        if #available(iOS 18.0, *), !searching {
+            defaultScrollAnchor(.bottom, for: .initialOffset)
+        } else {
+            self
+        }
+    }
+}
+
 private enum ChatTranscriptRow: Identifiable {
     case message(ChatMessageItem)
     case tool(DSHToolActivity)
@@ -108,14 +119,22 @@ public struct ChatView: View {
     @State private var activeSectionTitle = ""
     @State private var isPrivateUnlocked = false
     @State private var historyError: String?
-    @State private var restoringOlderHistory = false
     @State private var followsLiveOutput = true
     @State private var showClearConfirm = false
     @State private var showPrivateExportConfirm = false
     @State private var pendingDeleteMessage: ChatMessageItem? = nil
     @State private var activeSheet: ChatActiveSheet?
-    @State private var referencedBot: BotProfile?
-    @State private var attachedFiles: [LocalAgentHost.AttachedWorkspaceFile] = []
+    @State private var referencesBySession: [String: BotProfile] = [:]
+    @State private var attachmentsBySession: [String: [LocalAgentHost.AttachedWorkspaceFile]] = [:]
+    @State private var submittingSessionIDs: Set<String> = []
+    private var referencedBot: BotProfile? {
+        get { referencesBySession[activeSessionId] }
+        nonmutating set { referencesBySession[activeSessionId] = newValue }
+    }
+    private var attachedFiles: [LocalAgentHost.AttachedWorkspaceFile] {
+        get { attachmentsBySession[activeSessionId] ?? [] }
+        nonmutating set { attachmentsBySession[activeSessionId] = newValue.isEmpty ? nil : newValue }
+    }
     /// F1: File attachment opened for QuickLook / Markdown / numbered text / image preview.
     @State private var previewAttachment: LocalAgentHost.AttachedWorkspaceFile?
     @State private var selectableCopyMessage: ChatMessageItem?
@@ -152,7 +171,7 @@ public struct ChatView: View {
         }
         _currentThreadId = State(initialValue: resolvedThread)
         _pendingSearchMessageID = State(initialValue: targetMessageID)
-        _selectedModel = State(initialValue: host.modelSelection(bot.model))
+        _selectedModel = State(initialValue: host.sessionBoundRoutes[initialSessionId]?.model ?? host.modelSelection(bot.model))
         _input = State(initialValue: bot.isPrivate ? "" : host.draftInput(for: initialSessionId))
         _expandStreamingReasoning = State(initialValue: !host.collapseThinkingByDefault)
     }
@@ -196,13 +215,17 @@ public struct ChatView: View {
     }
 
     private var transcriptRows: [ChatTranscriptRow] {
-        let messages = sessionMessages.map(ChatTranscriptRow.message)
+        let messages = sessionMessages.filter { item in
+            item.role != "assistant" || !item.reasoning.isEmpty || item.incomplete == true
+                || item.historyPreview == true
+                || !DSChatControlText.assistantDisplay(item.content).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map(ChatTranscriptRow.message)
         let activeTurnId = activeStreamingTurnId
         let activities = (isLocked ? [] : host.dshToolActivities.filter {
             $0.sessionId == activeSessionId && (activeTurnId == nil || $0.turnId != activeTurnId)
         })
             .map(ChatTranscriptRow.tool)
-        let approvalAudits = (isLocked ? [] : host.dshApprovalAudits.filter { $0.sessionId == activeSessionId })
+        let approvalAudits = (isLocked || liveBot.permissionMode == "autoReview" ? [] : host.dshApprovalAudits.filter { $0.sessionId == activeSessionId })
             .map(ChatTranscriptRow.approval)
         let sorted = (messages + activities + approvalAudits).sorted { left, right in
             if let leftSequence = left.sequence, let rightSequence = right.sequence, leftSequence != rightSequence {
@@ -273,28 +296,32 @@ public struct ChatView: View {
         }
         .task(id: "\(isLocked)-\(activeSessionId)") {
             if !isLocked {
-                if let route = await host.resolveSessionModelRoute(sessionId: activeSessionId), !route.model.isEmpty {
-                    selectedModel = route.model
-                }
+                let sessionId = activeSessionId
                 await loadHistory()
+                guard !Task.isCancelled, activeSessionId == sessionId, !isLocked else { return }
+                let route = await host.resolveSessionModelRoute(sessionId: sessionId, requireExplicit: true)
+                guard !Task.isCancelled, activeSessionId == sessionId else { return }
+                selectedModel = host.sessionBoundRoutes[sessionId]?.model
+                    ?? route?.model ?? host.modelSelection(liveBot.model)
             }
         }
         .navigationTitle(liveBot.name)
         .onChange(of: liveBot.model) { nextModel in
-            if host.sessionBoundRoutes[activeSessionId] != nil {
-                selectedModel = nextModel
+            if let bound = host.sessionBoundRoutes[activeSessionId] {
+                selectedModel = bound.model
             } else {
                 selectedModel = host.modelSelection(nextModel)
             }
         }
-        .onChange(of: selectedModel) { nextModel in
-            host.setBotModel(sessionId: liveBot.id, model: nextModel)
-        }
         .onChange(of: activeSessionId) { nextId in
             host.visibleChatSessionId = nextId
-            if !liveBot.isPrivate {
-                input = host.draftInput(for: nextId)
-            }
+            input = host.draftInput(for: nextId)
+            selectedModel = host.sessionBoundRoutes[nextId]?.model ?? host.modelSelection(liveBot.model)
+            speechInput.stop()
+            speechDraftPrefix = ""
+            isPlanMode = false
+            actionStatus = ""
+            historyError = nil
         }
         .onChange(of: input) { nextText in
             if !isLocked {
@@ -710,6 +737,7 @@ public struct ChatView: View {
     private func handleSelectedPhotoItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         let picked = items
+        let sessionId = activeSessionId
         selectedPhotoItems = []
         Task {
             var added = 0
@@ -722,7 +750,7 @@ public struct ChatView: View {
                         let name = "photo_\(stamp)_\(seq).jpg"
                         let imported = try host.importRawDataToWorkspace(rawData, suggestedName: name)
                         await MainActor.run {
-                            attachedFiles.append(imported)
+                            if !isLocked { attachmentsBySession[sessionId, default: []].append(imported) }
                         }
                         added += 1
                     }
@@ -731,6 +759,7 @@ public struct ChatView: View {
                 }
             }
             await MainActor.run {
+                guard activeSessionId == sessionId, !isLocked else { return }
                 if added > 0 {
                     actionStatus = added == 1
                         ? "已附加图片：files/\(attachedFiles.last?.relativePath ?? "")"
@@ -795,6 +824,7 @@ public struct ChatView: View {
                     input = prompt
                     return
                 }
+                followsLiveOutput = true
                 let targetId = activeSessionId
                 Task { await host.sendMessage(sessionId: targetId, text: prompt, model: selectedModel) }
             }
@@ -810,7 +840,15 @@ public struct ChatView: View {
         case .webWorkbench:
             DSHWebUIView(host: host, initialSessionId: liveBot.isPrivate ? nil : "ios:\(activeSessionId)")
         case .sessionConfig:
-            ChatSessionConfigSheet(host: host, bot: liveBot, selectedModel: $selectedModel)
+            ChatSessionConfigSheet(
+                host: host,
+                bot: liveBot,
+                selectedModel: Binding(get: { selectedModel }, set: { value in
+                    selectedModel = value
+                    host.setBotModel(sessionId: liveBot.id, model: value)
+                }),
+                usesSessionModelPicker: activeSessionId != liveBot.id || host.sessionBoundRoutes[activeSessionId] != nil
+            )
         case .modelPicker:
             ModelPickerSheet(host: host, sessionId: activeSessionId) { _, newModel in
                 selectedModel = newModel
@@ -876,15 +914,13 @@ public struct ChatView: View {
         guard !isLocked else { return }
         let targetId = activeSessionId
         historyError = nil
-        restoringOlderHistory = older
-        let previousCount = sessionMessages.count
-        defer { if previousCount == sessionMessages.count { restoringOlderHistory = false } }
+        if older { followsLiveOutput = false }
         do {
             try await host.loadSessionHistory(targetId, older: older)
         } catch is CancellationError {
             return
         } catch {
-            if !isLocked { historyError = "无法读取会话记录。请重试。" }
+            if !isLocked, activeSessionId == targetId { historyError = "无法读取会话记录。请重试。" }
         }
     }
 
@@ -901,7 +937,8 @@ public struct ChatView: View {
         }
         historyError = nil
         activeSheet = nil
-        attachedFiles.removeAll()
+        attachmentsBySession.removeAll()
+        referencesBySession.removeAll()
         speechInput.stop()
         showClearConfirm = false
         showPrivateExportConfirm = false
@@ -1000,6 +1037,7 @@ public struct ChatView: View {
                         conversationReadingPill(proxy: proxy)
                         ZStack(alignment: .bottomTrailing) {
                             conversationScrollView(proxy: proxy)
+                                .id(activeSessionId)
                             if !liveBot.isPrivate {
                                 VStack {
                                     Spacer()
@@ -1023,45 +1061,10 @@ public struct ChatView: View {
                                     Spacer()
                                 }
                             }
-                            if !followsLiveOutput && (!sessionMessages.isEmpty || host.isSessionStreaming(activeSessionId)) {
-                                Button {
-                                    followsLiveOutput = true
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        proxy.scrollTo("chat_bottom", anchor: .bottom)
-                                    }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        if host.isSessionStreaming(activeSessionId) {
-                                            Circle()
-                                                .fill(DSTheme.brand)
-                                                .frame(width: 6, height: 6)
-                                        }
-                                        Image(systemName: "arrow.down")
-                                            .font(.system(size: 11, weight: .bold))
-                                        let liveCount = host.liveStream(for: activeSessionId).content.count
-                                        let label = host.isSessionStreaming(activeSessionId)
-                                            ? (liveCount > 0 ? "回到最新 · \(liveCount) 字" : "回到最新输出")
-                                            : "回到底部"
-                                        Text(label)
-                                            .font(typography.metaCaptionFont.weight(.semibold))
-                                    }
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(.regularMaterial)
-                                    .clipShape(Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
-                                    )
-                                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
-                                }
-                                .padding(.trailing, 14)
-                                .padding(.bottom, 10)
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                            }
                         }
+                        jumpToLatestRow(proxy: proxy)
                     }
+                    approvalQueue
                     conversationFooterNotices
                     if !dismissedRecommendations && input.count <= 12 {
                         let recChips = host.recommendedCapabilities(
@@ -1102,7 +1105,6 @@ public struct ChatView: View {
                 conversationTranscriptSection(proxy: proxy)
                 conversationPendingSection
                 Color.clear.frame(height: 1).id("chat_bottom")
-                    .onAppear { followsLiveOutput = true }
             }
             .padding()
         }
@@ -1121,6 +1123,7 @@ public struct ChatView: View {
             }
             return .handled
         })
+        .initialChatAnchor(searching: pendingSearchMessageID != nil)
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
@@ -1130,40 +1133,49 @@ public struct ChatView: View {
                     }
                 }
         )
-        .onAppear {
-            scrollToSearchResult(using: proxy)
-        }
-        .onChange(of: sessionMessages.count) { _ in
-            if restoringOlderHistory {
-                restoringOlderHistory = false
-                return
-            }
-            if !scrollToSearchResult(using: proxy) {
-                if followsLiveOutput || sessionMessages.last?.role == "user" {
-                    withAnimation { proxy.scrollTo("chat_bottom", anchor: .bottom) }
-                }
+        .task(id: activeSessionId) {
+            followsLiveOutput = pendingSearchMessageID == nil
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            if !scrollToSearchResult(using: proxy), followsLiveOutput {
+                proxy.scrollTo("chat_bottom", anchor: .bottom)
             }
         }
-        .onChange(of: host.pendingApprovals.filter { $0.sessionId == activeSessionId }.count) { count in
-            if count > 0 {
-                withAnimation { proxy.scrollTo("chat_bottom", anchor: .bottom) }
+        .onChange(of: sessionMessages.last?.id) { _ in
+            if !scrollToSearchResult(using: proxy), followsLiveOutput {
+                proxy.scrollTo("chat_bottom", anchor: .bottom)
             }
         }
-        .onChange(of: host.pendingDSHQuestions.filter { $0.sessionId == activeSessionId }.count) { count in
-            if count > 0 {
-                withAnimation { proxy.scrollTo("chat_bottom", anchor: .bottom) }
-            }
+        .onChange(of: host.pendingDSHQuestions.last(where: { $0.sessionId == activeSessionId })?.id) { _ in
+            if followsLiveOutput { proxy.scrollTo("chat_bottom", anchor: .bottom) }
         }
-        .onChange(of: host.dshToolActivities.count) { _ in
-            guard followsLiveOutput else { return }
-            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("chat_bottom", anchor: .bottom) }
-        }
-        .onChange(of: host.dshApprovalAudits.count) { _ in
-            guard followsLiveOutput else { return }
-            withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo("chat_bottom", anchor: .bottom) }
+        .onChange(of: host.dshToolActivities.last(where: { $0.sessionId == activeSessionId })?.id) { _ in
+            if followsLiveOutput { proxy.scrollTo("chat_bottom", anchor: .bottom) }
         }
         .onDisappear {
             speechInput.stop()
+        }
+    }
+
+    @ViewBuilder
+    private func jumpToLatestRow(proxy: ScrollViewProxy) -> some View {
+        if !followsLiveOutput && (!sessionMessages.isEmpty || host.isSessionStreaming(activeSessionId)) {
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    followsLiveOutput = true
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("chat_bottom", anchor: .bottom)
+                    }
+                } label: {
+                    Label("回到最新", systemImage: "arrow.down")
+                        .font(typography.metaCaptionFont.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 12)
         }
     }
 
@@ -1288,22 +1300,47 @@ public struct ChatView: View {
     }
 
     @ViewBuilder
-    private var conversationPendingSection: some View {
-        ForEach(host.pendingApprovals.filter { $0.sessionId == activeSessionId }) { approval in
-            DSHPendingApprovalCard(
-                approval: approval,
-                onRespond: { approved in
-                    Task { await host.respondToApproval(id: approval.id, approved: approved) }
-                },
-                onApproveAndTrustSandbox: {
-                    Task { await host.approveAndSwitchToAutoReview(id: approval.id) }
-                },
-                onApproveSessionLease: {
-                    Task { await host.respondToApprovalWithLease(id: approval.id) }
+    private var approvalQueue: some View {
+        let requests = host.pendingApprovals.filter { $0.sessionId == activeSessionId }
+        if let approval = requests.first {
+            VStack(alignment: .leading, spacing: 4) {
+                if requests.count > 1 {
+                    Text("待审批（\(requests.count) 项）").font(.caption)
                 }
-            )
+                if host.approvalReceiptErrors.contains(approval.id) {
+                    Text("未收到审批回执，请重新提交决定。")
+                        .font(.caption)
+                        .foregroundStyle(DSTheme.warning)
+                }
+                ViewThatFits(in: .vertical) {
+                    approvalCard(approval).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { approvalCard(approval) }
+                }
+                .frame(maxHeight: 280)
+            }
+            .id(approval.id)
+            .padding(.horizontal, 12)
         }
+    }
 
+    private func approvalCard(_ approval: PendingApproval) -> some View {
+        DSHPendingApprovalCard(
+            approval: approval,
+            onRespond: { approved in
+                Task { await host.respondToApproval(id: approval.id, approved: approved) }
+            },
+            onApproveAndTrustSandbox: {
+                Task { await host.approveAndSwitchToAutoReview(id: approval.id) }
+            },
+            onApproveSessionLease: {
+                Task { await host.respondToApprovalWithLease(id: approval.id) }
+            }
+        )
+        .disabled(host.inFlightRequestIDs.contains(approval.id))
+    }
+
+    @ViewBuilder
+    private var conversationPendingSection: some View {
         ForEach(host.pendingDSHQuestions.filter { $0.sessionId == activeSessionId }) { request in
             DSHUserQuestionCard(request: request) { answers in
                 Task { await host.respondToDSHQuestion(id: request.id, answers: answers) }
@@ -1320,6 +1357,13 @@ public struct ChatView: View {
 
     @ViewBuilder
     private var conversationFooterNotices: some View {
+        if host.runtimeRecovering {
+            DSBannerCard(
+                icon: "arrow.clockwise", tint: DSTheme.warning,
+                message: "DSH 引擎刚刚退出，正在恢复。已收到的内容保留，原请求不会自动重发。"
+            )
+            .padding(.horizontal, 12)
+        }
         if let budgetWarn = CostBudgetGovernor.shared.activeBudgetWarning {
             DSBannerCard(
                 icon: "dollarsign.circle.fill",
@@ -1332,14 +1376,44 @@ public struct ChatView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
         }
-        if host.lastErrorSessionId == activeSessionId, let errMsg = host.lastStreamError, !host.isSessionStreaming(activeSessionId) {
+        if host.unconfirmedSubmissionSessions.contains(activeSessionId) {
+            DSBannerCard(
+                icon: "clock", tint: DSTheme.warning,
+                message: "尚未收到发送回执，仍在等待原请求，请不要重复发送。"
+            )
+            .padding(.horizontal, 12)
+        }
+        if let requestId = host.retryRequests[activeSessionId] {
+            DSBannerCard(
+                icon: "arrow.clockwise", tint: DSTheme.warning,
+                message: host.retryReceiptErrors.contains(requestId)
+                    ? "未收到重试回执。可再次提交同一个请求，不会重复启动。"
+                    : "模型请求中断。可在两分钟内重试本回合的模型步骤。已输出的片段保留，重试后仅生成文字。",
+                actionTitle: host.submittingRetryIDs.contains(requestId) ? "正在提交…" : "重试本步"
+            ) {
+                let sessionId = activeSessionId
+                Task { await host.retryModelStep(sessionId: sessionId, requestId: requestId) }
+            }
+            .disabled(host.submittingRetryIDs.contains(requestId))
+            .padding(.horizontal, 12)
+        } else if host.runtimeInterruptedSessions.contains(activeSessionId), !host.runtimeRecovering {
+            DSBannerCard(
+                icon: "exclamationmark.triangle.fill", tint: DSTheme.warning,
+                message: "这个回合因 DSH 引擎退出而中断，未自动重发。可核对已收到的内容后准备续写草稿。",
+                actionTitle: "准备草稿"
+            ) {
+                prepareContinuationDraft(after: sessionMessages.last)
+            }
+            .padding(.horizontal, 12)
+        } else if !host.runtimeRecovering, host.lastErrorSessionId == activeSessionId,
+                  let errMsg = host.lastStreamError, !host.isSessionStreaming(activeSessionId) {
             DSBannerCard(
                 icon: "exclamationmark.triangle.fill",
                 tint: DSTheme.danger,
-                message: errMsg,
-                actionTitle: "重试"
+                message: errMsg + " 当前回合已结束，可编辑草稿后在本会话继续。",
+                actionTitle: "准备草稿"
             ) {
-                Task { await host.regenerateLastReply(sessionId: activeSessionId, model: selectedModel) }
+                prepareContinuationDraft(after: sessionMessages.last)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
@@ -1392,9 +1466,11 @@ public struct ChatView: View {
                 currentSection: activeSectionTitle.isEmpty ? (latestHeadings.first?.title ?? "章节导航") : activeSectionTitle,
                 headings: latestHeadings,
                 onJumpTop: {
+                    followsLiveOutput = false
                     withAnimation { proxy.scrollTo("chat_top", anchor: .top) }
                 },
                 onJumpHeading: { heading in
+                    followsLiveOutput = false
                     activeSectionTitle = heading.title
                     let targetId = sessionMessages.last(where: { $0.role == "assistant" })?.id ?? "chat_bottom"
                     withAnimation { proxy.scrollTo(targetId, anchor: .top) }
@@ -1409,6 +1485,7 @@ public struct ChatView: View {
         guard let messageID = pendingSearchMessageID,
               sessionMessages.contains(where: { $0.id == messageID }) else { return false }
         pendingSearchMessageID = nil
+        followsLiveOutput = false
         Task { @MainActor in
             await Task.yield()
             withAnimation(.easeInOut(duration: 0.25)) {
@@ -1416,6 +1493,23 @@ public struct ChatView: View {
             }
         }
         return true
+    }
+
+    private func prepareContinuationDraft(after message: ChatMessageItem?) {
+        guard input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            actionStatus = "输入框已有草稿，请先编辑或保存。"
+            return
+        }
+        if let message, message.role == "assistant" {
+            let tail = String(message.content.suffix(1200))
+            input = "请根据本会话的记录继续文字回答。已输出片段：\n" + tail
+                + "\n请接着回答。如需继续执行工具，请先列出待核实的操作。"
+        } else {
+            guard let message, message.role == "user" else { return }
+            input = "请核对前一轮的进度并继续文字回答。原问题：\n" + String(message.content.prefix(1600))
+                + "\n如有工具操作，请先说明其已知结果和仍需确认的事项。"
+        }
+        actionStatus = "请核对草稿和已执行的操作，确认后再发送。"
     }
 
     private var starterPrompts: [(icon: String, tint: Color, text: String)] {
@@ -1483,6 +1577,7 @@ public struct ChatView: View {
             VStack(spacing: 8) {
                 ForEach(starterPrompts, id: \.text) { item in
                     Button {
+                        followsLiveOutput = true
                         DSHaptics.impact(.light)
                         Task { await host.sendMessage(sessionId: activeSessionId, text: item.text, model: selectedModel) }
                     } label: {
@@ -1546,17 +1641,11 @@ public struct ChatView: View {
             if msg.incomplete == true {
                 HStack(spacing: 8) {
                     DSStatusBadge("回复未完成", color: DSTheme.warning, icon: "exclamationmark.circle")
-                    if !isUser && !host.isSessionStreaming(activeSessionId) && msg.id == sessionMessages.last(where: { $0.role == "assistant" })?.id {
+                    if !isUser && !host.isSessionStreaming(activeSessionId) && msg.id == sessionMessages.last?.id {
                         Button {
-                            Task {
-                                await host.sendMessage(
-                                    sessionId: activeSessionId,
-                                    text: "请从刚才中断的位置继续完成上面的回答，不要重复已输出的内容。",
-                                    model: selectedModel
-                                )
-                            }
+                            prepareContinuationDraft(after: msg)
                         } label: {
-                            Label("继续生成", systemImage: "play.circle.fill")
+                            Label("准备续写草稿", systemImage: "play.circle.fill")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
@@ -1589,7 +1678,7 @@ public struct ChatView: View {
                 }
             }
 
-            DSMarkdownText(msg.content)
+            DSMarkdownText(isUser ? msg.content : DSChatControlText.assistantDisplay(msg.content))
                 .equatable()
                 .contextMenu {
                     if isUser && !host.isSessionStreaming(activeSessionId) {
@@ -1651,17 +1740,11 @@ public struct ChatView: View {
                         }
                     }
                     if !isUser && !host.isSessionStreaming(activeSessionId) {
-                        if msg.incomplete == true {
+                        if msg.incomplete == true && msg.id == sessionMessages.last?.id {
                             Button {
-                                Task {
-                                    await host.sendMessage(
-                                        sessionId: activeSessionId,
-                                        text: "请从刚才中断的位置继续完成上面的回答，不要重复已输出的内容。",
-                                        model: selectedModel
-                                    )
-                                }
+                                prepareContinuationDraft(after: msg)
                             } label: {
-                                Label("继续生成", systemImage: "play.circle")
+                                Label("准备续写草稿", systemImage: "play.circle")
                             }
                         }
                         Button {
@@ -2027,10 +2110,20 @@ public struct ChatView: View {
                         Image(systemName: "text.line.first.and.arrowtriangle.forward")
                             .font(.caption)
                             .foregroundColor(DSTheme.brand)
-                        Text("待发送队列（\(queuedRows.count)）· 当前回合结束后自动发出")
+                        Text(host.isSessionStreaming(activeSessionId)
+                             ? "待发送队列（\(queuedRows.count)）· 本轮成功完成后发送"
+                             : "待发送队列（\(queuedRows.count)）· 已暂停")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        if !host.isSessionStreaming(activeSessionId) {
+                            Button("发送首条") {
+                                let sessionId = activeSessionId
+                                followsLiveOutput = true
+                                Task { await host.sendNextQueuedSubmission(sessionId: sessionId) }
+                            }
+                            .disabled(!host.canSendChat || submittingSessionIDs.contains(activeSessionId))
+                        }
                     }
                     ForEach(queuedRows) { row in
                         HStack(spacing: 8) {
@@ -2044,8 +2137,10 @@ public struct ChatView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Button("插话") {
-                                Task { await host.steerQueuedSubmission(sessionId: activeSessionId, id: row.id) }
+                                let sessionId = activeSessionId
+                                Task { await host.steerQueuedSubmission(sessionId: sessionId, id: row.id) }
                             }
+                            .disabled(!host.isSessionStreaming(activeSessionId) || !row.attachments.isEmpty || !row.imagePaths.isEmpty)
                             .font(.caption2.weight(.semibold))
                             .buttonStyle(.bordered)
                             .tint(.orange)
@@ -2053,8 +2148,17 @@ public struct ChatView: View {
                                 if let withdrawn = host.cancelQueuedSubmission(sessionId: activeSessionId, id: row.id) {
                                     if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         input = withdrawn.rawInputText
-                                    } else {
+                                    } else if !withdrawn.rawInputText.isEmpty {
                                         input = withdrawn.rawInputText + "\n" + input
+                                    }
+                                    let restoredFiles = withdrawn.attachmentPaths.compactMap { path in
+                                        host.resolveWorkspaceDocumentURL(from: host.workspaceFileURL(relativePath: path))
+                                    }
+                                    for file in restoredFiles where !attachedFiles.contains(where: { $0.relativePath == file.relativePath }) {
+                                        attachedFiles.append(file)
+                                    }
+                                    if restoredFiles.count < withdrawn.attachmentPaths.count {
+                                        actionStatus = "部分附件已移出工作区，未能恢复。"
                                     }
                                 }
                             } label: {
@@ -2229,26 +2333,29 @@ public struct ChatView: View {
 
                     if host.isSessionStreaming(activeSessionId) {
                         let busyText = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !busyText.isEmpty || !attachedFiles.isEmpty {
+                        if !submittingSessionIDs.contains(activeSessionId), !busyText.isEmpty || !attachedFiles.isEmpty {
                             Button {
                                 let rawText = busyText
                                 let attachmentPrefix = attachedFiles.map { $0.promptPrefix() }.joined()
-                                let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"]
+                                let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
                                 let imagePaths = attachedFiles
                                     .filter { imageExts.contains(URL(fileURLWithPath: $0.relativePath).pathExtension.lowercased()) }
                                     .map { $0.relativePath }
                                 let names = attachedFiles.map { $0.fileName }
-                                let payload = attachmentPrefix + rawText
-                                input = ""
-                                attachedFiles.removeAll()
-                                host.enqueueMessage(
+                                let paths = attachedFiles.map(\.relativePath)
+                                let payload = attachmentPrefix + (rawText.isEmpty ? "请查看我刚附加的工作区文件。" : rawText)
+                                if host.enqueueMessage(
                                     sessionId: activeSessionId,
                                     text: payload,
                                     rawInputText: rawText,
                                     model: selectedModel,
                                     imagePaths: imagePaths,
+                                    attachmentPaths: paths,
                                     attachments: names
-                                )
+                                ) != nil {
+                                    input = ""
+                                    attachedFiles.removeAll()
+                                }
                             } label: {
                                 Image(systemName: "clock.arrow.circlepath")
                                     .font(.system(size: 20))
@@ -2256,11 +2363,17 @@ public struct ChatView: View {
                             }
                             .help("排队发送（当前回合结束后自动发出）")
 
-                            if !busyText.isEmpty {
+                            if !busyText.isEmpty, attachedFiles.isEmpty {
                                 Button {
-                                    let toSend = busyText
-                                    input = ""
-                                    Task { await host.steerActiveTurn(sessionId: activeSessionId, text: toSend, model: selectedModel) }
+                                    let sessionId = activeSessionId
+                                    let raw = input
+                                    Task {
+                                        if await host.steerActiveTurn(sessionId: sessionId, text: busyText) {
+                                            if activeSessionId == sessionId, input == raw { input = "" }
+                                        } else if activeSessionId == sessionId {
+                                            actionStatus = "未确认插话，原回合未停止。请核对进度后再操作。"
+                                        }
+                                    }
                                 } label: {
                                     Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
                                         .font(.system(size: 24))
@@ -2277,7 +2390,8 @@ public struct ChatView: View {
                                 .foregroundColor(DSTheme.danger)
                         }
                     } else {
-                        let canSend = !(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty)
+                        let canSend = !submittingSessionIDs.contains(activeSessionId)
+                            && !(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachedFiles.isEmpty)
                         Button {
                             speechInput.stop()
                             let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2378,11 +2492,32 @@ public struct ChatView: View {
                             let prefix = planPrefix + refPrefix + attachmentPrefix
                             let body = text.isEmpty ? "请查看我刚附加的工作区文件。" : text
                             let payload = prefix + body
+                            let sessionId = activeSessionId
+                            let raw = input
+                            let sentAttachmentIDs = Set(attachedFiles.map(\.id))
+                            let referenceID = referencedBot?.id
+                            let model = selectedModel
+                            guard submittingSessionIDs.insert(sessionId).inserted else { return }
                             showCommandPalette = false
-                            input = ""
-                            attachedFiles.removeAll()
-                            referencedBot = nil
-                            Task { await host.sendMessage(sessionId: activeSessionId, text: payload, model: selectedModel, imagePaths: imagePaths) }
+                            followsLiveOutput = true
+                            Task {
+                                defer { submittingSessionIDs.remove(sessionId) }
+                                guard await host.sendMessage(sessionId: sessionId, text: payload, model: model, imagePaths: imagePaths) else {
+                                    if activeSessionId == sessionId {
+                                        actionStatus = "消息未提交，文字和附件仍在草稿中。"
+                                    }
+                                    return
+                                }
+                                if activeSessionId == sessionId, input == raw {
+                                    input = ""
+                                } else if activeSessionId != sessionId, host.draftInput(for: sessionId) == raw {
+                                    host.setDraftInput("", for: sessionId, isPrivate: liveBot.isPrivate)
+                                }
+                                attachmentsBySession[sessionId]?.removeAll { sentAttachmentIDs.contains($0.id) }
+                                if referencesBySession[sessionId]?.id == referenceID {
+                                    referencesBySession.removeValue(forKey: sessionId)
+                                }
+                            }
                         } label: {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 13, weight: .bold))
@@ -2393,7 +2528,7 @@ public struct ChatView: View {
                                         .fill(canSend ? DSTheme.brand : Color.secondary.opacity(0.18))
                                 )
                         }
-                        .disabled(host.state != .ready || host.isSessionStreaming(activeSessionId) || !canSend)
+                        .disabled(!host.canSendChat || host.isSessionStreaming(activeSessionId) || !canSend)
                     }
                 }
             }
@@ -2491,21 +2626,23 @@ public struct ChatView: View {
 
     private func presentAttachmentPicker() {
         #if canImport(UIKit)
+        let sessionId = activeSessionId
         NativeDocumentPicker.present(allowsMultipleSelection: true) { urls in
-            guard !urls.isEmpty else { return }
+            guard !urls.isEmpty, !isLocked else { return }
             var addedCount = 0
             var lastError: String?
             for url in urls {
                 do {
                     let imported = try host.importFileToWorkspace(from: url)
-                    if !attachedFiles.contains(where: { $0.relativePath == imported.relativePath }) {
-                        attachedFiles.append(imported)
+                    if attachmentsBySession[sessionId]?.contains(where: { $0.relativePath == imported.relativePath }) != true {
+                        attachmentsBySession[sessionId, default: []].append(imported)
                     }
                     addedCount += 1
                 } catch {
                     lastError = error.localizedDescription
                 }
             }
+            guard activeSessionId == sessionId else { return }
             if addedCount > 0 {
                 actionStatus = addedCount == 1
                     ? "已附加：files/\(attachedFiles.last?.relativePath ?? "")"

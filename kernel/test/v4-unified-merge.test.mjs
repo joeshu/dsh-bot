@@ -80,12 +80,16 @@ test('Unified-1: wireV4LLMHooks wires CostTracker, ProviderRouter, KnowledgeRAG,
     systemPrompt: 'You are dsh-bot.',
     prompt: 'Check Alpine v3.23 ripgrep SHA-256 with key sk-1234567890abcdefghijklmnop',
   }
+  const initialProviderBaseURL = runtime.providerBaseURL
+  const initialEnvEndpoint = process.env.DS_BOT_PROVIDER_BASE_URL
   ctx.emit('llm/request', reqPayload)
+  assert.equal(process.env.DS_BOT_PROVIDER_BASE_URL, initialEnvEndpoint)
 
-  // ProviderRouter resolved custom session binding and synced runtime.providerBaseURL
+  // ProviderRouter labels the request without changing the endpoint of another turn.
   assert.equal(reqPayload.route.providerId, 'openai-custom')
   assert.equal(reqPayload.model, 'gpt-4o-mini')
-  assert.equal(runtime.providerBaseURL, 'https://api.example-openai.test/v1')
+  assert.equal(reqPayload.providerBaseURL, 'https://api.example-openai.test/v1')
+  assert.equal(runtime.providerBaseURL, initialProviderBaseURL)
 
   // KnowledgeRAG injected citations
   assert.ok(Array.isArray(reqPayload.ragCitations) && reqPayload.ragCitations.length >= 1)

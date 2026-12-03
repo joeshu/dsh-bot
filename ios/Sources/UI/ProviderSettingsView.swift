@@ -770,6 +770,8 @@ public struct ModelPickerSheet: View {
 
     @State private var providers: [LLMProviderRecord] = []
     @State private var keyConfiguredById: [String: Bool] = [:]
+    @State private var modelBindFailed = false
+    @State private var bindingModel = false
     @State private var currentModel = ""
     @State private var currentProviderId = ""
     @State private var searchQuery = ""
@@ -840,8 +842,17 @@ public struct ModelPickerSheet: View {
     }
 
     private func selectModel(_ model: String, on provider: LLMProviderRecord, alsoSetGlobalDefault: Bool = false) {
+        guard !bindingModel else { return }
+        bindingModel = true
         DSHaptics.impact(.light)
         Task {
+            defer { bindingModel = false }
+            guard await host.bindSessionModel(
+                sessionId: sessionId, providerId: provider.id, model: model, models: provider.models
+            ) else {
+                modelBindFailed = true
+                return
+            }
             if alsoSetGlobalDefault {
                 await host.upsertLLMProvider(
                     id: provider.id,
@@ -853,13 +864,6 @@ public struct ModelPickerSheet: View {
                 )
                 host.applyModelToAllBots(model)
             }
-            await host.bindSessionModel(
-                sessionId: sessionId,
-                providerId: provider.id,
-                model: model,
-                baseUrl: provider.baseUrl,
-                models: provider.models
-            )
             onSelected(provider.id, model)
             dismiss()
         }
@@ -947,6 +951,10 @@ public struct ModelPickerSheet: View {
     public var body: some View {
         NavigationStack {
             List {
+                if modelBindFailed {
+                    Text("未确认模型切换，请检查服务商配置后重试。")
+                        .foregroundStyle(DSTheme.danger)
+                }
                 if !favoriteEntries.isEmpty {
                     Section("常用模型（一键切换）") {
                         ForEach(favoriteEntries) { entry in

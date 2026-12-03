@@ -720,6 +720,7 @@ public final class StreamingTurnState: ObservableObject {
     private var segCurrentBlockLines: [String] = []
     private var segPendingLineBuffer = ""
     private var activeThinkingStartedAt: Date? = nil
+    private var recordedToolCallIDs: Set<String> = []
     private var nextSegmentCounter: Int = 0
 
     public init() {}
@@ -747,6 +748,7 @@ public final class StreamingTurnState: ObservableObject {
         self.resetSegmentTextParser()
         self.activeThinkingStartedAt = nil
         self.nextSegmentCounter = 0
+        self.recordedToolCallIDs.removeAll()
     }
 
     private func resetSegmentTextParser() {
@@ -805,7 +807,9 @@ public final class StreamingTurnState: ObservableObject {
     /// Records a tool call at its exact chronological position in the turn timeline,
     /// sealing any preceding thinking or speech segment first.
     public func recordToolCall(callId: String) {
-        guard !callId.isEmpty else { return }
+        // A completion updates the existing card even if the next answer has begun.
+        // It must not seal or split that answer a second time.
+        guard !callId.isEmpty, recordedToolCallIDs.insert(callId).inserted else { return }
         if let lastIndex = segments.indices.last,
            case .toolGroup(var ids) = segments[lastIndex].kind {
             if !ids.contains(callId) {
@@ -994,6 +998,7 @@ public final class StreamingTurnState: ObservableObject {
         liveTail = ""
         reasoning = ""
         segments = []
+        recordedToolCallIDs.removeAll()
         phase = .connecting
         firstTokenMs = nil
         charsPerSecond = 0

@@ -65,7 +65,7 @@ if (!allowNetwork) {
           const causeMsg = err?.cause?.code || err?.cause?.message || ''
           const detail = causeMsg ? ` (${causeMsg})` : ''
           throw new Error(
-            `${err?.message || 'fetch failed'}${detail}. Hint: on iOS behind a local MITM proxy (e.g. 198.18.x.x), Node Worker fetch may fail TLS/proxy checks — prefer web_fetch or python_exec(insecureTls: true) / dsbot_toolkit.http_request.`,
+            `${err?.message || 'fetch failed'}${detail}. Hint: assess DNS, transport, and certificate errors separately. Keep certificate verification enabled.`,
           )
         }
       },

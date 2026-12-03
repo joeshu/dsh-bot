@@ -53,7 +53,7 @@ test('UI-3: L0/L1/L2 approval tiers, 30-min session lease, and session.tools.unm
   assert.ok(cards.includes('onApproveSessionLease'))
   assert.ok(cards.includes('确认批准 [L2]'))
   assert.ok(host.includes('func respondToApprovalWithLease('))
-  assert.ok(host.includes('"outcome": "allowed-session"'))
+  assert.ok(host.includes('if sessionLease { params["outcome"] = "allowed-session" }'))
   assert.ok(host.includes('func unmountSessionTool('))
   assert.ok(entry.includes("outcome === 'allowed-session' ? 'allowed-session'"))
   assert.ok(entry.includes("rpc.handle('session.tools.unmount'"))

@@ -713,7 +713,8 @@ test('v3 governance: phase 3/4 full closure (SQLite attachment index, GitHub cat
 
   const repoRoot = join(__dirname, '..', '..')
   const transport = readFileSync(join(repoRoot, 'ios/Sources/Runtime/NodeRuntimeTransport.swift'), 'utf8')
-  assert.match(transport, /--max-old-space-size=(?:128|\\\(budget\.supervisorOldSpaceMB\))/)
+  assert.doesNotMatch(transport, /"--max-old-space-size=/)
+  assert.match(transport, /--worker-heap-mb=/)
   const ipc = readFileSync(join(repoRoot, 'ios/Sources/Runtime/IPCChannel.swift'), 'utf8')
   assert.match(ipc, /private var readOffset = 0/)
   const cost = readFileSync(join(repoRoot, 'ios/Sources/Runtime/CostAndBudgetGovernor.swift'), 'utf8')

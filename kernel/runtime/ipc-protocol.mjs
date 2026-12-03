@@ -21,6 +21,56 @@ export function encodeFrame(message) {
   return frame
 }
 
+// The complete replies remain in SQLite. Only bounded previews cross the completion IPC.
+const CHAT_DONE_TEXT_LIMIT = 128 * 1024
+const CHAT_DONE_ROWS = 64
+function safeTextPrefix(value, cap) {
+  let end = Math.min(value.length, cap)
+  if (end < value.length && end > 0 && /[\uD800-\uDBFF]/.test(value[end - 1])) end -= 1
+  return value.slice(0, end)
+}
+
+export function* projectChatDeltas(content, reasoning) {
+  const limit = 32 * 1024
+  let offset = 0
+  while (offset < reasoning.length) {
+    const part = safeTextPrefix(reasoning.slice(offset, offset + limit + 1), limit)
+    offset += part.length
+    yield { reasoning: part, content: '' }
+  }
+  offset = 0
+  while (offset < content.length) {
+    const part = safeTextPrefix(content.slice(offset, offset + limit + 1), limit)
+    offset += part.length
+    yield { content: part, reasoning: '' }
+  }
+}
+
+export function projectChatCompletion(rows) {
+  const used = rows.reduce((n, row) => n + row.content.length + row.reasoning.length, 0)
+  if (used <= CHAT_DONE_TEXT_LIMIT && rows.length <= CHAT_DONE_ROWS) {
+    return {
+      assistantMessages: rows,
+      finalContent: rows.map((r) => r.content).filter(Boolean).join('\n\n'),
+      finalReasoning: rows.map((r) => r.reasoning).filter(Boolean).join('\n\n'),
+    }
+  }
+  let remaining = CHAT_DONE_TEXT_LIMIT
+  const previews = []
+  for (const row of rows.slice(-CHAT_DONE_ROWS).reverse()) {
+    if (remaining <= 0) break
+    const content = safeTextPrefix(row.content, remaining)
+    remaining -= content.length
+    const reasoning = safeTextPrefix(row.reasoning, remaining)
+    remaining -= reasoning.length
+    previews.push({
+      ...row, content, reasoning,
+      truncated: content.length !== row.content.length || reasoning.length !== row.reasoning.length,
+    })
+  }
+  return { assistantMessages: previews.reverse(), historyTrimmed: true }
+}
+
 /**
  * Incremental streaming frame decoder resilient to arbitrary TCP/IPC chunk boundaries.
  */
@@ -125,7 +175,14 @@ export class IPCRpcEndpoint {
       }, timeoutMs)
       this.#pending.set(id, { resolve, reject, timer, signal, abort })
       signal?.addEventListener('abort', abort, { once: true })
-      this.#send({ jsonrpc: '2.0', id, method, params })
+      try {
+        this.#send({ jsonrpc: '2.0', id, method, params })
+      } catch (error) {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+        this.#pending.delete(id)
+        reject(error)
+      }
     })
   }
 

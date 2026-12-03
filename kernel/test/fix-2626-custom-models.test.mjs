@@ -48,5 +48,5 @@ test('v2.6.26: ChatView uses unified ModelPickerSheet and preserves custom provi
 
   assert.ok(chatUI.includes('ModelPickerSheet('), 'ChatView must present unified ModelPickerSheet')
   assert.ok(chatUI.includes('sessionBoundRoutes[activeSessionId]'), 'ChatView must preserve bound custom model IDs without snapping back')
-  assert.ok(chatUI.includes('resolveSessionModelRoute(sessionId: activeSessionId)'), 'ChatView must hydrate bound route on session change')
+  assert.ok(chatUI.includes('resolveSessionModelRoute(sessionId: sessionId, requireExplicit: true)'), 'ChatView must hydrate bound route on session change')
 })

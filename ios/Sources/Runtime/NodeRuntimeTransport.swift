@@ -59,8 +59,10 @@ public final class NodeRuntimeTransport: IPCByteTransport, @unchecked Sendable {
             .replacingOccurrences(of: "=", with: "")
         let budget = MemoryGovernor.recommendedTriEngineBudget()
         let oldSpaceMB = budget.workerHeapMB
+        // A process-wide V8 heap flag also overrides the DSH Worker's isolate limit.
+        // The supervisor limits its request backlog; the Worker gets its own heap budget.
         var args = [
-            "node", "--no-warnings", "--expose-internals", "--max-old-space-size=\(budget.supervisorOldSpaceMB)", entry.path,
+            "node", "--no-warnings", "--expose-internals", entry.path,
             "--ipc-fd=\(nodeFD)",
             "--workspace=\(workspace.path)",
             "--database=\(database.path)",

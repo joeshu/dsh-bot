@@ -138,15 +138,17 @@ test('v2.6.25: node_exec worker supports workspace.write and workspace.read alia
   }
 })
 
-test('v2.6.25: Python runner uses executeDetailed for clean tracebacks and python_exec supports insecureTls', async () => {
+test('v2.6.25: Python runner uses executeDetailed for clean tracebacks and python_exec cannot toggle global TLS verification', async () => {
   const runnerSrc = await readFile(path.join(REPO_ROOT, 'ios', 'Sources', 'Runtime', 'EmbeddedPythonRunner.swift'), 'utf8')
   const hostSrc = await readFile(path.join(REPO_ROOT, 'ios', 'Sources', 'Runtime', 'LocalAgentHost.swift'), 'utf8')
   const pyToolSrc = await readFile(path.join(REPO_ROOT, 'kernel', 'runtime', 'ios-host-package', 'ios-python-tool.mjs'), 'utf8')
   assert.ok(runnerSrc.includes('public func executeDetailed('), 'EmbeddedPythonRunner must expose executeDetailed')
   assert.ok(hostSrc.includes('EmbeddedPythonRunner.shared.executeDetailed('), 'LocalAgentHost must call executeDetailed')
   assert.ok(hostSrc.includes('[Python Error (exit '), 'LocalAgentHost must format Python tracebacks cleanly without IPC -32000')
-  assert.ok(pyToolSrc.includes('insecureTls:'), 'python_exec must expose insecureTls parameter')
-  assert.ok(pyToolSrc.includes('_create_unverified_context'), 'python_exec insecureTls must configure unverified SSL context')
+  assert.ok(!pyToolSrc.includes('_create_unverified_context'), 'python_exec must not mutate process-wide TLS defaults')
+  assert.ok(!pyToolSrc.includes('insecureTls: {'), 'python_exec must not advertise a bypass')
+  assert.match(runnerSrc, /verify is not True/)
+  assert.match(runnerSrc, /tls_configuration/)
 })
 
 test('v2.6.25: ios_runtime_inspect scans disk/redteam SKILL.md directories and runtime guide reflects verified iSH rules', async () => {

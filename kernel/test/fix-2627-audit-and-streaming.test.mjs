@@ -138,7 +138,7 @@ test('v2.6.28-EnvAuditAndStreamPolish: APKINDEX D:/p: dependency resolver, node_
   const host = read('ios/Sources/Runtime/LocalAgentHost.swift')
   assert.ok(host.includes('var firstStreamTokenAt: Date?'), 'ActiveTurnContext must track firstStreamTokenAt')
   assert.ok(host.includes('compactApproval.hasPrefix("在隔离的")'), 'Approval liveToolSummary must strip verbose boilerplate prefix')
-  assert.ok(host.includes('private func respondToApprovalSilently('), 'Auto-approval must resolve silently without flashing pendingApprovals')
+  assert.ok(host.indexOf('await settleApproval(approval, approved: true)') < host.indexOf('pendingApprovals.append(approval)', host.indexOf('private func handleNativeApprovalNotification')), 'Auto-approval must resolve silently without flashing pendingApprovals')
   assert.ok(host.includes('public func resolveWorkspaceDocumentURL(from url: URL)'), 'LocalAgentHost must resolve chat document links')
 
   const chat = read('ios/Sources/UI/ChatView.swift')

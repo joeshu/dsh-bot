@@ -255,12 +255,15 @@ export class ProviderRouter {
           ? this.db.prepare('SELECT provider_id AS providerId, model FROM session_model_bindings WHERE session_id = ?').get(sessionId)
           : this.state.bindings[sessionId])
       : null
-    const provider = (binding && this.getProvider(binding.providerId))
+    const boundProvider = binding && this.getProvider(binding.providerId)
+    const isBound = Boolean(boundProvider?.models.includes(binding?.model))
+    const provider = (isBound ? boundProvider : undefined)
       ?? this.listProviders().find((p) => p.isDefault)
       ?? this.listProviders()[0]
-    const model = binding?.model ?? provider.models[0]
+    const model = isBound ? binding.model : provider.models[0]
     return {
       sessionId: sessionId ?? null,
+      isBound,
       providerId: provider.id,
       providerName: provider.name,
       protocol: provider.protocol,

@@ -53,7 +53,6 @@ function formatRagContext(citations = []) {
  */
 export function wireV4LLMHooks({
   ctx,
-  runtime = {},
   rpc = null,
   costTracker = null,
   providerRouter = null,
@@ -76,7 +75,7 @@ export function wireV4LLMHooks({
     hooks.push(event)
   }
 
-  // Shared helper: resolve session route & sync runtime.providerBaseURL
+  // Route metadata belongs to this request, never to the shared provider.
   const applySessionRoute = (payload = {}) => {
     if (!providerRouter || typeof providerRouter.resolveRoute !== 'function') return null
     const sessionId = String(payload.sessionId ?? payload.session?.id ?? 'main')
@@ -86,12 +85,8 @@ export function wireV4LLMHooks({
       payload.route = route
       if (!payload.providerId && route.providerId) payload.providerId = route.providerId
       if (!payload.model && route.model) payload.model = route.model
-      if (route.providerBaseURL) {
+      if (!payload.providerBaseURL && route.isBound && route.providerBaseURL) {
         payload.providerBaseURL = route.providerBaseURL
-        runtime.providerBaseURL = route.providerBaseURL
-        if (typeof process !== 'undefined' && process.env) {
-          process.env.DS_BOT_PROVIDER_BASE_URL = route.providerBaseURL
-        }
       }
       return route
     } catch (error) {

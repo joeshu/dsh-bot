@@ -2,6 +2,72 @@ import XCTest
 @testable import DSBotStandalone
 
 final class NativeRuntimeTests: XCTestCase {
+    func testAssistantSkillMarkersDoNotRenderAsToolCalls() {
+        let raw = """
+        正文第一行
+        <skill tool="docs">
+        Loading documentation skill to inspect the session.
+        </skill>
+        <skill: docs>
+        <skill: docs>
+        正文结尾
+        """
+        XCTAssertEqual(DSChatControlText.assistantDisplay(raw), "正文第一行\n正文结尾")
+        XCTAssertEqual(DSChatControlText.assistantDisplay("<skill tool=\"doc", live: true), "")
+        let literal = "~~~xml\n<skill tool=\"docs\">\n</skill>\n~~~"
+        XCTAssertEqual(DSChatControlText.assistantDisplay(literal), literal)
+        let realText = "<skill tool=\"docs\">\n实际结果应保留。\n</skill>"
+        XCTAssertEqual(DSChatControlText.assistantDisplay(realText), "实际结果应保留。")
+    }
+
+    @MainActor
+    func testLateToolCompletionCannotSplitAnInlineReference() {
+        let state = StreamingTurnState()
+        state.begin(sessionId: "bot-test")
+        state.recordToolCall(callId: "earlier")
+        state.appendContent("见辅助函数（L217")
+        let speechID = state.segments.last?.id
+
+        state.recordToolCall(callId: "earlier")
+        state.appendContent("0）以及 L3396。")
+
+        XCTAssertEqual(state.segments.count, 2)
+        XCTAssertEqual(state.segments.last?.id, speechID)
+        XCTAssertEqual(state.content, "见辅助函数（L2170）以及 L3396。")
+        if case let .text(text, _, _, complete)? = state.segments.last?.kind {
+            XCTAssertEqual(text, state.content)
+            XCTAssertFalse(complete)
+        } else {
+            XCTFail("Expected one continuous speech segment")
+        }
+
+        state.recordToolCall(callId: "new")
+        state.appendContent("工具之后的新回复。")
+        XCTAssertEqual(state.segments.count, 4, "A real new tool is a boundary")
+        state.sealLastSegmentIfNeeded()
+        state.appendContent("从失败的模型步骤重新生成。")
+        XCTAssertEqual(state.segments.count, 5, "A real retry remains a boundary")
+    }
+
+    @MainActor
+    func testSeparatePersistedToolCallsKeepSeparateGroups() {
+        let state = StreamingTurnState()
+        state.begin(sessionId: "local-review")
+        // The kernel derives these from two log positions even for the same provider call ID.
+        state.recordToolCall(callId: "dsh-tool-14")
+        state.appendContent("第一步。")
+        state.recordToolCall(callId: "dsh-tool-19")
+        state.appendContent("第二步。")
+        state.recordToolCall(callId: "dsh-tool-14")
+        state.appendContent("仍是第二步。")
+        let groups = state.segments.compactMap { segment -> [String]? in
+            if case .toolGroup(let ids) = segment.kind { return ids }
+            return nil
+        }
+        XCTAssertEqual(groups, [["dsh-tool-14"], ["dsh-tool-19"]])
+        XCTAssertEqual(state.segments.count, 4)
+    }
+
     func testIPCDecoderHandlesFragmentedAndAlignedFrames() throws {
         let frames = try ["agent.info", "usage.summary"].map {
             try IPCFrameCodec.encode(["jsonrpc": "2.0", "id": 1, "method": $0])

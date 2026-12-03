@@ -51,6 +51,8 @@ public struct QueueRow: Identifiable, Equatable, Sendable {
     public var model: String
     /// Attached workspace image paths to forward on dispatch.
     public var imagePaths: [String]
+    /// Workspace paths for restoring all files (not just images) to the composer.
+    public var attachmentPaths: [String]
     /// Display preview line for the queue dock.
     public var preview: String
     /// Attachment file names for compact badges in the queue dock.
@@ -65,6 +67,7 @@ public struct QueueRow: Identifiable, Equatable, Sendable {
         rawInputText: String,
         model: String,
         imagePaths: [String] = [],
+        attachmentPaths: [String] = [],
         attachments: [String] = [],
         isPrivate: Bool = false,
         createdAt: Date = Date()
@@ -74,6 +77,7 @@ public struct QueueRow: Identifiable, Equatable, Sendable {
         self.rawInputText = rawInputText
         self.model = model
         self.imagePaths = imagePaths
+        self.attachmentPaths = attachmentPaths
         let compact = rawInputText
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)

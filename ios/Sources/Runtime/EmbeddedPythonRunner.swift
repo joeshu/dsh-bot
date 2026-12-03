@@ -179,7 +179,7 @@ public actor EmbeddedPythonRunner {
         }.value
     }
 
-    private static let toolkitVersionMarker = "# dsbot_toolkit v2"
+    private static let toolkitVersionMarker = "# dsbot_toolkit v3"
 
     /// Idempotently writes the pure-Python `dsbot_toolkit.py` helper module into `site-packages/`
     /// so `python_exec` and `python_job_start` have zero-dependency host HTTP/HTTPS, DNS, concurrent
@@ -201,6 +201,7 @@ public actor EmbeddedPythonRunner {
         import socket
         import ssl
         import urllib.error
+        import urllib.parse
         import urllib.request
 
         WORKSPACE = os.environ.get("WORKSPACE") or os.getcwd()
@@ -223,52 +224,102 @@ public actor EmbeddedPythonRunner {
             addrs = sorted({info[4][0] for info in infos if info and len(info) > 4})
             return {"host": str(host), "addresses": addrs}
 
-        def _build_ssl_context(verify=True):
-            if not verify:
-                return ssl._create_unverified_context()
-            cafile = os.environ.get("SSL_CERT_FILE") or None
-            if not cafile:
-                try:
-                    import certifi
-                    cafile = certifi.where()
-                except Exception:
-                    cafile = "/etc/ssl/cert.pem" if os.path.exists("/etc/ssl/cert.pem") else None
-            return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+        def _build_ssl_context():
+            cafile = os.environ.get("SSL_CERT_FILE")
+            if cafile:
+                return ssl.create_default_context(cafile=cafile)
+            context = ssl.create_default_context()
+            try:
+                import certifi
+            except ImportError:
+                return context
+            context.load_verify_locations(cafile=certifi.where())
+            return context
+
+        def _has_credentials(headers):
+            return any(str(k).lower() in {"authorization", "proxy-authorization", "cookie", "x-api-key", "api-key"}
+                       for k in headers)
+
+        class _BlockedRedirect(Exception):
+            pass
+
+        class _VerifiedRedirects(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                source = urllib.parse.urlsplit(req.full_url)
+                target = urllib.parse.urlsplit(newurl)
+                if target.scheme not in {"http", "https"} or target.username is not None:
+                    raise _BlockedRedirect("Unsupported redirect target.")
+                if source.scheme == "https" and target.scheme != "https":
+                    raise _BlockedRedirect("HTTPS downgrade refused.")
+                origin = lambda u: (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
+                if origin(source) != origin(target) and _has_credentials(dict(req.header_items())):
+                    raise _BlockedRedirect("Cross-origin redirect with credentials refused.")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        def _http_failure(url, kind, error, hint=None):
+            out = {"ok": False, "status": 0, "url": str(url), "headers": {}, "body": "",
+                   "error": str(error), "error_kind": kind}
+            if kind == "tls_certificate":
+                out["tls_verify_failed"] = True
+            if hint:
+                out["hint"] = hint
+            return out
 
         def http_request(url, method="GET", headers=None, data=None, timeout=15, verify=True, max_bytes=262144):
+            if verify is not True:
+                return _http_failure(url, "tls_verification_required", "TLS verification cannot be disabled in this helper.")
             req_headers = {"User-Agent": "DS-Bot-iOS/2.6 Python-Toolkit"}
             if isinstance(headers, dict):
                 req_headers.update(headers)
-            payload = data.encode("utf-8") if isinstance(data, str) else data
-            req = urllib.request.Request(str(url), data=payload, headers=req_headers, method=str(method or "GET").upper())
-            ctx = _build_ssl_context(verify=verify)
             try:
-                with urllib.request.urlopen(req, timeout=float(timeout), context=ctx) as resp:
-                    raw = resp.read(int(max_bytes))
+                target = urllib.parse.urlsplit(str(url))
+                if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
+                    raise ValueError("Use an HTTP(S) URL with a hostname and without user information.")
+                if target.scheme != "https" and _has_credentials(req_headers):
+                    raise ValueError("Credential headers require HTTPS.")
+                payload = data.encode("utf-8") if isinstance(data, str) else data
+                req = urllib.request.Request(str(url), data=payload, headers=req_headers, method=str(method or "GET").upper())
+                limit = max(0, min(int(max_bytes), 4 * 1024 * 1024))
+                seconds = float(timeout)
+                if not 0 < seconds <= 90:
+                    raise ValueError("HTTP timeout must be greater than 0 and no more than 90 seconds.")
+            except (ValueError, TypeError, OverflowError) as exc:
+                return _http_failure(url, "invalid_request", exc)
+            try:
+                context = _build_ssl_context() if target.scheme == "https" else None
+            except (OSError, ValueError) as exc:
+                return _http_failure(url, "tls_configuration", exc, "Check the configured certificate trust bundle.")
+            try:
+                opener = urllib.request.build_opener(_VerifiedRedirects(), urllib.request.HTTPSHandler(context=context))
+                with opener.open(req, timeout=seconds) as resp:
                     return {
-                        "ok": True,
-                        "status": resp.status,
-                        "url": resp.geturl(),
+                        "ok": True, "status": resp.status, "url": resp.geturl(),
                         "headers": dict(resp.headers.items()),
-                        "body": raw.decode("utf-8", errors="replace"),
+                        "body": resp.read(limit).decode("utf-8", errors="replace"),
                     }
+            except _BlockedRedirect as exc:
+                return _http_failure(url, "redirect_blocked", exc)
             except urllib.error.HTTPError as exc:
-                raw = exc.read(int(max_bytes)) if hasattr(exc, "read") else b""
-                return {
-                    "ok": False,
-                    "status": exc.code,
-                    "url": str(url),
-                    "headers": dict(exc.headers.items()) if exc.headers else {},
-                    "body": raw.decode("utf-8", errors="replace"),
-                    "error": str(exc),
-                }
+                with exc:
+                    raw = exc.read(limit)
+                    return {
+                        "ok": False, "status": exc.code, "url": exc.geturl(),
+                        "headers": dict(exc.headers.items()) if exc.headers else {},
+                        "body": raw.decode("utf-8", errors="replace"),
+                        "error": str(exc), "error_kind": "http_status",
+                    }
             except Exception as exc:
-                err_str = str(exc)
-                out = {"ok": False, "status": 0, "url": str(url), "headers": {}, "body": "", "error": err_str}
-                if verify and ("CERTIFICATE_VERIFY_FAILED" in err_str or "SSLCertVerificationError" in err_str):
-                    out["tls_verify_failed"] = True
-                    out["hint"] = "Install certifi via python_pkg or pass verify=False explicitly if behind a local MITM proxy."
-                return out
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    return _http_failure(url, "tls_certificate", reason,
+                        "Certificate trust or identity verification failed. Check the configured trust roots and server chain; this does not identify a proxy or a network outage.")
+                if isinstance(reason, ssl.SSLError):
+                    return _http_failure(url, "tls_handshake", reason)
+                if isinstance(reason, (TimeoutError, socket.timeout)):
+                    return _http_failure(url, "timeout", reason)
+                if isinstance(reason, socket.gaierror):
+                    return _http_failure(url, "dns", reason)
+                return _http_failure(url, "transport", reason)
 
         def http_head(url, headers=None, timeout=10, verify=True):
             return http_request(url, method="HEAD", headers=headers, timeout=timeout, verify=verify, max_bytes=0)
@@ -280,7 +331,10 @@ public actor EmbeddedPythonRunner {
                 res = http_request(base + rel, method="GET", timeout=timeout, verify=verify, max_bytes=8192)
                 m = re.search(r"<title[^>]*>(.*?)</title>", res.get("body", ""), re.I | re.S)
                 title = re.sub(r"\\s+", " ", m.group(1)).strip()[:120] if m else ""
-                return {"path": rel, "status": res.get("status", 0), "length": len(res.get("body", "")), "title": title}
+                row = {"path": rel, "status": res.get("status", 0), "length": len(res.get("body", "")), "title": title}
+                if res.get("error_kind"):
+                    row["error_kind"] = res["error_kind"]
+                return row
             workers = max(1, min(int(concurrency), len(path_list) or 1, 20))
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 rows = list(pool.map(_probe, path_list))

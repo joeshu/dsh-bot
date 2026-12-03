@@ -1,3 +1,5 @@
+import { getHeapStatistics } from 'node:v8'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
@@ -27,8 +29,9 @@ import { mountIOSTerminalJobTool, dispatchTerminalJobChunk } from '@dsbot/dsh-io
 import { mountIOSScheduleTools, iosSchedulePublicTask, iosScheduleTaskVisible } from '@dsbot/dsh-ios-host/ios-schedule-tools'
 import { isIOSPrivateSessionId } from '@dsbot/dsh-ios-host/private-session-access'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { IPCRpcEndpoint } from './ipc-protocol.mjs'
+import { assembleAssistantStream, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { IPCRpcEndpoint, projectChatCompletion, projectChatDeltas } from './ipc-protocol.mjs'
+import { ChatToolCalls, chatToolID, chatToolOutcome } from './chat-tool-outcome.mjs'
 import { SessionLifecycleManager } from './session-tool-registry.mjs'
 import { LazyHydrator } from './lazy-hydrator.mjs'
 import { ToolSearchEngine, buildDeferredDeclarations } from './tool-search.mjs'
@@ -167,10 +170,13 @@ const runtime = {
   apiBaseURL: API_BASE,
   providerBaseURL: undefined,
   providerFiber: undefined,
+  providerCatalogSyncInProgress: false,
   profile: undefined,
   profileShutdown: undefined,
   pluginManager: undefined,
   activeAgents: new Map(),
+  evictingAgents: new Set(),
+  mutatingSessionHistory: new Set(),
   allAgentHandles: new Map(),
   botPolicies: new Map(),
   activeTurns: new Map(),
@@ -184,7 +190,8 @@ const runtime = {
   shuttingDown: false,
   readySent: false,
   pluginMutationInProgress: false,
-  preparingTurn: undefined,
+  preparingTurns: new Map(),
+  preparationTail: Promise.resolve(),
   profileRestartRequired: false,
   activePlugins: [],
   activePluginRows: [],
@@ -353,6 +360,24 @@ export function flattenToolSchema(schema, defs = undefined, depth = 0) {
   return out
 }
 
+function assistantHistoryRow(event, botId) {
+  const failedAttempt = event.type === 'assistant/attempt'
+  const blocks = failedAttempt
+    ? assembleAssistantStream(event.data.stream ?? []).interruptedBlocks()
+    : event.data.message?.content
+  const content = messageText(blocks)
+  const reasoning = Array.isArray(blocks)
+    ? blocks.map((block) => block?.type === 'reasoning' ? block.text : block?.type === 'thinking' ? block.thinking : '').join('')
+    : ''
+  if (!content && !reasoning) return undefined
+  return {
+    id: event.data.message?.id ?? `assistant-${event.seq}`,
+    sessionId: botId, role: 'assistant', content, reasoning,
+    incomplete: failedAttempt || event.data.interrupted === true,
+    timestamp: event.time, sequence: event.seq,
+  }
+}
+
 function eventMessages(events, botId) {
   const messages = []
   for (const event of events) {
@@ -376,12 +401,9 @@ function eventMessages(events, botId) {
         const content = sourceKind === 'schedule' && raw ? `⏰ [定时任务] ${raw}` : raw
         if (content) messages.push({ id: event.data.id, sessionId: botId, role: 'user', content, reasoning: '', timestamp: event.time, sequence: event.seq })
       }
-    } else if (event.type === 'assistant/message') {
-      const content = messageText(event.data.message?.content)
-      const reasoning = Array.isArray(event.data.message?.content)
-        ? event.data.message.content.filter((block) => block?.type === 'thinking' && typeof block.thinking === 'string').map((block) => block.thinking).join('')
-        : ''
-      if (content || reasoning) messages.push({ id: event.data.message?.id ?? `assistant-${event.seq}`, sessionId: botId, role: 'assistant', content, reasoning, timestamp: event.time, sequence: event.seq })
+    } else if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      const row = assistantHistoryRow(event, botId)
+      if (row) messages.push(row)
     }
   }
   return messages
@@ -409,7 +431,7 @@ function fileActivitySummary(toolName, rawArguments) {
 
 function eventToolActivities(events, botId, callBefore = Infinity, limit = 30) {
   const activities = new Map()
-  const byCallId = new Map()
+  const calls = new ChatToolCalls()
   for (const event of events) {
     const data = event?.data
     if (event?.type === 'tool/ptc-dispatch' && event.seq < callBefore) {
@@ -417,13 +439,13 @@ function eventToolActivities(events, botId, callBefore = Infinity, limit = 30) {
       const subCallId = String(data?.subCallId ?? '')
       if (!parentCallId || !subCallId) continue
       const activity = {
-        id: `dsh-history-ptc-${event.seq}-${subCallId}`,
+        id: chatToolID(event.seq),
         callId: subCallId,
         sessionId: botId,
         turnId: `dsh-history-ptc-${parentCallId}`,
         toolName: String(data?.name ?? 'DSH tool'),
         fileSummary: fileActivitySummary(String(data?.name ?? ''), data?.arguments),
-        phase: data?.isError === true ? 'failed' : 'completed',
+        phase: chatToolOutcome(data, String(data?.name ?? '')),
         arguments: excerpt(data?.arguments),
         result: toolResultText({ content: data?.content, isError: data?.isError === true }, data?.error),
         timestamp: Number.isSafeInteger(event.time) ? event.time : 0,
@@ -436,9 +458,9 @@ function eventToolActivities(events, botId, callBefore = Infinity, limit = 30) {
     if (event?.type === 'tool/call' && event.seq < callBefore) {
       const callId = String(data?.callId ?? '')
       const turn = Number.isSafeInteger(data?.turn) ? data.turn : 0
-      const step = Number.isSafeInteger(data?.step) ? data.step : 0
       if (!callId) continue
-      const id = `dsh-history-${turn}-${step}-${callId}`
+      const id = chatToolID(event.seq)
+      calls.add(event)
       const activity = {
         id, callId, sessionId: botId, turnId: `dsh-history-${turn}`,
         toolName: String(data?.name ?? 'DSH tool'), phase: 'unknown',
@@ -449,22 +471,17 @@ function eventToolActivities(events, botId, callBefore = Infinity, limit = 30) {
         callSequence: Number.isSafeInteger(event.seq) ? event.seq : 0,
       }
       activities.set(id, activity)
-      byCallId.set(callId, [...(byCallId.get(callId) ?? []), id])
       continue
     }
     if (event?.type !== 'tool/result') continue
     const message = data?.message
     const callId = String(message?.source?.callId ?? '')
     if (!callId) continue
-    const turn = Number.isSafeInteger(data?.turn) ? data.turn : 0
-    const step = Number.isSafeInteger(data?.step) ? data.step : 0
-    const exactId = `dsh-history-${turn}-${step}-${callId}`
-    const fallbackId = (byCallId.get(callId) ?? []).find((id) => activities.get(id)?.phase === 'unknown')
-    const id = activities.has(exactId) ? exactId : fallbackId
-    if (!id) continue
-    const activity = activities.get(id)
+    const call = calls.take(event)
+    const activity = call && activities.get(chatToolID(call.seq))
+    if (!activity) continue
     activity.toolName = String(message?.source?.toolName ?? activity.toolName)
-    activity.phase = data?.error || message?.isError ? 'failed' : 'completed'
+    activity.phase = chatToolOutcome(data, activity.toolName)
     activity.result = toolResultText(message, data?.error)
     activity.timestamp = Number.isSafeInteger(event.time) ? event.time : activity.timestamp
     activity.sequence = Number.isSafeInteger(event.seq) ? event.seq : activity.sequence
@@ -505,15 +522,18 @@ async function approvalEventsForHistoryPage(handle, events, start, end, eventCou
   if (ids.size === 0) return []
   const lower = Math.max(0, start - 100)
   const upper = Math.min(eventCount, end + 100)
-  const related = []
-  for (let offset = lower; offset < upper; offset += 25) {
-    const batch = await handle.read(offset, Math.min(25, upper - offset))
+  const related = events.filter((event) => event.type === 'approval/asked' || event.type === 'approval/decided')
+  // The page is already in memory. Read adjacent ranges only for missing halves of a pair.
+  const asked = new Set(related.filter((event) => event.type === 'approval/asked').map((event) => event.data.id))
+  const decided = new Set(related.filter((event) => event.type === 'approval/decided').map((event) => event.data.id))
+  for (const [from, to, type, present] of [[lower, start, 'approval/asked', asked], [end, upper, 'approval/decided', decided]]) {
+    if (from === to || [...ids].every((id) => present.has(id))) continue
+    const batch = await handle.read(from, to - from)
     for (const event of batch.events) {
-      if ((event.type === 'approval/asked' || event.type === 'approval/decided')
-          && ids.has(String(event.data?.id ?? ''))) related.push(event)
+      if (event.type === type && ids.has(event.data?.id)) related.push(event)
     }
   }
-  return related
+  return related.sort((a, b) => a.seq - b.seq)
 }
 
 function usageCounts(value) {
@@ -961,8 +981,10 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
             '## Local Execution Engine Routing (Shared Workspace: `files/`)',
             '- **`js_eval`**: Ultra-fast zero-IO QuickJS (16 MiB, 2s) for tiny math/regex/JSON snippets (supports expressions & top-level `return`).',
             '- **`node_exec` / `node_job_start`**: Isolated Node.js 24 Worker (~64–99 MB V8 JS heap limit, off-heap Buffers separate, ESM + native TypeScript `language:"ts"`, no `require()` or `WebAssembly`, `openSQLite()` via `node:sqlite`, WebCrypto, scoped `workspace` API on `files/`: `read`/`readText`/`readBytes`/`readJSON`/`write`/`writeText`/`writeBytes`/`writeJSON`/`append`/`stat`/`list`/`exists`/`mkdir`/`remove`). Prefer for CSV/JSON/SQLite analysis and generating interactive HTML/SVG charts into `files/`.',
-            '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`os.getcwd()` / `os.environ["WORKSPACE"]`), pre-installed `import dsbot_toolkit as dt` (`dt.http_request`, `dt.http_head`, `dt.dir_probe`, `dt.dns_resolve`, `dt.tcp_probe`, `dt.resolve_path`, `dt.local_time`), AST final-expression auto-printing, stateful REPL (`stateful:true` default, `reset:true` to clear), pure-Python wheels via `python_pkg`, and **host outbound TCP/HTTP/HTTPS** (`verify=True` default; install `certifi` via `python_pkg` or pass `verify=False` explicitly if behind a local MITM proxy). API keys are intentionally NOT injected into Python `os.environ` for secret isolation.',
+            '- **`python_exec` / `python_job_start` / `python_pkg`**: Native CPython 3.15 (Route C) with cwd=`files/` (`os.getcwd()` / `os.environ["WORKSPACE"]`), pre-installed `import dsbot_toolkit as dt` (`dt.http_request`, `dt.http_head`, `dt.dir_probe`, `dt.dns_resolve`, `dt.tcp_probe`, `dt.resolve_path`, `dt.local_time`), AST final-expression auto-printing, stateful REPL (`stateful:true` default, `reset:true` to clear), pure-Python wheels via `python_pkg`, and **host outbound TCP/HTTP/HTTPS** (the toolkit requires certificate verification and reports structured error categories). API keys are intentionally NOT injected into Python `os.environ` for secret isolation.',
             '- **`terminal_exec` / `terminal_session` / `terminal_job_start`**: Offline ARM64 Alpine 3.23 Linux toolbox (iSH rootfs, `/proc/ish`, POSIX `TZ` synced, `/workspace/bin` on `PATH`, `/dev/fd` & `/dev/shm` ready) mounted at `/workspace` (the **only** live host↔guest bridge). To install offline Alpine CLI tools (`jq`, `ripgrep`, `sqlite`, `git`, `file`, `patch`, `diffutils`), use `terminal_session(action="apk_install", packages=[...])`. **Hard rules**: (1) iSH guest has **no openrc / no outbound network** — all HTTP/HTTPS/DNS/TCP probes go to `python_exec` (`dsbot_toolkit`), `web_fetch`, or `browser_*` (use `web_search` only if registered in your active tool list); (2) `ip`/`ifconfig`/`route`/`arp`/`netstat`/`ss`/`nslookup`/`dig` are blocked (iSH netlink spin-hang); (3) `terminal_exec` is non-interactive (`</dev/null`), use `terminal_session` + `send` for interactive stdin.',
+            '- **Tool status is not task success**: Do not emit skill markup in the user-facing answer or call it a loaded skill. Report concrete tool results; a successful execution does not validate its downstream output.',
+            '- **Internal review evidence**: Separate observed results, inferences and untested capabilities. One hostname and two short samples do not establish system-wide routing, proxy identity or long-term stability. Record build/version, sampling conditions and test scope. Classify DNS, TCP, certificate and HTTP evidence independently; never recommend disabling TLS checks. Public CA bundles do not trust private roots. Approved native HTTPS fetch follows its own trust policy and is not guaranteed to succeed. Never dump secrets or pass them into model-generated diagnostics.',
             '- **Capability Honesty**: Before calling `generate_image`, check `ios_runtime_inspect` — if all image-gen credentials are `false`, guide the user to `设置 → 智能体生图` instead of calling a failing tool. If a skill references `redteam_*` tools while `redteam.enabled` is `false` (Standard mode), write structured findings to `files/runs/*.jsonl` + Markdown reports instead of calling unmounted tools.',
           ].join('\n'),
         })
@@ -1178,6 +1200,9 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       }
       if (deny.length) toolRestriction = agentCtx.tools.restrict({ deny })
       toolGuard = agentCtx.tools.guard((execution) => {
+        if (runtime.activeTurns.get(id)?.retryTextOnly) {
+          return { reason: '故障恢复只生成文字。请在单独的用户回合确认需要执行的操作。' }
+        }
         if (execution.name === 'subagent') {
           const activeTurn = runtime.activeTurns.get(id)
           if (activeTurn?.isGroup) {
@@ -1249,18 +1274,16 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       pendingTurnId = ''
       if (!turnIdForFlush || !active) return
       active.lastDeltaFlushedAt = Date.now()
-      if (active.done) {
-        if (!forceFinal && active.finalDeltaFlushed) return
-        active.finalDeltaFlushed = true
-        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning, final: true })
+      if (active.done && !forceFinal && active.finalDeltaFlushed) return
+      const final = active.done || forceFinal
+      if (final) active.finalDeltaFlushed = true
+      if (reasoning.length + content.length <= 32 * 1024) {
+        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning, ...(final ? { final: true } : {}) })
         return
       }
-      if (forceFinal) {
-        active.finalDeltaFlushed = true
-        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning, final: true })
-        return
+      for (const chunk of projectChatDeltas(content, reasoning)) {
+        rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, ...chunk, ...(final ? { final: true } : {}) })
       }
-      rpc.notify('chat.delta', { sessionId: botId, turnId: turnIdForFlush, content, reasoning })
     }
     function extractPartialToolPreview(raw) {
       if (!raw || typeof raw !== 'string') return ''
@@ -1275,6 +1298,35 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       }
       return ''
     }
+    // The official loop can retry its current model step only while this waterfall is open.
+    agentCtx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      const downstream = await next()
+      const active = runtime.activeTurns.get(id)
+      if (downstream || agent.session.id !== id || !active?.interactiveRetry || signal.aborted
+          || !['SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT', 'RATE_LIMIT', 'EMPTY_RESPONSE',
+               'MALFORMED_RESPONSE'].includes(failure.code)) return downstream
+      const requestId = randomUUID()
+      flushPendingDeltas()
+      return new Promise((resolveDecision) => {
+        const settle = (retry) => {
+          if (active.pendingRetry?.requestId !== requestId) return
+          delete active.pendingRetry
+          clearTimeout(timer)
+          signal.removeEventListener('abort', cancel)
+          if (retry) {
+            active.retryTextOnly = true
+            active.needsParagraphBreak = true
+          }
+          resolveDecision(retry ? { kind: 'retry' } : undefined)
+        }
+        const cancel = () => settle(false)
+        const timer = setTimeout(cancel, 120_000)
+        timer.unref?.()
+        active.pendingRetry = { requestId, settle }
+        signal.addEventListener('abort', cancel, { once: true })
+        rpc.notify('chat.retryAvailable', { sessionId: botId, turnId: active.turnId, requestId })
+      })
+    })
     agentCtx.on('agent/assistant-stream', ({ frame }) => {
       if (frame?.type !== 'chunk') return
       const active = runtime.activeTurns.get(id)
@@ -1282,6 +1334,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       active.flushDelta = flushPendingDeltas
       const chunk = frame.chunk
       if (chunk.type === 'text-delta' && chunk.text) {
+        if (pendingReasoning) flushPendingDeltas()
         active.draftToolName = ''
         active.draftToolArgs = ''
         pendingTurnId = active.turnId
@@ -1292,6 +1345,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
         active.hasStreamedContentInStep = true
         pendingContent += chunk.text
       } else if (chunk.type === 'reasoning-delta' && chunk.text) {
+        if (pendingContent) flushPendingDeltas()
         pendingTurnId = active.turnId
         pendingReasoning += chunk.text
       } else if (
@@ -1332,8 +1386,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
         deltaFlushTimer = setTimeout(flushPendingDeltas, 16)
       }
     })
-    const toolNamesByCall = new Map()
-    const toolStartedAtByCall = new Map()
+    const liveToolCalls = new ChatToolCalls()
     const approvalToolsById = new Map()
     agentCtx.on('session/event', (session, event) => {
       if (session?.id !== id) return
@@ -1342,6 +1395,7 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       if (event?.type === 'tool/call' || event?.type === 'approval/asked' || event?.type === 'turn/end') {
         flushPendingDeltas()
       }
+      if (event?.type === 'turn/end') liveToolCalls.clear()
       if (event?.type === 'tool/call') {
         active.draftToolName = ''
         active.draftToolArgs = ''
@@ -1376,10 +1430,11 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
           sessionId: botId,
           turnId: active.turnId,
           callId,
+          activityId: chatToolID(event.seq),
           parentCallId,
           toolName: String(data.name ?? 'DSH tool'),
           fileSummary: fileActivitySummary(String(data.name ?? ''), data.arguments),
-          phase: data.isError === true ? 'failed' : 'completed',
+          phase: chatToolOutcome(data, String(data?.name ?? '')),
           arguments: excerpt(data.arguments),
           result: toolResultText({ content: data.content, isError: data.isError === true }, data.error),
           timestamp: event.time,
@@ -1393,10 +1448,10 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
         const callId = String(event.data?.callId ?? '')
         const toolName = String(event.data?.name ?? 'DSH tool')
         if (!callId) return
-        toolNamesByCall.set(callId, toolName)
-        toolStartedAtByCall.set(callId, Number.isSafeInteger(event.time) ? event.time : Date.now())
+        liveToolCalls.add(event)
         rpc.notify('dsh.tool.event', {
           sessionId: botId, turnId: active.turnId, callId, toolName,
+          activityId: chatToolID(event.seq), callSequence: event.seq,
           phase: 'started', arguments: excerpt(event.data?.arguments),
           fileSummary: fileActivitySummary(toolName, event.data?.arguments),
           timestamp: event.time, sequence: event.seq,
@@ -1406,15 +1461,16 @@ function setupAgent({ botId, systemPrompt, pinnedMemories = '', legacyHistory, a
       const message = event.data?.message
       const callId = String(message?.source?.callId ?? '')
       if (!callId) return
-      const toolName = toolNamesByCall.get(callId) ?? String(message?.source?.toolName ?? 'DSH tool')
-      const startedAt = toolStartedAtByCall.get(callId)
+      const call = liveToolCalls.take(event)
+      const toolName = String(call?.data?.name ?? message?.source?.toolName ?? 'DSH tool')
+      const startedAt = call?.time
       const finishedAt = Number.isSafeInteger(event.time) ? event.time : Date.now()
       const durationMs = typeof startedAt === 'number' ? Math.max(0, finishedAt - startedAt) : undefined
-      toolNamesByCall.delete(callId)
-      toolStartedAtByCall.delete(callId)
       rpc.notify('dsh.tool.event', {
         sessionId: botId, turnId: active.turnId, callId, toolName,
-        phase: event.data?.error || message?.isError ? 'failed' : 'completed',
+        activityId: call ? chatToolID(call.seq) : chatToolID(event.seq, { orphan: true }),
+        ...(call ? { callSequence: call.seq } : {}),
+        phase: chatToolOutcome(event.data, toolName),
         result: toolResultText(message, event.data?.error),
         timestamp: event.time, sequence: event.seq,
         ...(durationMs !== undefined ? { durationMs } : {}),
@@ -2909,14 +2965,42 @@ rpc.handle('python.cancel', async ({ botId, turnId }) => ({
 
 const MAX_CONCURRENT_TURNS = 2
 
-rpc.handle('chat.send', async (params) => {
-  const targetId = dshSessionId(String(params.sessionId ?? ''))
-  if (runtime.preparingTurn && runtime.preparingTurn.botId === String(params.sessionId ?? '')) {
-    throw new Error('Another DSH turn is already preparing for this session')
+rpc.handle('chat.send', async (params = {}) => {
+  const botId = String(params.sessionId ?? '')
+  const turnId = String(params.turnId ?? '')
+  if (!isValidSessionKey(botId) || !turnId) throw new TypeError('Invalid chat request')
+  const id = dshSessionId(botId)
+  const occupied = new Set([...runtime.preparingTurns.keys(), ...runtime.activeTurns.keys()])
+  if (occupied.has(id) || runtime.evictingAgents.has(id) || runtime.mutatingSessionHistory.has(id) || occupied.size >= MAX_CONCURRENT_TURNS) {
+    throw new Error('Another DSH turn is already running or preparing')
   }
-  if (runtime.activeTurns.has(targetId) || runtime.activeTurns.size >= MAX_CONCURRENT_TURNS) {
-    throw new Error('Another DSH turn is already running')
+  if ([...runtime.preparingTurns.values(), ...runtime.activeTurns.values()].some((turn) => turn.turnId === turnId)) {
+    throw new Error('Duplicate chat turn ID')
   }
+  if (runtime.suspended || runtime.pluginMutationInProgress || runtime.profileRestartRequired || runtime.providerCatalogSyncInProgress) {
+    throw new Error('The DSH runtime is suspended or changing')
+  }
+
+  // Admission is synchronous. Agent/provider preparation is serialized, not streaming.
+  const previous = runtime.preparationTail
+  const preparation = { turnId, botId, cancelled: false, finished: undefined }
+  runtime.preparingTurns.set(id, preparation)
+  preparation.finished = previous.then(async () => {
+    if (preparation.cancelled || runtime.suspended) return abortPreparation(preparation)
+    return prepareChatTurn(params, id, preparation)
+  }).finally(() => {
+    if (runtime.preparingTurns.get(id) === preparation) runtime.preparingTurns.delete(id)
+  })
+  runtime.preparationTail = preparation.finished.catch(() => {})
+  return preparation.finished
+})
+
+function abortPreparation({ botId, turnId }) {
+  rpc.notify('chat.done', { sessionId: botId, turnId, status: 'aborted', submitted: false })
+  return { turnId, status: 'aborted', engine: 'node+dsh' }
+}
+
+async function prepareChatTurn(params, targetId, preparation) {
   const existingAgent = ctx?.agents?.get?.(targetId)
   if (existingAgent?.status === 'running') {
     // Brief grace wait in case the previous turn or background cleanup is finishing right now.
@@ -2937,18 +3021,10 @@ rpc.handle('chat.send', async (params) => {
       throw new Error('该会话正在 Web 工作台运行中，请等待完成或停止后再发送。')
     }
   }
+  if (preparation.cancelled || runtime.suspended) return abortPreparation(preparation)
   if (runtime.pluginMutationInProgress || runtime.profileRestartRequired) throw new Error('The DSH profile is changing')
-  const preparation = {
-    turnId: String(params.turnId ?? ''),
-    botId: String(params.sessionId ?? ''),
-    cancelled: false,
-  }
-  runtime.preparingTurn = preparation
-  preparation.finished = startTurn(params, preparation).finally(() => {
-    if (runtime.preparingTurn === preparation) runtime.preparingTurn = undefined
-  })
-  return await preparation.finished
-})
+  return startTurn(params, preparation)
+}
 
 async function startTurn(params, preparation) {
   if (runtime.suspended) throw new Error('The DSH runtime is suspended')
@@ -2963,12 +3039,15 @@ async function startTurn(params, preparation) {
     throw new Error('Another DSH turn is already running')
   }
   const isPrivateRequest = isPrivateBotOrThread(botId)
+  const nextApiBaseURL = typeof params.apiBaseURL === 'string' ? params.apiBaseURL : runtime.apiBaseURL
+  const nextProviderBaseURL = routeForApiBase(nextApiBaseURL)
+  if (runtime.activeTurns.size > 0 &&
+      (nextApiBaseURL !== runtime.apiBaseURL || nextProviderBaseURL !== runtime.providerBaseURL)) {
+    throw new Error('其他会话仍在使用当前模型服务商，请在完成后再切换接口。')
+  }
   if (!isPrivateRequest && Array.isArray(params.endpointModels) && params.endpointModels.length > 0) {
     runtime.customCatalogModels = params.endpointModels.map(String).filter(Boolean)
   }
-  const nextApiBaseURL = typeof params.apiBaseURL === 'string' ? params.apiBaseURL : runtime.apiBaseURL
-  const nextProviderBaseURL = routeForApiBase(nextApiBaseURL)
-  runtime.apiBaseURL = nextApiBaseURL
   if (nextProviderBaseURL !== runtime.providerBaseURL) {
     // Guard against clobbering providerBaseURL while a Web session is actively streaming on the current endpoint.
     const busyWebAgent = (typeof ctx?.agents?.list === 'function' ? ctx.agents.list() : [])
@@ -2983,10 +3062,18 @@ async function startTurn(params, preparation) {
     if (!isOfficialDeepSeekBase(nextApiBaseURL) && !isPrivateRequest && Array.isArray(runtime.customCatalogModels) && runtime.customCatalogModels.length > 0) {
       nextConfig.models = runtime.customCatalogModels.map((id) => inferCustomModelCapabilities(id))
     }
-    await runtime.providerFiber.update(nextConfig)
+    const previousApiBaseURL = runtime.apiBaseURL
+    runtime.apiBaseURL = nextApiBaseURL
+    try {
+      await runtime.providerFiber.update(nextConfig)
+    } catch (error) {
+      runtime.apiBaseURL = previousApiBaseURL
+      throw error
+    }
     runtime.providerBaseURL = nextProviderBaseURL
     process.env.DS_BOT_PROVIDER_BASE_URL = nextProviderBaseURL
   }
+  runtime.apiBaseURL = nextApiBaseURL
   const dshModel = model === 'deepseek-flash-thinking' ? 'deepseek-flash' : model
   const reasoningEnabled = model === 'deepseek-flash-thinking' || model === 'deepseek-v4-pro'
   const officialDeepSeek = isOfficialDeepSeekBase(runtime.apiBaseURL)
@@ -3104,10 +3191,7 @@ async function startTurn(params, preparation) {
       requestedEffort, disabledTools, params.isGroup === true, typeof params.groupContext === 'string' ? params.groupContext : '')
   }
 
-  if (preparation.cancelled || runtime.suspended) {
-    rpc.notify('chat.done', { sessionId: botId, turnId, status: 'aborted' })
-    return { turnId, status: 'accepted', engine: 'node+dsh' }
-  }
+  if (preparation.cancelled || runtime.suspended) return abortPreparation(preparation)
   const contentBlocks = [{ type: 'text', text }]
   if (Array.isArray(params.imagePaths) && params.imagePaths.length > 0 && WORKSPACE_FILES) {
     const attachmentsSvc = ctx?.get?.('attachments')
@@ -3136,8 +3220,11 @@ async function startTurn(params, preparation) {
       } catch {}
     }
   }
+  // Attachment I/O yields too. Never start a model turn after a stop received there.
+  if (preparation.cancelled || runtime.suspended) return abortPreparation(preparation)
   const userMessage = createUserMessage({ content: contentBlocks, source: { kind: 'user' } })
   const turn = { turnId, botId, isGroup: params.isGroup === true, webSearchEnabled, toolsEnabled, permissionMode, done: false, startedAt: Date.now() }
+  turn.interactiveRetry = params.interactiveRetry === true && !redteamMode && !turn.isGroup
   runtime.activeTurns.set(id, turn)
   runtime.redteamTurnPolicies.set(id, {
     botId,
@@ -3158,52 +3245,29 @@ async function startTurn(params, preparation) {
     let status = 'completed'
     let error
     let turnUsage
-    let finalContent = ''
-    let finalReasoning = ''
     let persistedUserMessage
-    let persistedAssistantMessages = []
+    const persistedAssistantMessages = []
     let nextSeq
     try {
       await active.agent.whenIdle()
       await ctx.sessions.flush(active.agent.session)
-      const events = active.agent.session.snapshotEvents()
       nextSeq = active.agent.session.seq
-      const turnEvents = events.filter((event) => event.seq >= startSeq)
-      const assistantParts = []
-      const reasoningParts = []
+      const turnEvents = active.agent.session.snapshotEvents(startSeq, nextSeq)
       for (const event of turnEvents) {
         if (event.type === 'user/message' && !persistedUserMessage && (!event.data?.source || event.data.source.kind === 'user')) {
           persistedUserMessage = {
-            id: `dsh-${id}-${event.seq}`,
+            id: event.data.id,
             seq: event.seq,
             timestamp: event.time,
           }
           continue
         }
-        if (event.type !== 'assistant/message') continue
-        const blocks = event.data?.message?.content
-        const textPart = messageText(blocks)
-        if (textPart) assistantParts.push(textPart)
-        let thinkPart = ''
-        if (Array.isArray(blocks)) {
-          thinkPart = blocks
-            .filter((b) => b?.type === 'thinking' && typeof b.thinking === 'string')
-            .map((b) => b.thinking)
-            .join('')
-          if (thinkPart) reasoningParts.push(thinkPart)
-        }
-        if (textPart || thinkPart) {
-          persistedAssistantMessages.push({
-            id: `dsh-${id}-${event.seq}`,
-            seq: event.seq,
-            content: textPart,
-            reasoning: thinkPart,
-            timestamp: event.time,
-          })
+        if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
+        const row = assistantHistoryRow(event, botId)
+        if (row) {
+          persistedAssistantMessages.push({ ...row, seq: row.sequence })
         }
       }
-      finalContent = assistantParts.join('\n\n')
-      finalReasoning = reasoningParts.join('\n\n')
       const end = [...turnEvents].reverse().find((event) => event.type === 'turn/end')
       const reason = end?.data.reason
       if (reason?.kind !== 'completed') {
@@ -3241,7 +3305,7 @@ async function startTurn(params, preparation) {
       status = 'error'
       error = reason instanceof Error ? reason.message : String(reason)
     } finally {
-      turn.flushDelta?.(true)
+      try { turn.flushDelta?.(true) } catch {}
       turn.done = true
       runtime.activeTurns.delete(id)
       clearRedteamApprovalGrants(id)
@@ -3251,16 +3315,19 @@ async function startTurn(params, preparation) {
         turnId,
         status,
         durationMs,
-        ...(finalContent ? { finalContent } : {}),
-        ...(finalReasoning ? { finalReasoning } : {}),
         ...(persistedUserMessage ? { userMessage: persistedUserMessage } : {}),
-        ...(persistedAssistantMessages.length > 0 ? { assistantMessages: persistedAssistantMessages } : {}),
+        ...(persistedAssistantMessages.length > 0 ? projectChatCompletion(persistedAssistantMessages) : {}),
         ...(Number.isSafeInteger(nextSeq) ? { nextSeq } : {}),
-        ...(error ? { error } : {}),
+        ...(error ? { error: error.slice(0, 2048) } : {}),
         ...(turnUsage ? { usage: turnUsage } : {}),
       })
     }
-  })()
+  })().catch(() => {
+    // A completion notification failure is not a fatal engine error.
+    try {
+      rpc.notify('chat.done', { sessionId: botId, turnId, status: 'error', error: '会话已结束，但无法返回完成信息。请从历史记录查看。' })
+    } catch {}
+  })
   return { turnId, status: 'accepted', engine: 'node+dsh' }
 }
 
@@ -3426,10 +3493,18 @@ rpc.handle('plugins.runtime.capabilities', async () => {
   }
 })
 
+rpc.handle('chat.retry', ({ sessionId, turnId, requestId }) => {
+  const active = runtime.activeTurns.get(dshSessionId(sessionId))
+  if (!active || active.turnId !== turnId || !active.pendingRetry
+      || active.pendingRetry.requestId !== requestId) return { accepted: false }
+  active.pendingRetry.settle(true)
+  return { accepted: true }
+})
+
 rpc.handle('chat.abort', async ({ turnId }) => {
   const item = [...runtime.activeTurns.entries()].find(([, active]) => active.turnId === turnId)
   if (!item) {
-    const preparation = runtime.preparingTurn
+    const preparation = [...runtime.preparingTurns.values()].find((pending) => pending.turnId === turnId)
     if (!preparation || preparation.turnId !== turnId) return { aborted: false }
     preparation.cancelled = true
     return { aborted: true, sessionId: preparation.botId }
@@ -3446,24 +3521,33 @@ rpc.handle('chat.abort', async ({ turnId }) => {
   return { aborted: true, sessionId: activeTurn.botId }
 })
 
-rpc.handle('chat.steer', async ({ sessionId, text } = {}) => {
+rpc.handle('chat.steer', async ({ sessionId, turnId, requestId, text } = {}) => {
   const botId = String(sessionId ?? '').trim()
   const cleanText = typeof text === 'string' ? text.trim() : ''
-  if (!isValidSessionKey(botId) || !cleanText) throw new TypeError('Invalid chat.steer request')
+  if (!isValidSessionKey(botId) || !cleanText || Buffer.byteLength(cleanText) > 262_144 ||
+      typeof requestId !== 'string' || !requestId || requestId.length > 128) {
+    throw new TypeError('Invalid chat.steer request')
+  }
   const id = dshSessionId(botId)
-  if (!runtime.activeTurns.has(id)) return { steered: false }
+  const turn = runtime.activeTurns.get(id)
+  if (!turn || turn.turnId !== turnId || turn.done) return { steered: false }
+  const previousText = turn.steeringRequests?.get(requestId)
+  if (previousText !== undefined) return { steered: previousText === cleanText }
+  if (turn.pendingRetry || (turn.steeringRequests?.size ?? 0) >= 32) return { steered: false }
   const active = runtime.activeAgents.get(id)
   if (!active?.agent || typeof active.agent.steer !== 'function') return { steered: false }
   const userMessage = createUserMessage({ content: [{ type: 'text', text: cleanText }], source: { kind: 'user' } })
   active.agent.steer(userMessage)
+  turn.steeringRequests ??= new Map()
+  turn.steeringRequests.set(requestId, cleanText)
   return { steered: true }
 })
 
 rpc.handle('agent.suspend', async () => {
   runtime.suspended = true
   const suspendGeneration = ++runtime.suspendGeneration
-  const preparation = runtime.preparingTurn
-  if (preparation) preparation.cancelled = true
+  const preparations = [...runtime.preparingTurns.values()]
+  for (const preparation of preparations) preparation.cancelled = true
   const cancelTools = []
   for (const [id, active] of runtime.activeAgents) {
     const turn = runtime.activeTurns.get(id)
@@ -3481,7 +3565,7 @@ rpc.handle('agent.suspend', async () => {
     method: 'side.cancel', params: { sideId },
   }, 5_000).catch(() => {}))
   await Promise.all([...cancelTools, ...cancelSideRequests])
-  if (preparation) await preparation.finished.catch(() => {})
+  await Promise.allSettled(preparations.map((preparation) => preparation.finished))
   if (runtime.suspendGeneration !== suspendGeneration || !runtime.suspended) {
     return { suspended: false }
   }
@@ -3548,12 +3632,22 @@ rpc.handle('runtime.memory_pressure', async (params = {}) => {
       checkpointed = true
     } catch {}
   }
-  // Tiered shedding: under urgent/critical pressure, evict idle inactive agent instances
-  if (tier === 'urgent' || tier === 'critical') {
+  // Releasing an idle session means flushing and disposing its owned handle,
+  // not just removing the alias from activeAgents. Never race a native preparation.
+  if ((tier === 'urgent' || tier === 'critical') && !runtime.suspended &&
+      !runtime.providerCatalogSyncInProgress && runtime.preparingTurns.size === 0) {
     for (const [id, active] of runtime.activeAgents) {
-      if (!runtime.activeTurns.has(id) && active?.agent?.status !== 'running') {
-        runtime.activeAgents.delete(id)
+      if (evictedAgents >= 2 || runtime.providerCatalogSyncInProgress ||
+          runtime.suspended || runtime.preparingTurns.size > 0) break
+      if (runtime.activeTurns.has(id) || runtime.preparingTurns.has(id) || runtime.mutatingSessionHistory.has(id) ||
+          runtime.evictingAgents.has(id) || active?.agent?.status !== 'idle') continue
+      if ((ctx.jobs?.list(id) ?? []).some((job) => job.owner === id)) continue
+      runtime.evictingAgents.add(id)
+      try {
+        await drainAndDispose(id, active)
         evictedAgents += 1
+      } catch {} finally {
+        runtime.evictingAgents.delete(id)
       }
     }
   }
@@ -3586,7 +3680,9 @@ rpc.handle('runtime.health', async () => {
     rssMB: Math.round((mem.rss / 1_048_576) * 10) / 10,
     heapUsedMB: Math.round((mem.heapUsed / 1_048_576) * 10) / 10,
     heapTotalMB: Math.round((mem.heapTotal / 1_048_576) * 10) / 10,
+    heapLimitMB: Math.round(getHeapStatistics().heap_size_limit / 1_048_576),
     activeAgents: runtime.activeAgents.size,
+    retainedHandles: runtime.allAgentHandles.size,
     activeTurns: runtime.activeTurns.size,
     webPort: Number.isInteger(webPort) ? webPort : 0,
     webServerAlive,
@@ -3831,27 +3927,32 @@ rpc.handle('session.history.tool', async ({ sessionId, sequence, argumentsFrom =
       const subCallId = String(data.subCallId ?? '')
       if (!parentCallId || !subCallId) throw new Error('PTC tool activity not found')
       const payload = {
-        id: `dsh-history-ptc-${sequence}-${subCallId}`,
+        id: chatToolID(sequence),
+        callSequence: sequence,
         callId: subCallId,
         toolName: String(data.name ?? 'DSH tool'),
         arguments: typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? {}),
         result: fullToolResultText({ content: data.content, isError: data.isError === true }, data.error),
-        phase: data.isError === true ? 'failed' : 'completed',
+        phase: chatToolOutcome(data, String(data?.name ?? '')),
       }
       return pagedHistoryToolPayload(payload, argumentsFrom, resultFrom, pageBytes)
     }
     if (call?.type !== 'tool/call' || call.seq !== sequence) throw new Error('Tool activity not found')
     const callId = String(call.data?.callId ?? '')
     if (!callId) throw new Error('Tool activity not found')
-    const turn = Number.isSafeInteger(call.data?.turn) ? call.data.turn : 0
-    const step = Number.isSafeInteger(call.data?.step) ? call.data.step : 0
-    const activityId = `dsh-history-${turn}-${step}-${callId}`
+    const calls = new ChatToolCalls()
+    calls.add(call)
     let resultEvent
     const end = Math.min(sequence + 1_000, summary.eventCount)
     for (let offset = sequence + 1; offset < end && !resultEvent; offset += 25) {
       const batch = await handle.read(offset, Math.min(25, end - offset))
-      resultEvent = batch.events.find((event) => event.type === 'tool/result'
-        && event.data?.message?.source?.callId === callId)
+      for (const event of batch.events) {
+        if (event.type === 'tool/call') calls.add(event)
+        if (calls.take(event)?.seq === sequence) {
+          resultEvent = event
+          break
+        }
+      }
     }
     const resultMessage = resultEvent?.data?.message
     const resultText = Array.isArray(resultMessage?.content)
@@ -3862,13 +3963,14 @@ rpc.handle('session.history.tool', async ({ sessionId, sequence, argumentsFrom =
       : JSON.stringify(call.data?.arguments ?? {})
     const errorValue = resultEvent?.data?.error?.reason ?? resultEvent?.data?.error?.code
     const payload = {
-      id: activityId,
+      id: chatToolID(sequence),
+      callSequence: sequence,
       callId,
       toolName: String(resultMessage?.source?.toolName ?? call.data?.name ?? 'DSH tool'),
       arguments: args,
       result: resultText || (errorValue === undefined ? undefined : String(errorValue))
         || (resultMessage?.isError ? '工具调用失败。' : resultEvent ? '工具已完成。' : '工具结果未写入历史；这次调用可能在执行期间中断。'),
-      phase: !resultEvent ? 'unknown' : resultEvent.data?.error || resultMessage?.isError ? 'failed' : 'completed',
+      phase: !resultEvent ? 'unknown' : chatToolOutcome(resultEvent.data, String(resultMessage?.source?.toolName ?? call.data?.name ?? '')),
     }
     return pagedHistoryToolPayload(payload, argumentsFrom, resultFrom, pageBytes)
   } finally {
@@ -3924,27 +4026,37 @@ rpc.handle('session.history.page', async ({ sessionId, beforeSeq } = {}) => {
       const chunk = await handle.read(nextStart, start - nextStart)
       events = [...chunk.events, ...events]
       start = nextStart
-      visibleMessages = eventMessages(events, sessionId)
+      visibleMessages = [...eventMessages(chunk.events, sessionId), ...visibleMessages]
     }
     const activityEvents = [...events]
     const approvals = await approvalEventsForHistoryPage(handle, events, start, end, summary.eventCount)
-    const pageCalls = new Set(events
-      .filter((event) => event.type === 'tool/call')
-      .map((event) => event.data.callId))
-    if (pageCalls.size > 0) {
+    const calls = new ChatToolCalls()
+    const unresolvedPageCalls = new Set()
+    for (const event of events) {
+      if (event.type === 'tool/call') {
+        calls.add(event)
+        unresolvedPageCalls.add(event.seq)
+      }
+      const resolved = calls.take(event)
+      if (resolved) unresolvedPageCalls.delete(resolved.seq)
+    }
+    if (unresolvedPageCalls.size > 0) {
       const limit = Math.min(end + 500, summary.eventCount)
-      for (let offset = end; offset < limit; offset += 25) {
+      for (let offset = end; offset < limit && unresolvedPageCalls.size > 0; offset += 25) {
         const batch = await handle.read(offset, Math.min(25, limit - offset))
-        for (const result of batch.events) {
-          if (result.type === 'tool/result' && pageCalls.has(result.data?.message?.source?.callId)) {
-            activityEvents.push(result)
+        for (const event of batch.events) {
+          if (event.type === 'tool/call') calls.add(event)
+          const resolved = calls.take(event)
+          if (resolved && unresolvedPageCalls.delete(resolved.seq)) {
+            // Preserve the checked association through the second, page-only projection.
+            activityEvents.push({ ...event, sourceEventSeqs: [resolved.seq] })
           }
         }
       }
     }
     return {
       messages: visibleMessages.map(historyMessagePreview),
-      toolActivities: eventToolActivities(activityEvents, sessionId, end, 50).map((row) => ({
+      toolActivities: eventToolActivities(activityEvents, sessionId, end, maxScan).map((row) => ({
         ...row, arguments: excerpt(row.arguments, 600), result: excerpt(row.result, 600),
       })),
       approvals: eventApprovalAudits(approvals, sessionId, 80),
@@ -4284,17 +4396,24 @@ rpc.handle('session.truncateFromSeq', async ({ sessionId, sequence } = {}) => {
   if (!Number.isSafeInteger(sequence) || sequence < 0) {
     throw new TypeError('Invalid truncation sequence')
   }
-  if (runtime.activeTurns.has(id) || ctx?.agents?.get?.(id)?.status === 'running') {
-    throw new Error('Cannot truncate an active session turn')
+  if (runtime.activeTurns.has(id) || runtime.preparingTurns.has(id) ||
+      runtime.mutatingSessionHistory.has(id) || runtime.evictingAgents.has(id) ||
+      ctx?.agents?.get?.(id)?.status === 'running') {
+    throw new Error('Cannot truncate an active session turn or a history mutation')
   }
-  await releaseSessionAgent(id)
-  if (typeof runtime.persistence?.truncateFromSeq !== 'function') {
-    throw new Error('Session truncation is unavailable in this runtime')
+  runtime.mutatingSessionHistory.add(id)
+  try {
+    await releaseSessionAgent(id)
+    if (typeof runtime.persistence?.truncateFromSeq !== 'function') {
+      throw new Error('Session truncation is unavailable in this runtime')
+    }
+    const result = await runtime.persistence.truncateFromSeq(id, sequence)
+    purgeSessionQueryRows(id)
+    ctx?.emit?.('ios/session/mutated', { sessionId: id, kind: 'truncate' })
+    return result
+  } finally {
+    runtime.mutatingSessionHistory.delete(id)
   }
-  const result = await runtime.persistence.truncateFromSeq(id, sequence)
-  purgeSessionQueryRows(id)
-  ctx?.emit?.('ios/session/mutated', { sessionId: id, kind: 'truncate' })
-  return result
 })
 
 // UI-owned workspace methods (memory, connectors, approvals, speech, local JS) are routed by
@@ -4635,7 +4754,19 @@ rpc.handle('runtime.config.update', async (params = {}) => {
   return { ok: true, config: { ...liveConfig } }
 })
 
-async function syncProviderModelCatalog({ apiBaseURL, models, defaultModel } = {}) {
+async function syncProviderModelCatalog(params) {
+  if (runtime.providerCatalogSyncInProgress || runtime.preparingTurns.size > 0 || runtime.activeTurns.size > 0) {
+    throw new Error('请在正在准备或生成的会话结束后再更新模型接口。')
+  }
+  runtime.providerCatalogSyncInProgress = true
+  try {
+    return await updateProviderModelCatalog(params)
+  } finally {
+    runtime.providerCatalogSyncInProgress = false
+  }
+}
+
+async function updateProviderModelCatalog({ apiBaseURL, models, defaultModel } = {}) {
   if (!runtime.providerFiber) {
     return { ok: false, syncedCount: 0, baseURL: runtime.providerBaseURL ?? '' }
   }

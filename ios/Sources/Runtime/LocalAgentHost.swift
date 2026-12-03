@@ -27,6 +27,9 @@ public final class LocalAgentHost: ObservableObject {
 
     @Published public private(set) var runtimeGeneration = UUID()
     @Published public private(set) var state: LocalAgentState = .idle
+    @Published public private(set) var runtimeRecovering = false
+    @Published public private(set) var runtimeInterruptedSessions: Set<String> = []
+    public var canSendChat: Bool { state == .ready && !runtimeRecovering }
     @Published public private(set) var workspaceError: String?
     @Published public private(set) var models: [String] = []
     @Published public var webSearchEnabled = UserDefaults.standard.bool(forKey: "dsbot.webSearchEnabled") {
@@ -103,6 +106,7 @@ public final class LocalAgentHost: ObservableObject {
     private var refreshingSessionSummaries = false
     private var loadedHistoryIDs: Set<String> = []
     @Published public private(set) var loadingHistoryIDs: Set<String> = []
+    private var historyLoads: [String: Task<Void, Error>] = [:]
     private var historyEpochs: [String: UUID] = [:]
     private var legacyMessagesBySession: [String: [ChatMessageItem]] = [:]
     @Published public private(set) var streamingSessionId: String?
@@ -113,6 +117,11 @@ public final class LocalAgentHost: ObservableObject {
     public var streamingContent: String { liveStream.content }
     @Published public private(set) var isStreaming: Bool = false
     @Published public private(set) var streamFirstTokenMs: Int?
+    @Published public private(set) var retryRequests: [String: String] = [:]
+    @Published public private(set) var unconfirmedSubmissionSessions: Set<String> = []
+    @Published public private(set) var submittingRetryIDs: Set<String> = []
+    @Published public private(set) var retryReceiptErrors: Set<String> = []
+    @Published public private(set) var approvalReceiptErrors: Set<String> = []
     @Published public private(set) var lastStreamError: String?
     @Published public private(set) var lastErrorSessionId: String?
     @Published public private(set) var lastCancelledSessionId: String?
@@ -131,11 +140,14 @@ public final class LocalAgentHost: ObservableObject {
         var flushScheduled = false
         var startedAt = Date()
         var firstStreamTokenAt: Date?
+        var firstVisibleTextAt: Date?
         var lastActivityAt = Date()
         var firstTokenMs: Int?
         var lastDraftSavedAt: Date = .distantPast
         var lastDraftSavedLength: Int = 0
         var sentCancellation = false
+        var steeringRequestInFlight = false
+        var unconfirmedSteerIDs: [String: String] = [:]
         var stallWatchdogTask: Task<Void, Never>?
         var groupLeaseWatchdogTask: Task<Void, Never>?
 
@@ -698,30 +710,7 @@ public final class LocalAgentHost: ObservableObject {
     }
 
     public func respondToApprovalWithLease(id: String) async {
-        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id) else { return }
-        guard let approval = pendingApprovals.first(where: { $0.id == id }),
-              let ctx = activeTurnsBySession[approval.sessionId],
-              approval.turnId == ctx.turnId, !ctx.sentCancellation else {
-            pendingApprovals.removeAll { $0.id == id }
-            return
-        }
-        inFlightRequestIDs.insert(id)
-        defer { inFlightRequestIDs.remove(id) }
-        let params: [String: Any] = [
-            "approvalId": id,
-            "turnId": approval.turnId,
-            "sessionId": approval.sessionId,
-            "approved": true,
-            "outcome": "allowed-session"
-        ]
-        if approval.isDSH {
-            _ = try? await channel?.request("approval.respond", params: params, timeoutSeconds: 10)
-        } else {
-            _ = try? await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
-        }
-        if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
-        resolvedRequestIDs.insert(id)
-        pendingApprovals.removeAll { $0.id == id }
+        await respondToApproval(id: id, approved: true, sessionLease: true)
     }
 
     // MARK: - Batch 1 Feature Bridges (Organizer / Branch / CostTracker / ProviderRouter)
@@ -1193,49 +1182,45 @@ public final class LocalAgentHost: ObservableObject {
         return ([], ms, lastCode, lastErr ?? "无法连接端点")
     }
 
+    @discardableResult
     public func bindSessionModel(
         sessionId: String,
         providerId: String,
         model: String,
-        baseUrl: String? = nil,
         models: [String]? = nil
-    ) async {
-        _ = try? await channel?.request(
+    ) async -> Bool {
+        guard let address = resolveAddress(sessionId), let channel else { return false }
+        let id = address.canonicalSessionId
+        let generation = runtimeGeneration
+        guard let response = try? await channel.request(
             "providers.session.bindModel",
-            params: ["sessionId": sessionId, "providerId": providerId, "model": model],
+            params: ["sessionId": id, "providerId": providerId, "model": model],
             timeoutSeconds: 8
+        ), generation == runtimeGeneration,
+           let route = response["route"] as? [String: Any],
+           route["isBound"] as? Bool == true,
+           route["providerId"] as? String == providerId, route["model"] as? String == model,
+           let url = route["providerBaseURL"] as? String, !url.isEmpty else { return false }
+        sessionBoundRoutes[id] = SessionBoundModelRoute(
+            providerId: providerId, model: model, baseUrl: url, models: models ?? [model]
         )
-        let resolvedBase: String
-        let resolvedModels: [String]
-        if let baseUrl, !baseUrl.isEmpty {
-            resolvedBase = baseUrl
-            resolvedModels = models ?? [model]
-        } else if let route = await resolveSessionModelRoute(sessionId: sessionId) {
-            resolvedBase = route.baseURL
-            resolvedModels = models ?? [model]
-        } else {
-            resolvedBase = apiBaseURL
-            resolvedModels = models ?? [model]
-        }
-        sessionBoundRoutes[sessionId] = SessionBoundModelRoute(
-            providerId: providerId,
-            model: model,
-            baseUrl: resolvedBase,
-            models: resolvedModels
-        )
-        let rootId = resolveAddress(sessionId)?.botID ?? sessionId
-        if let idx = bots.firstIndex(where: { $0.id == rootId }) {
-            bots[idx].model = model
-            persistWorkspace()
-        }
+        return true
     }
 
-    public func resolveSessionModelRoute(sessionId: String) async -> (providerId: String, model: String, baseURL: String)? {
+    public func resolveSessionModelRoute(sessionId: String, requireExplicit: Bool = false) async -> (providerId: String, model: String, baseURL: String)? {
+        let generation = runtimeGeneration
         guard let res = try? await channel?.request("providers.session.resolveRoute", params: ["sessionId": sessionId], timeoutSeconds: 8),
+              generation == runtimeGeneration,
               let route = res["route"] as? [String: Any],
+              !requireExplicit || route["isBound"] as? Bool == true,
               let pid = route["providerId"] as? String,
               let model = route["model"] as? String,
               let url = route["providerBaseURL"] as? String else { return nil }
+        if requireExplicit, sessionBoundRoutes[sessionId] == nil {
+            sessionBoundRoutes[sessionId] = SessionBoundModelRoute(
+                providerId: pid, model: model, baseUrl: url, models: [model]
+            )
+        }
         return (pid, model, url)
     }
 
@@ -1819,7 +1804,6 @@ public final class LocalAgentHost: ObservableObject {
     private var persistDebounceWorkItem: DispatchWorkItem?
     private var workspaceReadable = true
     private var uiNotifContinuation: AsyncStream<(String, [String: Any])>.Continuation?
-    private var pendingSteerNoteBySession: [String: String] = [:]
 
     public init() {
         let workspaceURL = LocalAgentTransport.defaultWorkspace
@@ -1874,6 +1858,7 @@ public final class LocalAgentHost: ObservableObject {
 
     public func draftInput(for sessionId: String) -> String {
         if let cached = draftInputsBySession[sessionId] { return cached }
+        if let address = resolveAddress(sessionId), bot(for: address)?.isPrivate == true { return "" }
         let stored = DraftStore.shared.readString(sessionId)
         if !stored.isEmpty { draftInputsBySession[sessionId] = stored }
         return stored
@@ -2005,14 +1990,13 @@ public final class LocalAgentHost: ObservableObject {
         guard !isSessionStreaming(targetId), var list = messagesBySession[targetId], !list.isEmpty else { return nil }
         guard let lastUserIdx = list.lastIndex(where: { $0.role == "user" }) else { return nil }
         let userText = list[lastUserIdx].content
-        let truncateSeq = list[lastUserIdx].sequence
-        if let truncateSeq, let channel {
-            _ = try? await channel.request("session.truncateFromSeq", params: ["sessionId": targetId, "sequence": truncateSeq], timeoutSeconds: 15)
-            dshToolActivities.removeAll { $0.sessionId == targetId && (($0.sequence ?? Int.max) >= truncateSeq || ($0.callSequence ?? Int.max) >= truncateSeq) }
-            dshApprovalAudits.removeAll { $0.sessionId == targetId && ($0.sequence ?? Int.max) >= truncateSeq }
+        if let requested = list[lastUserIdx].sequence {
+            guard let cutoff = await truncateConfirmedHistory(sessionId: targetId, requestedSequence: requested),
+                  cutoff <= requested else { return nil }
+        } else {
+            list.removeSubrange(lastUserIdx..<list.count)
+            messagesBySession[targetId] = list
         }
-        list.removeSubrange(lastUserIdx..<list.count)
-        messagesBySession[targetId] = list
         await refreshSessionSummaries()
         return userText
     }
@@ -2026,19 +2010,47 @@ public final class LocalAgentHost: ObservableObject {
         let targetId = address.canonicalSessionId
         guard !isSessionStreaming(targetId), var list = messagesBySession[targetId] else { return }
         let removedSeq = list.first(where: { $0.id == messageId })?.sequence
-        if let removedSeq, let channel {
-            _ = try? await channel.request("session.truncateFromSeq", params: ["sessionId": targetId, "sequence": removedSeq], timeoutSeconds: 15)
-            dshToolActivities.removeAll { $0.sessionId == targetId && (($0.sequence ?? Int.max) >= removedSeq || ($0.callSequence ?? Int.max) >= removedSeq) }
-            dshApprovalAudits.removeAll { $0.sessionId == targetId && ($0.sequence ?? Int.max) >= removedSeq }
-        }
-        if let idx = list.firstIndex(where: { $0.id == messageId }) {
-            list.removeSubrange(idx..<list.count)
+        if let removedSeq {
+            guard await truncateConfirmedHistory(sessionId: targetId, requestedSequence: removedSeq) != nil else { return }
         } else {
             list.removeAll { $0.id == messageId }
+            messagesBySession[targetId] = list
         }
-        messagesBySession[targetId] = list
         await refreshSessionSummaries()
         DSHaptics.impact(.light)
+    }
+
+    private func truncateConfirmedHistory(sessionId: String, requestedSequence: Int) async -> Int? {
+        guard let channel else { return nil }
+        let generation = runtimeGeneration
+        do {
+            let response = try await channel.request("session.truncateFromSeq", params: [
+                "sessionId": sessionId, "sequence": requestedSequence
+            ], timeoutSeconds: 15)
+            guard generation == runtimeGeneration, response["truncated"] as? Bool == true,
+                  let cutoff = response["effectiveFromSeq"] as? Int, cutoff >= 0 else {
+                throw IPCFrameError.invalidJSON
+            }
+            historyLoads.removeValue(forKey: sessionId)?.cancel()
+            historyEpochs[sessionId] = UUID()
+            loadedHistoryIDs.remove(sessionId)
+            loadingHistoryIDs.remove(sessionId)
+            historyCursors.removeValue(forKey: sessionId)
+            if let rows = messagesBySession[sessionId],
+               let firstRemoved = rows.firstIndex(where: { $0.sequence.map { $0 >= cutoff } == true }) {
+                messagesBySession[sessionId] = Array(rows.prefix(firstRemoved))
+            }
+            dshToolActivities.removeAll {
+                $0.sessionId == sessionId && (($0.callSequence ?? Int.max) >= cutoff || ($0.sequence ?? Int.max) >= cutoff)
+            }
+            dshApprovalAudits.removeAll { $0.sessionId == sessionId && ($0.sequence ?? Int.max) >= cutoff }
+            if cutoff > requestedSequence { workspaceError = "分支继承的会话内容无法删除。" }
+            try? await loadSessionHistory(sessionId)
+            return cutoff
+        } catch {
+            workspaceError = "未确认会话日志截断，未移除本地记录：\(error.localizedDescription)"
+            return nil
+        }
     }
 
     /// Updates per-Bot disabled tool names (P1-17).
@@ -2081,6 +2093,7 @@ public final class LocalAgentHost: ObservableObject {
         rawInputText: String,
         model: String,
         imagePaths: [String] = [],
+        attachmentPaths: [String] = [],
         attachments: [String] = []
     ) -> QueueRow? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2093,6 +2106,7 @@ public final class LocalAgentHost: ObservableObject {
             rawInputText: rawInputText,
             model: model,
             imagePaths: imagePaths,
+            attachmentPaths: attachmentPaths,
             attachments: attachments,
             isPrivate: isPrivate
         )
@@ -2116,10 +2130,28 @@ public final class LocalAgentHost: ObservableObject {
         return removed
     }
 
-    /// F2: Promotes a queued submission into immediate Steer guidance for the running turn.
+    /// A failed dispatch keeps the original text and attachments in the queue.
+    public func sendNextQueuedSubmission(sessionId: String) async {
+        guard let key = resolveAddress(sessionId)?.canonicalSessionId,
+              !isSessionStreaming(key), canSendChat,
+              let first = queuedSubmissionsBySession[key]?.first,
+              let row = cancelQueuedSubmission(sessionId: key, id: first.id) else { return }
+        if !(await sendMessage(sessionId: key, text: row.text, model: row.model, imagePaths: row.imagePaths)) {
+            queuedSubmissionsBySession[key, default: []].insert(row, at: 0)
+        }
+    }
+
+    /// A queue item with attachments must go through normal send.
     public func steerQueuedSubmission(sessionId: String, id: String) async {
-        guard let row = cancelQueuedSubmission(sessionId: sessionId, id: id) else { return }
-        await steerActiveTurn(sessionId: sessionId, text: row.text, model: row.model)
+        guard let key = resolveAddress(sessionId)?.canonicalSessionId,
+              let index = queuedSubmissionsBySession[key]?.firstIndex(where: { $0.id == id }),
+              let candidate = queuedSubmissionsBySession[key]?[index],
+              candidate.attachments.isEmpty, candidate.imagePaths.isEmpty,
+              let row = cancelQueuedSubmission(sessionId: key, id: id) else { return }
+        if !(await steerActiveTurn(sessionId: key, text: row.text)) {
+            let count = queuedSubmissionsBySession[key]?.count ?? 0
+            queuedSubmissionsBySession[key, default: []].insert(row, at: min(index, count))
+        }
     }
 
     /// F2: Clears any pending queued submissions for a session.
@@ -2220,36 +2252,31 @@ public final class LocalAgentHost: ObservableObject {
     }
     #endif
 
-    public func steerActiveTurn(sessionId: String, text: String, model: String) async {
-        guard let address = resolveAddress(sessionId) else {
-            workspaceError = "无效的会话地址，已拒绝插话引导。"
-            return
-        }
-        let targetId = address.canonicalSessionId
+    @discardableResult
+    public func steerActiveTurn(sessionId: String, text: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        pendingSteerNoteBySession[targetId] = trimmed
-        activeTurnsBySession[targetId]?.streamState.recentSteerNote = trimmed
-        if isSessionStreaming(targetId) {
-            if let channel,
-               let res = try? await channel.request("chat.steer", params: ["sessionId": targetId, "text": trimmed], timeoutSeconds: 10),
-               res["steered"] as? Bool == true {
-                DSHaptics.impact(.light)
-                return
-            }
-            await abortActiveTurn(sessionId: targetId)
-            for _ in 0..<50 {
-                if !isSessionStreaming(targetId) { break }
-                try? await Task.sleep(nanoseconds: 80_000_000)
-            }
-            if isSessionStreaming(targetId) {
-                lastErrorSessionId = targetId
-                lastStreamError = "上一轮正在中止收敛中，插话内容已保留，可稍候点击重发。"
-                DSHaptics.notify(.warning)
-                return
-            }
+        guard !trimmed.isEmpty, let targetId = resolveAddress(sessionId)?.canonicalSessionId,
+              let ctx = activeTurnsBySession[targetId], !ctx.sentCancellation,
+              !ctx.steeringRequestInFlight, let channel else { return false }
+        guard ctx.unconfirmedSteerIDs.count < 32 || ctx.unconfirmedSteerIDs[trimmed] != nil else { return false }
+        let requestId = ctx.unconfirmedSteerIDs[trimmed] ?? UUID().uuidString
+        ctx.unconfirmedSteerIDs[trimmed] = requestId
+        ctx.steeringRequestInFlight = true
+        defer { ctx.steeringRequestInFlight = false }
+        do {
+            let response = try await channel.request("chat.steer", params: [
+                "sessionId": targetId, "turnId": ctx.turnId, "requestId": requestId, "text": trimmed
+            ], timeoutSeconds: 10)
+            guard let accepted = response["steered"] as? Bool else { return false }
+            ctx.unconfirmedSteerIDs.removeValue(forKey: trimmed)
+            guard accepted else { return false }
+            ctx.streamState.recentSteerNote = trimmed
+            DSHaptics.impact(.light)
+            return true
+        } catch {
+            // Never abort a turn or replay a possibly delivered steering request.
+            return false
         }
-        await sendMessage(sessionId: targetId, text: "[插话引导] \(trimmed)", model: model)
     }
 
     /// Refreshes session summaries and cleanly reloads non-private histories modified by Web Workbench or background tasks.
@@ -2414,19 +2441,21 @@ public final class LocalAgentHost: ObservableObject {
         persistWorkspace()
     }
 
-    public func sendMessage(sessionId: String, text: String, model: String, imagePaths: [String] = []) async {
+    /// True means submitted or delivery is uncertain. Only a definitive rejection is safe to retry.
+    @discardableResult
+    public func sendMessage(sessionId: String, text: String, model: String, imagePaths: [String] = []) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, state == .ready, let channel else { return }
+        guard !trimmed.isEmpty, canSendChat, let channel else { return false }
         lastErrorSessionId = sessionId
         guard trimmed.utf8.count <= 262_144 else {
             lastStreamError = "消息超过 256 KB。"
-            return
+            return false
         }
         switch CostBudgetGovernor.shared.evaluateCurrentDailySpend() {
         case .block(let reason):
             lastStreamError = reason
             DSHaptics.notify(.warning)
-            return
+            return false
         case .warn(let reason):
             CostBudgetGovernor.shared.activeBudgetWarning = reason
         case .allow:
@@ -2435,22 +2464,23 @@ public final class LocalAgentHost: ObservableObject {
         guard let address = resolveAddress(sessionId) else {
             lastStreamError = "无效的会话地址（\(sessionId)），已拒绝写入。"
             DSHaptics.notify(.error)
-            return
+            return false
         }
         let targetSessionId = address.canonicalSessionId
-        guard activeTurnsBySession[targetSessionId] == nil else { return }
+        guard activeTurnsBySession[targetSessionId] == nil else { return false }
         guard activeTurnsBySession.count < Self.maxConcurrentNativeTurns else {
             lastStreamError = "当前已有 \(Self.maxConcurrentNativeTurns) 个会话正在并发生成，请等待其中一个完成或停止后再发。"
             DSHaptics.notify(.warning)
-            return
+            return false
         }
+        let generation = runtimeGeneration
         let targetBot = bot(for: address)
         let targetProfile: ProviderProfile? = {
             guard let pid = targetBot?.providerProfileId, !pid.isEmpty else { return nil }
             return ProviderProfileStore.shared.profiles.first(where: { $0.id == pid })
         }()
         var boundRoute = sessionBoundRoutes[targetSessionId]
-        if boundRoute == nil, let resolved = await resolveSessionModelRoute(sessionId: targetSessionId),
+        if boundRoute == nil, let resolved = await resolveSessionModelRoute(sessionId: targetSessionId, requireExplicit: true),
            !resolved.baseURL.isEmpty {
             let entry = SessionBoundModelRoute(
                 providerId: resolved.providerId,
@@ -2471,25 +2501,29 @@ public final class LocalAgentHost: ObservableObject {
             lastErrorSessionId = targetSessionId
             lastStreamError = "当前有其他模型服务商地址的会话正在生成，请等待其完成后再并发发送不同服务商的请求。"
             DSHaptics.notify(.warning)
-            return
+            return false
         }
         if let preset = targetBot?.agentPreset, (preset == "ptc-python" || preset == "cordis"),
            !MemoryGovernor.shared.canAdmitHeavyWork() {
             lastStreamError = "系统可用内存不足（< 180 MB），已拦截重型工具执行以避免闪退，请关闭其他应用后重试。"
             DSHaptics.notify(.warning)
-            return
+            return false
         }
         if targetBot?.isPrivate == true,
            !(await syncPrivateSessionAccess(on: channel)) {
             lastStreamError = "私密会话 Web API 隔离尚未同步；请稍后重试。"
-            return
+            return false
         }
+        guard runtimeGeneration == generation, canSendChat, !Task.isCancelled,
+              activeTurnsBySession[targetSessionId] == nil,
+              activeTurnsBySession.count < Self.maxConcurrentNativeTurns,
+              !activeTurnsBySession.values.contains(where: { $0.effectiveApiBaseURL != effectiveURL }) else { return false }
         if lastCancelledSessionId == targetSessionId { lastCancelledSessionId = nil }
+        runtimeInterruptedSessions.remove(targetSessionId)
         let turnId = UUID().uuidString
-        messagesBySession[targetSessionId, default: []].append(ChatMessageItem(sessionId: targetSessionId, role: "user", content: trimmed))
+        messagesBySession[targetSessionId, default: []].append(ChatMessageItem(id: turnId, sessionId: targetSessionId, role: "user", content: trimmed))
         persistWorkspace()
-        let steerNote = pendingSteerNoteBySession.removeValue(forKey: targetSessionId)
-        let ctx = ActiveTurnContext(sessionId: targetSessionId, turnId: turnId, effectiveApiBaseURL: effectiveURL, steerNote: steerNote)
+        let ctx = ActiveTurnContext(sessionId: targetSessionId, turnId: turnId, effectiveApiBaseURL: effectiveURL, steerNote: nil)
         activeTurnsBySession[targetSessionId] = ctx
         streamFirstTokenMs = nil
         lastStreamError = nil
@@ -2502,7 +2536,7 @@ public final class LocalAgentHost: ObservableObject {
                 guard let self, let active = self.activeTurnsBySession[targetSessionId], active.turnId == turnId else { return }
                 let hasPending = self.pendingApprovals.contains { $0.sessionId == targetSessionId }
                     || self.pendingDSHQuestions.contains { $0.sessionId == targetSessionId }
-                if hasPending {
+                if hasPending || self.retryRequests[targetSessionId] != nil {
                     active.lastActivityAt = Date()
                     continue
                 }
@@ -2593,9 +2627,13 @@ public final class LocalAgentHost: ObservableObject {
                 }
             }
         }
+        guard activeTurnsBySession[targetSessionId] === ctx, !ctx.sentCancellation else {
+            removeUnsubmittedMessage(sessionId: targetSessionId, turnId: turnId)
+            return false
+        }
         do {
-            _ = try await channel.request("chat.send", params: [
-                "sessionId": targetSessionId, "turnId": turnId, "model": model, "apiBaseURL": effectiveURL,
+            let receipt = try await channel.request("chat.send", params: [
+                "sessionId": targetSessionId, "turnId": turnId, "model": boundRoute?.model ?? model, "apiBaseURL": effectiveURL,
                 "endpointModels": endpointModels,
                 "systemPrompt": bot?.systemPrompt ?? "",
                 "pinnedMemories": pinnedMemoriesText,
@@ -2610,15 +2648,39 @@ public final class LocalAgentHost: ObservableObject {
                 "redteamMode": bot?.redteamToolsEnabled ?? false,
                 "redteamWriteEnabled": bot?.redteamWriteEnabled ?? false,
                 "redteamSensitiveDataEnabled": bot?.redteamSensitiveDataEnabled ?? false,
-                "imagePaths": imagePaths,
+                "imagePaths": imagePaths, "interactiveRetry": true,
                 "text": trimmed, "legacyHistory": legacyHistory
             ])
+            if receipt["status"] as? String == "aborted" {
+                removeUnsubmittedMessage(sessionId: targetSessionId, turnId: turnId)
+                return false
+            }
+            return true
         } catch {
-            guard activeTurnsBySession[targetSessionId]?.turnId == turnId else { return }
-            lastErrorSessionId = targetSessionId
-            lastStreamError = error.localizedDescription
-            finishTurn(for: targetSessionId)
+            if let frameError = error as? IPCFrameError,
+               case .remoteError(let code, _) = frameError, code != -32070 {
+                removeUnsubmittedMessage(sessionId: targetSessionId, turnId: turnId)
+                if activeTurnsBySession[targetSessionId] === ctx {
+                    lastErrorSessionId = targetSessionId
+                    lastStreamError = error.localizedDescription
+                    finishTurn(for: targetSessionId, params: ["status": "rejected"])
+                }
+                return false
+            }
+            // Transport loss does not tell us that the model did not receive the turn.
+            // Keep observing the original turn; do not release the queue or replay it.
+            if activeTurnsBySession[targetSessionId] === ctx, ctx.firstTokenMs == nil,
+               retryRequests[targetSessionId] == nil {
+                unconfirmedSubmissionSessions.insert(targetSessionId)
+            }
+            return true
         }
+    }
+
+    private func removeUnsubmittedMessage(sessionId: String, turnId: String) {
+        guard messagesBySession[sessionId]?.contains(where: { $0.id == turnId && $0.sequence == nil }) == true else { return }
+        messagesBySession[sessionId]?.removeAll { $0.id == turnId && $0.sequence == nil }
+        persistWorkspace()
     }
 
     /// Executes a real DSH slash command (`/compact`, `/plan`, etc.) via `ctx.commands.execute`
@@ -2876,6 +2938,28 @@ public final class LocalAgentHost: ObservableObject {
             bots[index].agentPreset = "standard"
         }
         persistWorkspace()
+    }
+
+    public func retryModelStep(sessionId: String, requestId: String) async {
+        guard retryRequests[sessionId] == requestId,
+              let ctx = activeTurnsBySession[sessionId], !ctx.sentCancellation,
+              let channel, submittingRetryIDs.insert(requestId).inserted else { return }
+        defer { submittingRetryIDs.remove(requestId) }
+        retryReceiptErrors.remove(requestId)
+        do {
+            let receipt = try await channel.request("chat.retry", params: [
+                "sessionId": sessionId, "turnId": ctx.turnId, "requestId": requestId
+            ], timeoutSeconds: 10)
+            guard receipt["accepted"] is Bool else { throw IPCFrameError.invalidJSON }
+            if retryRequests[sessionId] == requestId {
+                retryRequests.removeValue(forKey: sessionId)
+                ctx.lastActivityAt = Date()
+            }
+        } catch {
+            if retryRequests[sessionId] == requestId {
+                retryReceiptErrors.insert(requestId)
+            }
+        }
     }
 
     public func regenerateLastReply(sessionId: String, model: String) async {
@@ -3301,6 +3385,7 @@ public final class LocalAgentHost: ObservableObject {
                     await ARM64GuestPTYWebTerminal.shared.closeAll()
                     await LinuxPTYRuntimeRegistry.shared.stop()
                     self.effectiveWebSearchSendOriginalQuestion = false
+                    self.runtimeRecovering = false
                     self.resolveRuntimeReadiness(.channelClosed)
                     guard self.state == .ready else { return }
                     for ctx in self.activeTurnsBySession.values {
@@ -3319,12 +3404,15 @@ public final class LocalAgentHost: ObservableObject {
                             )
                         }
                     }
+                    self.approvalReceiptErrors.removeAll()
                     self.pendingApprovals.removeAll()
                     self.pendingDSHQuestions.removeAll()
                     let message = "内嵌 DSH 运行时已退出，请重新启动应用。"
                     if !self.activeTurnsBySession.isEmpty {
                         self.lastStreamError = message
                         for sId in Array(self.activeTurnsBySession.keys) {
+                            self.lastErrorSessionId = sId
+                            self.runtimeInterruptedSessions.insert(sId)
                             self.finishTurn(for: sId, params: ["status": "error"])
                         }
                     }
@@ -3441,10 +3529,20 @@ public final class LocalAgentHost: ObservableObject {
             loadedHistoryIDs.remove(sessionId)
             historyCursors.removeValue(forKey: sessionId)
         }
+        for sessionId in keepIds { compactOldToolActivityPayloads(sessionId: sessionId, keepRecent: 12) }
         if dshToolActivities.count > 120 {
             let protected = dshToolActivities.filter { keepIds.contains($0.sessionId) }
-            let others = dshToolActivities.filter { !keepIds.contains($0.sessionId) }.suffix(max(0, 120 - protected.count))
-            dshToolActivities = Array(others) + protected
+            let hidden = dshToolActivities.filter { !keepIds.contains($0.sessionId) }
+            let capacity = max(0, 120 - protected.count)
+            let evictedSessions = Set(hidden.prefix(max(0, hidden.count - capacity)).map(\.sessionId))
+            for sessionId in evictedSessions {
+                historyLoads.removeValue(forKey: sessionId)?.cancel()
+                historyEpochs[sessionId] = UUID()
+                loadedHistoryIDs.remove(sessionId)
+                loadingHistoryIDs.remove(sessionId)
+                historyCursors.removeValue(forKey: sessionId)
+            }
+            dshToolActivities = Array(hidden.suffix(capacity)) + protected
         }
         if dshApprovalAudits.count > 100 {
             let protected = dshApprovalAudits.filter { keepIds.contains($0.sessionId) }
@@ -3462,6 +3560,7 @@ public final class LocalAgentHost: ObservableObject {
             for ctx in activeTurnsBySession.values {
                 ctx.sentCancellation = true
             }
+            approvalReceiptErrors.removeAll()
             pendingApprovals.removeAll()
             pendingDSHQuestions.removeAll()
         }
@@ -3519,6 +3618,7 @@ public final class LocalAgentHost: ObservableObject {
         }
         ctx.sentCancellation = true
         ctx.streamState.phase = .cancelling
+        approvalReceiptErrors.subtract(pendingApprovals.lazy.filter { $0.turnId == turnId }.map(\.id))
         pendingApprovals.removeAll { $0.turnId == turnId }
         pendingDSHQuestions.removeAll { $0.turnId == turnId }
         do {
@@ -3535,32 +3635,60 @@ public final class LocalAgentHost: ObservableObject {
         }
     }
 
-    public func respondToApproval(id: String, approved: Bool) async {
-        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id) else { return }
-        guard let approval = pendingApprovals.first(where: { $0.id == id }),
+    public func respondToApproval(id: String, approved: Bool, sessionLease: Bool = false) async {
+        guard let approval = pendingApprovals.first(where: { $0.id == id }) else { return }
+        await settleApproval(approval, approved: approved, sessionLease: sessionLease)
+    }
+
+    @discardableResult
+    private func settleApproval(_ approval: PendingApproval, approved: Bool, sessionLease: Bool = false) async -> Bool {
+        let id = approval.id
+        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id),
               let ctx = activeTurnsBySession[approval.sessionId],
-              approval.turnId == ctx.turnId, !ctx.sentCancellation else {
-            pendingApprovals.removeAll { $0.id == id }
-            return
-        }
+              ctx.turnId == approval.turnId, !ctx.sentCancellation else { return false }
         inFlightRequestIDs.insert(id)
         defer { inFlightRequestIDs.remove(id) }
-        let params: [String: Any] = [
+        approvalReceiptErrors.remove(id)
+        var params: [String: Any] = [
             "approvalId": id, "turnId": approval.turnId, "sessionId": approval.sessionId, "approved": approved
         ]
-        let receipt: [String: Any]?
-        if approval.isDSH {
-            receipt = try? await channel?.request("approval.respond", params: params)
-        } else {
-            receipt = try? await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
+        if sessionLease { params["outcome"] = "allowed-session" }
+        do {
+            let receipt: [String: Any]
+            if approval.isDSH {
+                guard let channel else { throw IPCFrameError.channelClosed }
+                receipt = try await channel.request("approval.respond", params: params, timeoutSeconds: 10)
+            } else {
+                receipt = try await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
+            }
+            guard let found = receipt["found"] as? Bool else { throw IPCFrameError.invalidJSON }
+            closeApproval(id)
+            return found
+        } catch {
+            guard activeTurnsBySession[approval.sessionId] === ctx, !ctx.sentCancellation,
+                  !resolvedRequestIDs.contains(id) else { return false }
+            // A transport error must not turn a silently handled request into an approval card.
+            if pendingApprovals.contains(where: { $0.id == id }) {
+                approvalReceiptErrors.insert(id)
+            }
+            return false
         }
-        if receipt?["found"] as? Bool == true {
-            if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
-            resolvedRequestIDs.insert(id)
-            pendingApprovals.removeAll { $0.id == id }
-        } else {
-            pendingApprovals.removeAll { $0.id == id }
-            workspaceError = "该审批请求已失效或已被其他入口处理。"
+    }
+
+    private func closeApproval(_ id: String) {
+        approvalReceiptErrors.remove(id)
+        if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
+        resolvedRequestIDs.insert(id)
+        guard let closed = pendingApprovals.first(where: { $0.id == id }) else { return }
+        pendingApprovals.removeAll { $0.id == id }
+        if let state = activeTurnsBySession[closed.sessionId]?.streamState,
+           case .awaitingApproval = state.phase {
+            if let next = pendingApprovals.first(where: { $0.turnId == closed.turnId }) {
+                state.phase = .awaitingApproval(next.tool)
+            } else {
+                state.phase = .connecting
+                state.liveToolSummary = nil
+            }
         }
     }
 
@@ -4025,6 +4153,7 @@ public final class LocalAgentHost: ObservableObject {
     public func hasOlderHistory(_ id: String) -> Bool { historyCursors[id] != nil }
 
     public func discardSessionHistoryCache(_ id: String) {
+        historyLoads.removeValue(forKey: id)?.cancel()
         historyEpochs[id] = UUID()
         loadedHistoryIDs.remove(id)
         historyCursors[id] = nil
@@ -4037,20 +4166,37 @@ public final class LocalAgentHost: ObservableObject {
     public func loadSessionHistory(_ rawId: String, older: Bool = false) async throws {
         guard let address = resolveAddress(rawId) else { return }
         let id = address.canonicalSessionId
-        guard let rpc = rpc(), !loadingHistoryIDs.contains(id),
+        if let pending = historyLoads[id] {
+            try await pending.value
+            return
+        }
+        guard let rpc = rpc(),
               older ? historyCursors[id] != nil : !loadedHistoryIDs.contains(id) else { return }
         let epoch = UUID()
         let generation = runtimeGeneration
         historyEpochs[id] = epoch
         loadingHistoryIDs.insert(id)
-        defer {
-            if historyEpochs[id] == epoch { loadingHistoryIDs.remove(id) }
+        let cursor = older ? historyCursors[id] : nil
+        let task = Task { @MainActor in
+            // The cache owns this request. Leaving and reopening Chat can share its result.
+            defer {
+                if self.historyEpochs[id] == epoch {
+                    self.historyLoads.removeValue(forKey: id)
+                    self.loadingHistoryIDs.remove(id)
+                }
+            }
+            var request: [String: Any] = ["sessionId": id]
+            if let cursor { request["beforeSeq"] = cursor }
+            let response = try await rpc.request("session.history.page", params: request, timeoutSeconds: 15)
+            try Task.checkCancellation()
+            guard self.historyEpochs[id] == epoch, self.runtimeGeneration == generation else { return }
+            self.mergeHistoryPage(response, sessionId: id)
         }
-        var request: [String: Any] = ["sessionId": id]
-        if older { request["beforeSeq"] = historyCursors[id] }
-        let response = try await rpc.request("session.history.page", params: request, timeoutSeconds: 15)
-        try Task.checkCancellation()
-        guard historyEpochs[id] == epoch, runtimeGeneration == generation else { return }
+        historyLoads[id] = task
+        try await task.value
+    }
+
+    private func mergeHistoryPage(_ response: [String: Any], sessionId id: String) {
         let persisted = Self.decodeHistoryMessages(response, sessionId: id)
         let activities = (response["toolActivities"] as? [[String: Any]] ?? []).compactMap { record -> DSHToolActivity? in
             guard let activityId = record["id"] as? String,
@@ -4102,19 +4248,30 @@ public final class LocalAgentHost: ObservableObject {
             }
         }
         messagesBySession[id] = Self.sortSessionMessages(merged)
-        for activity in activities {
-            if let existingIndex = dshToolActivities.firstIndex(where: {
-                $0.sessionId == id && $0.callId == activity.callId
-            }) {
-                // Keep the richer live payload while adding the durable sequence
-                // needed to reopen its full history record after reconnect.
-                dshToolActivities[existingIndex].callSequence = activity.callSequence
-                if dshToolActivities[existingIndex].sequence == nil {
-                    dshToolActivities[existingIndex].sequence = activity.sequence
-                }
-            } else {
-                dshToolActivities.append(activity)
+        if !activities.isEmpty {
+            var mergedActivities = dshToolActivities
+            var positions: [String: Int] = [:]
+            for index in mergedActivities.indices where mergedActivities[index].sessionId == id {
+                positions[mergedActivities[index].id] = index
             }
+            for activity in activities {
+                if let index = positions[activity.id] {
+                    // Preserve live previews, but an authoritative result can settle an older unknown row.
+                    if let sequence = activity.callSequence { mergedActivities[index].callSequence = sequence }
+                    if mergedActivities[index].sequence == nil {
+                        mergedActivities[index].sequence = activity.sequence
+                    }
+                    if mergedActivities[index].phase == "unknown", activity.phase != "unknown" {
+                        mergedActivities[index].phase = activity.phase
+                        mergedActivities[index].result = activity.result
+                        mergedActivities[index].sequence = activity.sequence
+                    }
+                } else {
+                    positions[activity.id] = mergedActivities.count
+                    mergedActivities.append(activity)
+                }
+            }
+            dshToolActivities = mergedActivities
         }
         for audit in approvals {
             if let existingIndex = dshApprovalAudits.firstIndex(where: {
@@ -4152,6 +4309,8 @@ public final class LocalAgentHost: ObservableObject {
         ], timeoutSeconds: 30)
         try Task.checkCancellation()
         guard generation == runtimeGeneration,
+              response["id"] as? String == activity.id,
+              response["callSequence"] as? Int == sequence,
               response["callId"] as? String == activity.callId,
               let arguments = response["arguments"] as? String,
               let argumentsNext = response["argumentsNext"] as? Int,
@@ -4183,7 +4342,7 @@ public final class LocalAgentHost: ObservableObject {
                 sequence: record["sequence"] as? Int
             )
             message.historyPreview = record["truncated"] as? Bool
-            message.incomplete = false
+            message.incomplete = record["incomplete"] as? Bool ?? false
             return message
         }
     }
@@ -4437,14 +4596,26 @@ public final class LocalAgentHost: ObservableObject {
                 self?.invalidateLoopbackWebSession()
                 self?.runtimeGeneration = UUID()
                 self?.resolveRuntimeReadiness()
+                if safeMode { self?.runtimeRecovering = false }
             }
             if shouldResyncSettings && !safeMode {
+                let generation = await MainActor.run { self?.runtimeGeneration }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.runtimeGeneration == generation else { return }
+                    let privateAccessSynced = await self.syncPrivateSessionAccess(on: rpc)
+                    guard self.runtimeGeneration == generation else { return }
+                    guard privateAccessSynced else {
+                        self.runtimeRecovering = false
+                        self.state = .failed("DSH 已恢复，但私密会话隔离未同步。请重新启动应用。")
+                        return
+                    }
                     do {
                         try await self.syncLiveRuntimeConfig(on: rpc)
+                        if self.runtimeGeneration == generation { self.runtimeRecovering = false }
                     } catch {
+                        guard self.runtimeGeneration == generation else { return }
                         self.effectiveWebSearchSendOriginalQuestion = false
+                        self.runtimeRecovering = false
                         self.workspaceError = "DSH 运行时已恢复，但设置同步失败：\(error.localizedDescription)"
                     }
                 }
@@ -5358,6 +5529,7 @@ public final class LocalAgentHost: ObservableObject {
             grew = true
         }
         if !ctx.pendingContentBuffer.isEmpty {
+            if ctx.firstVisibleTextAt == nil { ctx.firstVisibleTextAt = Date() }
             ctx.streamState.appendContent(ctx.pendingContentBuffer)
             ctx.pendingContentBuffer = ""
             if !ctx.sentCancellation {
@@ -5372,10 +5544,10 @@ public final class LocalAgentHost: ObservableObject {
                 ctx.firstStreamTokenAt = now
             }
             let wallElapsed = max(0.25, now.timeIntervalSince(ctx.startedAt))
-            let genElapsed = max(0.25, now.timeIntervalSince(ctx.firstStreamTokenAt ?? ctx.startedAt))
             ctx.streamState.elapsedSeconds = Int(wallElapsed)
-            let totalChars = ctx.streamState.content.count + ctx.streamState.reasoning.count
-            ctx.streamState.charsPerSecond = max(1, Int(Double(totalChars) / genElapsed))
+            if let firstText = ctx.firstVisibleTextAt, now.timeIntervalSince(firstText) >= 1.0 {
+                ctx.streamState.charsPerSecond = Int(Double(ctx.streamState.content.count) / now.timeIntervalSince(firstText))
+            }
             checkpointStreamingDraftIfNeeded(for: ctx)
         }
     }
@@ -5399,6 +5571,10 @@ public final class LocalAgentHost: ObservableObject {
         guard let targetSessionId, let ctx = activeTurnsBySession[targetSessionId] else {
             syncActiveStreamMirrors()
             return
+        }
+        unconfirmedSubmissionSessions.remove(targetSessionId)
+        if let requestId = retryRequests.removeValue(forKey: targetSessionId) {
+            retryReceiptErrors.remove(requestId)
         }
         flushPendingStreamBuffers(for: targetSessionId)
         clearStreamingDraft(turnId: ctx.turnId)
@@ -5435,7 +5611,7 @@ public final class LocalAgentHost: ObservableObject {
         if let userMeta = params["userMessage"] as? [String: Any],
            let userSeq = userMeta["seq"] as? Int,
            var list = messagesBySession[targetSessionId],
-           let lastUserIdx = list.lastIndex(where: { $0.role == "user" && $0.sequence == nil }) {
+           let lastUserIdx = list.firstIndex(where: { $0.id == turnId && $0.sequence == nil }) {
             let existing = list[lastUserIdx]
             let authId = (userMeta["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? existing.id
             let authTs: Date = {
@@ -5468,7 +5644,8 @@ public final class LocalAgentHost: ObservableObject {
                     return Date()
                 }()
                 var item = ChatMessageItem(id: msgId, sessionId: targetSessionId, role: "assistant", content: text, reasoning: think, timestamp: ts, sequence: seq)
-                item.incomplete = isIncomplete
+                item.incomplete = (round["incomplete"] as? Bool == true) || isIncomplete
+                item.historyPreview = round["truncated"] as? Bool
                 if let existingIdx = messagesBySession[targetSessionId]?.firstIndex(where: { $0.id == msgId }) {
                     messagesBySession[targetSessionId]?[existingIdx] = item
                 } else {
@@ -5521,37 +5698,16 @@ public final class LocalAgentHost: ObservableObject {
         ctx.stallWatchdogTask?.cancel()
         ctx.stallWatchdogTask = nil
         ctx.streamState.reset()
+        compactOldToolActivityPayloads(sessionId: targetSessionId)
         activeTurnsBySession.removeValue(forKey: targetSessionId)
+        approvalReceiptErrors.subtract(pendingApprovals.lazy.filter { $0.turnId == turnId }.map(\.id))
         pendingApprovals.removeAll { $0.turnId == turnId }
         pendingDSHQuestions.removeAll { $0.turnId == turnId }
         syncActiveStreamMirrors()
 
-        // F2: Automatically dispatch the next queued message when a turn completes normally (not aborted).
-        // Check engine readiness BEFORE dequeuing (review G4): if the engine is not ready, leave the
-        // item queued for the next finishTurn instead of silently dropping it.
-        if lastCancelledSessionId != targetSessionId,
-           self.state == .ready,
-           var queue = queuedSubmissionsBySession[targetSessionId],
-           !queue.isEmpty {
-            let nextItem = queue.removeFirst()
-            if queue.isEmpty {
-                queuedSubmissionsBySession.removeValue(forKey: targetSessionId)
-            } else {
-                queuedSubmissionsBySession[targetSessionId] = queue
-            }
+        if params["status"] as? String == "completed", lastCancelledSessionId != targetSessionId {
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.state == .ready else {
-                    // Engine went down between dequeue and dispatch: put the item back at the head.
-                    self.queuedSubmissionsBySession[targetSessionId, default: []].insert(nextItem, at: 0)
-                    return
-                }
-                await self.sendMessage(
-                    sessionId: targetSessionId,
-                    text: nextItem.text,
-                    model: nextItem.model,
-                    imagePaths: nextItem.imagePaths
-                )
+                await self?.sendNextQueuedSubmission(sessionId: targetSessionId)
             }
         }
     }
@@ -5580,7 +5736,32 @@ public final class LocalAgentHost: ObservableObject {
                     }
                     continue
                 }
+                if method == "runtime.recovering" {
+                    self.runtimeRecovering = true
+                    self.runtimeGeneration = UUID()
+                    self.effectiveWebSearchSendOriginalQuestion = false
+                    self.approvalReceiptErrors.removeAll()
+                    self.pendingApprovals.removeAll()
+                    self.pendingDSHQuestions.removeAll()
+                    for ctx in self.activeTurnsBySession.values {
+                        let sessionId = ctx.sessionId
+                        let turnId = ctx.turnId
+                        Task {
+                            await self.workspaceCapabilities.cancelNativeTool(
+                                botId: sessionId, turnId: turnId,
+                                pythonCanceller: { botId, turnId in
+                                    await EmbeddedPythonRunner.shared.cancel(sessionID: botId, turnID: turnId)
+                                },
+                                terminalCanceller: { botId, turnId in
+                                    await ARM64GuestPTYCommandRunner.shared.cancel(sessionID: botId, turnID: turnId)
+                                }
+                            )
+                        }
+                    }
+                    continue
+                }
                 if method == "runtime.failed" {
+                    self.runtimeRecovering = false
                     let message = params["message"] as? String ?? "内嵌 DSH 运行时启动失败。"
                     self.resolveRuntimeReadiness(.remoteError(code: -32000, message: message))
                     self.effectiveWebSearchSendOriginalQuestion = false
@@ -5631,7 +5812,16 @@ public final class LocalAgentHost: ObservableObject {
                       let turnId = params["turnId"] as? String,
                       let ctx = self.activeTurnsBySession[sessionId],
                       ctx.turnId == turnId else { continue }
+                self.unconfirmedSubmissionSessions.remove(sessionId)
                 switch method {
+                case "chat.retryAvailable":
+                    guard !ctx.sentCancellation, let requestId = params["requestId"] as? String else { continue }
+                    ctx.lastActivityAt = Date()
+                    self.flushPendingStreamBuffers(for: sessionId)
+                    if let previous = self.retryRequests.updateValue(requestId, forKey: sessionId) {
+                        self.retryReceiptErrors.remove(previous)
+                    }
+                    ctx.streamState.sealLastSegmentIfNeeded()
                 case "chat.delta":
                     guard !ctx.sentCancellation else { continue }
                     ctx.lastActivityAt = Date()
@@ -5641,8 +5831,16 @@ public final class LocalAgentHost: ObservableObject {
                         self.streamFirstTokenMs = ttft
                         ctx.streamState.firstTokenMs = ttft
                     }
-                    ctx.pendingReasoningBuffer += params["reasoning"] as? String ?? ""
-                    ctx.pendingContentBuffer += params["content"] as? String ?? ""
+                    let reasoningDelta = params["reasoning"] as? String ?? ""
+                    let contentDelta = params["content"] as? String ?? ""
+                    if !reasoningDelta.isEmpty {
+                        if !ctx.pendingContentBuffer.isEmpty { self.flushPendingStreamBuffers(for: sessionId) }
+                        ctx.pendingReasoningBuffer += reasoningDelta
+                    }
+                    if !contentDelta.isEmpty {
+                        if !ctx.pendingReasoningBuffer.isEmpty { self.flushPendingStreamBuffers(for: sessionId) }
+                        ctx.pendingContentBuffer += contentDelta
+                    }
                     self.scheduleStreamFlushIfNeeded(for: sessionId)
                 case "chat.tool_draft":
                     guard !ctx.sentCancellation else { continue }
@@ -5650,7 +5848,7 @@ public final class LocalAgentHost: ObservableObject {
                     if !ctx.pendingReasoningBuffer.isEmpty || !ctx.pendingContentBuffer.isEmpty {
                         self.flushPendingStreamBuffers(for: sessionId)
                     }
-                    ctx.streamState.sealLastSegmentIfNeeded()
+                    // An argument preview is not an executed tool boundary.
                     let draftName = params["toolName"] as? String ?? "工具"
                     let argChars = params["argChars"] as? Int ?? 0
                     let preview = (params["preview"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5663,6 +5861,12 @@ public final class LocalAgentHost: ObservableObject {
                         ctx.streamState.liveToolSummary = "准备调用 \(draftName)…"
                     }
                 case "chat.done":
+                    if params["interruptedByRuntime"] as? Bool == true {
+                        self.runtimeInterruptedSessions.insert(sessionId)
+                    }
+                    if params["submitted"] as? Bool == false {
+                        self.removeUnsubmittedMessage(sessionId: sessionId, turnId: turnId)
+                    }
                     if let err = params["error"] as? String {
                         self.lastErrorSessionId = sessionId
                         self.lastStreamError = err
@@ -5677,7 +5881,7 @@ public final class LocalAgentHost: ObservableObject {
 
     private func handleNativeApprovalNotification(method: String, params: [String: Any]) {
         if method == "approval.closed" {
-            pendingApprovals.removeAll { $0.id == params["approvalId"] as? String }
+            if let id = params["approvalId"] as? String { closeApproval(id) }
             return
         }
         guard method == "approval.request",
@@ -5689,6 +5893,8 @@ public final class LocalAgentHost: ObservableObject {
               let tool = params["tool"] as? String,
               let summary = params["summary"] as? String else { return }
 
+        guard !resolvedRequestIDs.contains(id), !inFlightRequestIDs.contains(id),
+              !pendingApprovals.contains(where: { $0.id == id }) else { return }
         let rootBotId = resolveAddress(sessionId)?.botID ?? sessionId
         let botMode = bots.first(where: { $0.id == rootBotId })?.permissionMode ?? "ask"
         let lowerTool = tool.lowercased()
@@ -5705,22 +5911,24 @@ public final class LocalAgentHost: ObservableObject {
         if botMode == "readOnly" && isWriteOrMutate {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 只读保护拦截：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApprovalSilently(approval, approved: false) }
+            Task { _ = await settleApproval(approval, approved: false) }
             return
         }
 
         let isHighRiskDestructive = Self.isHighRiskDestructiveApproval(tool: lowerTool, summary: summary)
-        if botMode == "autoReview" && !isHighRiskDestructive {
+        let localRead = !approval.isDSH && lowerTool == "device_status"
+        let sandboxWrite = !approval.isDSH && ["workspace_write", "workspace_edit"].contains(lowerTool)
+        if botMode == "autoReview" && (localRead || sandboxWrite) && !isHighRiskDestructive {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 沙盒免打扰放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApprovalSilently(approval, approved: true) }
+            Task { _ = await settleApproval(approval, approved: true) }
             return
         }
 
-        if autoReviewEnabled && !isWriteOrMutate {
+        if autoReviewEnabled && localRead && botMode != "ask" {
             autoReviewLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] 只读自动审查放行：\(tool)", at: 0)
             if autoReviewLog.count > 40 { autoReviewLog = Array(autoReviewLog.prefix(40)) }
-            Task { await respondToApprovalSilently(approval, approved: true) }
+            Task { _ = await settleApproval(approval, approved: true) }
             return
         }
 
@@ -5736,28 +5944,6 @@ public final class LocalAgentHost: ObservableObject {
         if !compactApproval.isEmpty {
             ctx.streamState.liveToolSummary = "\(tool): \(String(compactApproval.prefix(84)))"
         }
-    }
-
-    private func respondToApprovalSilently(_ approval: PendingApproval, approved: Bool) async {
-        let id = approval.id
-        guard !inFlightRequestIDs.contains(id), !resolvedRequestIDs.contains(id) else { return }
-        guard let ctx = activeTurnsBySession[approval.sessionId],
-              approval.turnId == ctx.turnId, !ctx.sentCancellation else { return }
-        inFlightRequestIDs.insert(id)
-        defer { inFlightRequestIDs.remove(id) }
-        let params: [String: Any] = [
-            "approvalId": id,
-            "turnId": approval.turnId,
-            "sessionId": approval.sessionId,
-            "approved": approved,
-        ]
-        if approval.isDSH {
-            _ = try? await channel?.request("approval.respond", params: params)
-        } else {
-            _ = try? await workspaceCapabilities.nativeWorkspaceRequest(method: "approval.respond", params: params)
-        }
-        if resolvedRequestIDs.count > 500 { resolvedRequestIDs.removeAll(keepingCapacity: true) }
-        resolvedRequestIDs.insert(id)
     }
 
     private static func isHighRiskDestructiveApproval(tool: String, summary: String) -> Bool {
@@ -5781,12 +5967,12 @@ public final class LocalAgentHost: ObservableObject {
 
     public func approveAndSwitchToAutoReview(id: String) async {
         guard let approval = pendingApprovals.first(where: { $0.id == id }) else { return }
+        guard await settleApproval(approval, approved: true) else { return }
         let rootBotId = resolveAddress(approval.sessionId)?.botID ?? approval.sessionId
         if let index = bots.firstIndex(where: { $0.id == rootBotId }) {
             bots[index].permissionMode = "autoReview"
             persistWorkspace()
         }
-        await respondToApproval(id: id, approved: true)
     }
 
     private func handleDSHQuestionNotification(method: String, params: [String: Any]) {
@@ -5826,17 +6012,24 @@ public final class LocalAgentHost: ObservableObject {
               let turnId = params["turnId"] as? String,
               let ctx = activeTurnsBySession[sessionId],
               ctx.turnId == turnId, !ctx.sentCancellation,
-              let callId = params["callId"] as? String, !callId.isEmpty else { return }
+              let callId = params["callId"] as? String, !callId.isEmpty,
+              let activityId = params["activityId"] as? String, !activityId.isEmpty else { return }
+        let existingIndex = dshToolActivities.firstIndex {
+            $0.sessionId == sessionId && $0.id == activityId
+        }
         let phase = params["phase"] as? String ?? "started"
         let toolName = params["toolName"] as? String ?? "DSH tool"
         let redactedArgs = (params["arguments"] as? String).map { SecretRedactor.redactCommonTokens($0) }
         let redactedResult = (params["result"] as? String).map { SecretRedactor.redactCommonTokens($0) }
+        if phase == "started", let existingIndex, dshToolActivities[existingIndex].phase != "started" {
+            return
+        }
         if phase == "started" {
             // Flush any buffered speech/thinking first so it seals BEFORE this tool group in chronological order.
             if !ctx.pendingReasoningBuffer.isEmpty || !ctx.pendingContentBuffer.isEmpty {
                 flushPendingStreamBuffers(for: sessionId)
             }
-            ctx.streamState.recordToolCall(callId: callId)
+            ctx.streamState.recordToolCall(callId: activityId)
             ctx.streamState.phase = .toolRunning(toolName)
             if let action = DSHToolActivity.extractActionSummary(
                 toolName: toolName,
@@ -5847,12 +6040,15 @@ public final class LocalAgentHost: ObservableObject {
             } else {
                 ctx.streamState.liveToolSummary = nil
             }
-        } else {
-            ctx.streamState.recordToolCall(callId: callId)
+        } else if existingIndex == nil {
+            // A result without a corresponding start can still create its first card.
+            // Drain earlier text before inserting it to preserve the timeline.
+            if !ctx.pendingReasoningBuffer.isEmpty || !ctx.pendingContentBuffer.isEmpty {
+                flushPendingStreamBuffers(for: sessionId)
+            }
+            ctx.streamState.recordToolCall(callId: activityId)
         }
-        if let index = dshToolActivities.firstIndex(where: {
-            $0.sessionId == sessionId && $0.callId == callId
-        }) {
+        if let index = existingIndex {
             dshToolActivities[index].phase = phase
             if let arguments = redactedArgs { dshToolActivities[index].arguments = arguments }
             if let result = redactedResult { dshToolActivities[index].result = result }
@@ -5868,7 +6064,7 @@ public final class LocalAgentHost: ObservableObject {
             }
         } else {
             dshToolActivities.append(DSHToolActivity(
-                id: callId,
+                id: activityId,
                 callId: callId,
                 sessionId: sessionId,
                 turnId: turnId,
@@ -5883,11 +6079,39 @@ public final class LocalAgentHost: ObservableObject {
                 durationMs: params["durationMs"] as? Int
             ))
         }
-        let sessionActivities = dshToolActivities.filter { $0.sessionId == sessionId }
-        if sessionActivities.count > 40 {
-            let removals = Set(sessionActivities.prefix(sessionActivities.count - 40).map(\.id))
-            dshToolActivities.removeAll { $0.sessionId == sessionId && removals.contains($0.id) }
+        if phase != "started", case .toolRunning = ctx.streamState.phase {
+            if let running = dshToolActivities.last(where: { $0.sessionId == sessionId && $0.turnId == turnId && $0.phase == "started" }) {
+                ctx.streamState.phase = .toolRunning(running.toolName)
+                ctx.streamState.liveToolSummary = nil
+            } else {
+                ctx.streamState.phase = .connecting
+                ctx.streamState.liveToolSummary = nil
+            }
         }
+    }
+
+    /// Keep timeline rows and their disk locators; only trim old, reloadable preview payloads.
+    private func compactOldToolActivityPayloads(sessionId: String, keepRecent: Int = 40) {
+        var recent = keepRecent
+        var compacted: [DSHToolActivity]?
+        for index in dshToolActivities.indices.reversed() where dshToolActivities[index].sessionId == sessionId {
+            if recent > 0 { recent -= 1; continue }
+            guard dshToolActivities[index].phase != "started", dshToolActivities[index].callSequence != nil else { continue }
+            let arguments = dshToolActivities[index].arguments
+            let result = dshToolActivities[index].result
+            func preview(_ text: String) -> String {
+                let utf8 = text.utf8
+                guard utf8.count > 600 else { return text }
+                var end = utf8.index(utf8.startIndex, offsetBy: 480)
+                while utf8[end] & 0xC0 == 0x80 { end = utf8.index(before: end) }
+                return String(decoding: utf8[..<end], as: UTF8.self) + "…"
+            }
+            guard arguments.utf8.count > 600 || result.utf8.count > 600 else { continue }
+            if compacted == nil { compacted = dshToolActivities }
+            compacted?[index].arguments = preview(arguments)
+            compacted?[index].result = preview(result)
+        }
+        if let compacted { dshToolActivities = compacted }
     }
 
     private func handleDSHApprovalAuditNotification(_ params: [String: Any]) {

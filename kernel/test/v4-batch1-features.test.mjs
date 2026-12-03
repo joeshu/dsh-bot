@@ -160,6 +160,16 @@ test('Batch1-F3: ProviderRouter blocks plaintext API keys, persists providers to
   assert.equal(routeA.model, 'claude-3-7-sonnet')
   assert.equal(routeB.providerBaseURL, 'https://api.groq.com/openai/v1')
   assert.equal(routeDefault.providerId, 'deepseek')
+  assert.ok(routeA.isBound)
+  assert.ok(routeB.isBound)
+  assert.equal(routeDefault.isBound, false)
+  router.upsertProvider({ id: 'groq', name: 'Groq', protocol: 'openai',
+    baseUrl: 'https://api.groq.com/openai/v1', models: ['new-model'] })
+  const invalidated = router.resolveRoute('sess-B')
+  assert.equal(invalidated.isBound, false)
+  assert.equal(invalidated.providerId, routeDefault.providerId)
+  assert.equal(invalidated.model, routeDefault.model)
+  assert.equal(router.resolveRoute('sess-A').model, routeA.model)
   router.close()
 })
 

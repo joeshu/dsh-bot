@@ -1,6 +1,10 @@
 name: iOS Native Release
 
 on:
+  workflow_run:
+    workflows: ["iOS Native IPA"]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       operation:
@@ -31,13 +35,23 @@ concurrency:
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
+    # One-shot opt-in for this version. Manual staging and device-gated promotion are unchanged.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.head_sha == github.sha &&
+         contains(github.event.workflow_run.head_commit.message, '[stage-ios-v2.6.31]')))
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      CANDIDATE_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.candidate_run }}
       IPA_SHA256: ${{ inputs.ipa_sha256 }}
-      OPERATION: ${{ inputs.operation }}
+      OPERATION: ${{ github.event_name == 'workflow_run' && 'stage' || inputs.operation }}
+      AUTO_STAGE: ${{ github.event_name == 'workflow_run' }}
       DEVICE_VERIFICATION: ${{ inputs.device_verification }}
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
-          [[ "$IPA_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$AUTO_STAGE" == true || "$IPA_SHA256" =~ ^[a-f0-9]{64}$ ]]
           RUN="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN")"
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .path == ".github/workflows/ios-ipa-build.yml"
@@ -56,6 +70,7 @@ jobs:
           ' <<<"$RUN" > /dev/null
           CANDIDATE_COMMIT="$(jq -r .head_sha <<<"$RUN")"
           [[ "$CANDIDATE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$AUTO_STAGE" != true || "$CANDIDATE_COMMIT" == "$GITHUB_SHA" ]]
           gh api "repos/$GITHUB_REPOSITORY/compare/$CANDIDATE_COMMIT...$GITHUB_SHA" \
             | jq -e '.status == "identical" or .status == "ahead"' > /dev/null
           echo "CANDIDATE_COMMIT=$CANDIDATE_COMMIT" >> "$GITHUB_ENV"
@@ -63,13 +78,13 @@ jobs:
         with:
           name: dsbot-native-ios-candidate
           path: candidate
-          run-id: ${{ inputs.candidate_run }}
+          run-id: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.candidate_run }}
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           name: dsbot-ish-arm64-source-and-build
           path: ish-source
-          run-id: ${{ inputs.candidate_run }}
+          run-id: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.candidate_run }}
           github-token: ${{ github.token }}
       - name: Verify and release the archived candidate
         shell: bash
@@ -79,6 +94,10 @@ jobs:
           IPAS=(candidate/*.ipa)
           [[ "${#IPAS[@]}" == 1 ]]
           IPA="${IPAS[0]}"
+          if [[ "$AUTO_STAGE" == true ]]; then
+            jq -e '.version == "2.6.31" and (.build | tostring) == "85"' candidate/ipa-report.json >/dev/null
+            IPA_SHA256="$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' candidate/ipa-report.json)"
+          fi
           python3 scripts/verify-unsigned-ipa.py "$IPA" > "$RUNNER_TEMP/current-report.json"
           jq -e --arg hash "$IPA_SHA256" '.sha256 == $hash' "$RUNNER_TEMP/current-report.json" > /dev/null
           python3 scripts/verify-ish-arm64-artifact.py ish-source

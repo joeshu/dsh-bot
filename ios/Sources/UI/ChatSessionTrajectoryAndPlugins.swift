@@ -392,6 +392,7 @@ struct ChatSessionConfigSheet: View {
     @ObservedObject private var providerStore = ProviderProfileStore.shared
     let bot: BotProfile
     @Binding var selectedModel: String
+    let usesSessionModelPicker: Bool
 
     private var liveBot: BotProfile {
         host.bots.first(where: { $0.id == bot.id }) ?? bot
@@ -401,13 +402,20 @@ struct ChatSessionConfigSheet: View {
         NavigationStack {
             List {
                 Section("模型与权限") {
-                    ModelSelectionView(
-                        host: host,
-                        model: $selectedModel,
-                        allowsTyping: !host.isOfficialEndpoint(host.effectiveApiBaseURL(for: liveBot)),
-                        endpointURL: host.effectiveApiBaseURL(for: liveBot)
-                    )
-                    .disabled(host.isBotStreaming(liveBot.id))
+                    if usesSessionModelPicker {
+                        LabeledContent("当前会话模型", value: selectedModel)
+                        Text("需要切换时，请使用聊天页的模型选择器。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ModelSelectionView(
+                            host: host,
+                            model: $selectedModel,
+                            allowsTyping: !host.isOfficialEndpoint(host.effectiveApiBaseURL(for: liveBot)),
+                            endpointURL: host.effectiveApiBaseURL(for: liveBot)
+                        )
+                        .disabled(host.isBotStreaming(liveBot.id))
+                    }
                     Picker("推理等级", selection: Binding(
                         get: { liveBot.reasoningEffort },
                         set: { host.setReasoningEffort(sessionId: liveBot.id, effort: $0) }

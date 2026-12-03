@@ -11,6 +11,8 @@ process.chdir(workspace)
 const socket = new net.Socket({ fd, readable: true, writable: true })
 const decoder = new FrameDecoder()
 const pending = new Map()
+const maxPendingHostRequests = 64
+const controlRequests = new Set(['chat.abort', 'chat.retry', 'approval.respond', 'user-question.respond', 'agent.suspend'])
 const activeTurns = new Map()
 let recoveringRevision = false
 let unexpectedCrashCount = 0
@@ -28,8 +30,8 @@ function send(message) {
   if (!closed) socket.write(encodeFrame(message))
 }
 
-function fail(id, message) {
-  send({ jsonrpc: '2.0', id, error: { code: -32000, message } })
+function fail(id, message, code = -32000) {
+  send({ jsonrpc: '2.0', id, error: { code, message } })
 }
 
 function stopWorker() {
@@ -48,6 +50,7 @@ let lastBootError = ''
 function launch() {
   const threadDecoder = new FrameDecoder()
   let bootError
+  let failureKind = "worker_exit"
   const thread = new Worker(new URL('./dsh-ios-entry.mjs', import.meta.url), {
     argv: args,
     workerData: { supervised: true, safeMode, recoveringRevision, lastBootError: safeMode ? lastBootError : '' },
@@ -60,6 +63,7 @@ function launch() {
   worker = thread
   startupTimer = setTimeout(() => {
     bootError = 'DSH 启动超时（>75s），已自动切入安全恢复模式'
+    failureKind = 'startup_timeout'
     void thread.terminate()
   }, 75_000).unref()
   thread.on('message', ({ data }) => {
@@ -87,36 +91,45 @@ function launch() {
         continue
       } else if (!message.method) {
         const request = pending.get(message.id)
-        if (request?.method === 'chat.send' && message.error && request.params?.turnId) {
-          activeTurns.delete(String(request.params.turnId))
+        if (request?.method === 'chat.send' && message.error && request.turnId) {
+          const key = request.turnId
+          if (activeTurns.get(key)?.requestId === message.id) activeTurns.delete(key)
         }
         pending.delete(message.id)
       }
       if (message.method === 'chat.done' && message.params?.turnId) {
-        activeTurns.delete(String(message.params.turnId))
+        const key = String(message.params.turnId)
+        if (activeTurns.get(key)?.sessionId === message.params.sessionId) activeTurns.delete(key)
       }
       send(message)
     }
   })
-  thread.on('error', (error) => { bootError = error.message })
-  thread.on('exit', () => {
+  thread.on('error', (error) => {
+    bootError = error.message
+    failureKind = error.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'worker_out_of_memory' : 'worker_error'
+  })
+  thread.on('exit', (exitCode) => {
     clearTimeout(startupTimer)
     clearTimeout(stopTimer)
     clearTimeout(stableReadyTimer)
     if (closed) return
     if (bootError) lastBootError = String(bootError)
-    for (const id of pending.keys()) fail(id, 'DSH engine stopped before completing the request')
-    pending.clear()
-    if (activeTurns.size > 0) {
-      for (const turnInfo of activeTurns.values()) {
-        send({ jsonrpc: '2.0', method: 'chat.done', params: {
-          ...turnInfo, status: 'error', error: 'DSH 引擎已停止，正在恢复',
-        } })
-      }
-      activeTurns.clear()
-    }
     const wasReady = ready
     ready = false
+    if (wasReady && restart === undefined) {
+      send({ jsonrpc: '2.0', method: 'runtime.recovering',
+        params: { kind: failureKind, exitCode, interruptedTurns: activeTurns.size } })
+    }
+    // Settle active turns first. A lost response is not evidence of non-delivery.
+    for (const { sessionId, turnId } of activeTurns.values()) {
+      send({ jsonrpc: '2.0', method: 'chat.done', params: {
+        sessionId, turnId, status: 'error', error: 'DSH 引擎已停止，原回合不会自动重发。',
+        interruptedByRuntime: true,
+      } })
+    }
+    activeTurns.clear()
+    for (const id of pending.keys()) fail(id, 'DSH engine stopped before completing the request', -32070)
+    pending.clear()
     if (wasReady && restart !== undefined) {
       safeMode = false
       lastBootError = ''
@@ -150,14 +163,25 @@ socket.on('data', (buffer) => {
         stopWorker()
       }
     } else if (ready && restart === undefined) {
-      if (message.method && message.id !== undefined) pending.set(message.id, message)
+      if (message.method && message.id !== undefined) {
+        const limit = maxPendingHostRequests + (controlRequests.has(message.method) ? 8 : 0)
+        if (pending.size >= limit) {
+          fail(message.id, 'DSH has too many outstanding requests', -32072)
+          continue
+        }
+        pending.set(message.id, {
+          method: message.method, turnId: String(message.params?.turnId ?? ''),
+        })
+      }
       if (message.method === 'chat.send' && message.params?.turnId) {
         const { sessionId, turnId } = message.params
-        activeTurns.set(String(turnId), { sessionId, turnId })
+        if (!activeTurns.has(String(turnId))) {
+          activeTurns.set(String(turnId), { sessionId, turnId, requestId: message.id })
+        }
       }
       worker.postMessage({ data: encodeFrame(message) })
     } else if (message.method && message.id !== undefined) {
-      fail(message.id, 'DSH is starting')
+      fail(message.id, 'DSH is starting', -32071)
     }
   }
 })

@@ -375,6 +375,7 @@ public struct DSHToolBurstCard: View {
     let onViewFull: (DSHToolActivity) -> Void
     let onOpenFile: ((String) -> Void)?
     @State private var isExpanded = false
+    @State private var visibleActivityCount = 12
     @State private var runningElapsedSec: Int = 0
 
     public init(
@@ -395,8 +396,38 @@ public struct DSHToolBurstCard: View {
         activities.filter { $0.phase == "completed" }.count
     }
 
-    private var failedCount: Int {
-        activities.filter { $0.phase == "failed" || $0.phase == "cancelled" }.count
+    private var failedCount: Int { activities.filter { $0.phase == "failed" }.count }
+    private var cancelledCount: Int { activities.filter { $0.phase == "cancelled" }.count }
+    private var unknownCount: Int {
+        activities.filter { !["started", "completed", "failed", "cancelled"].contains($0.phase) }.count
+    }
+
+    private var allCompleted: Bool { !activities.isEmpty && completedCount == activities.count }
+    private var outcomeSummary: String {
+        if allCompleted { return "全部成功" }
+        return [(completedCount, "成功"), (failedCount, "失败"), (cancelledCount, "取消"), (unknownCount, "未确认")]
+            .filter { $0.0 > 0 }
+            .map { "\($0.0) \($0.1)" }
+            .joined(separator: " · ")
+    }
+
+    private func stepTint(_ step: DSHToolActivity) -> Color {
+        switch step.phase {
+        case "started": return DSTheme.brand
+        case "completed": return DSTheme.success
+        case "failed": return DSTheme.danger
+        default: return .secondary
+        }
+    }
+
+    private func stepIcon(_ step: DSHToolActivity) -> String {
+        switch step.phase {
+        case "started": return step.categoryIcon
+        case "completed": return "checkmark.circle.fill"
+        case "failed": return "xmark.circle.fill"
+        case "cancelled": return "stop.circle"
+        default: return "questionmark.circle"
+        }
     }
 
     private var toolSummaryPills: [(name: String, count: Int)] {
@@ -420,15 +451,15 @@ public struct DSHToolBurstCard: View {
     private var totalDurationLabel: String? {
         let total = activities.compactMap(\.durationMs).reduce(0, +)
         guard total > 0 else { return nil }
-        if total < 1_000 { return "\(total)ms" }
-        return String(format: "%.1fs", Double(total) / 1_000.0)
+        if total < 1_000 { return "累计 \(total)ms" }
+        return String(format: "累计 %.1fs", Double(total) / 1_000.0)
     }
 
     private var statusTint: Color {
         if runningActivity != nil { return DSTheme.brand }
         if failedCount > 0 && completedCount == 0 { return DSTheme.danger }
-        if failedCount > 0 { return DSTheme.warning }
-        return DSTheme.success
+        if failedCount > 0 || cancelledCount > 0 || unknownCount > 0 { return DSTheme.warning }
+        return allCompleted ? DSTheme.success : .secondary
     }
 
     public var body: some View {
@@ -444,7 +475,7 @@ public struct DSHToolBurstCard: View {
                             ProgressView()
                                 .scaleEffect(0.75)
                         } else {
-                            Image(systemName: failedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            Image(systemName: allCompleted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(statusTint)
                         }
@@ -455,9 +486,7 @@ public struct DSHToolBurstCard: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         } else {
-                            let detail = failedCount > 0
-                                ? "\(completedCount) 成功 · \(failedCount) 失败"
-                                : "全部成功"
+                            let detail = outcomeSummary
                             let suffix = totalDurationLabel.map { " · \($0)" } ?? ""
                             Text("执行了 \(activities.count) 项工具调用 · \(detail)\(suffix)")
                                 .font(DSTypographySettings.shared.toolCardFont)
@@ -475,9 +504,9 @@ public struct DSHToolBurstCard: View {
                             ForEach(recentActionSteps) { step in
                                 VStack(alignment: .leading, spacing: 1.5) {
                                     HStack(spacing: 5) {
-                                        Image(systemName: step.phase == "started" ? step.categoryIcon : (step.phase == "failed" ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                                        Image(systemName: stepIcon(step))
                                             .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(step.phase == "started" ? DSTheme.brand : (step.phase == "failed" ? DSTheme.danger : DSTheme.success))
+                                            .foregroundStyle(stepTint(step))
                                             .frame(width: 11)
                                         Text(step.displayLabel)
                                             .font(.system(size: 10.5, weight: .semibold))
@@ -548,12 +577,19 @@ public struct DSHToolBurstCard: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(activities) { activity in
+                    ForEach(Array(activities.prefix(visibleActivityCount))) { activity in
                         DSHToolActivityCard(
                             activity: activity,
                             onViewFull: { onViewFull(activity) },
                             onOpenFile: onOpenFile
                         )
+                    }
+                    if visibleActivityCount < activities.count {
+                        Button("再显示 \(min(12, activities.count - visibleActivityCount)) 项工具") {
+                            visibleActivityCount += 12
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
                 .padding(.top, 2)
@@ -725,6 +761,58 @@ private struct StreamingThinkingSegmentCard: View {
     }
 }
 
+// Purely a presentation filter. No marker dispatches a skill or proves it ran.
+enum DSChatControlText {
+    static func assistantDisplay(_ raw: String, live: Bool = false) -> String {
+        guard raw.contains("<skill") || raw.contains("</skill>") else { return raw }
+        var output: [String] = []
+        var markerBody: [String]?
+        var fence: (Character, Int)?
+        for line in raw.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let marker = trimmed.first, marker == "`" || marker == "~" {
+                let length = trimmed.prefix(while: { $0 == marker }).count
+                if length >= 3 {
+                    if let current = fence {
+                        if current.0 == marker, length >= current.1,
+                           String(trimmed.dropFirst(length)).trimmingCharacters(in: .whitespaces).isEmpty { fence = nil }
+                    } else {
+                        fence = (marker, length)
+                    }
+                    output.append(line)
+                    continue
+                }
+            }
+            if fence != nil {
+                output.append(line)
+            } else if trimmed == "</skill>" {
+                if let body = markerBody { output.append(contentsOf: visibleBody(body)) }
+                markerBody = nil
+            } else if trimmed.range(of: #"^<skill tool="[a-zA-Z0-9_.-]+">$"#, options: .regularExpression) != nil {
+                if let body = markerBody { output.append(contentsOf: visibleBody(body)) }
+                markerBody = []
+            } else if trimmed.range(of: #"^<skill:\s*[a-zA-Z0-9_.-]+>$"#, options: .regularExpression) != nil {
+                continue
+            } else if markerBody != nil {
+                markerBody?.append(line)
+            } else if live, trimmed.hasPrefix("<skill"), !trimmed.contains(">") {
+                continue
+            } else {
+                output.append(line)
+            }
+        }
+        if let body = markerBody { output.append(contentsOf: visibleBody(body)) }
+        return output.joined(separator: "\n")
+    }
+
+    private static func visibleBody(_ lines: [String]) -> [String] {
+        let prose = lines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if prose.lowercased().hasPrefix("loading "),
+           prose.lowercased().contains(" skill") || prose.count < 20 { return [] }
+        return lines
+    }
+}
+
 private struct StreamingTextSegmentCard: View {
     let rawText: String
     let fullTurnText: String
@@ -787,7 +875,7 @@ private struct StreamingTextSegmentCard: View {
             }
             if fullTurnText != rawText && !fullTurnText.isEmpty {
                 Button {
-                    UIPasteboard.general.string = fullTurnText
+                    UIPasteboard.general.string = DSChatControlText.assistantDisplay(fullTurnText, live: !isComplete)
                     DSHaptics.impact(.light)
                 } label: {
                     Label("复制整轮已生成内容", systemImage: "doc.on.doc.fill")
@@ -841,7 +929,7 @@ public struct StreamingTurnRow: View {
 
     private var shortPhaseTitle: String {
         switch liveStream.phase {
-        case .connecting: return "连接中"
+        case .connecting: return liveStream.firstTokenMs == nil ? "连接中" : "等待下一步"
         case .thinking: return "思考中"
         case .preparingTool(let name, _): return "准备 \(name)"
         case .toolRunning(let name): return "执行 \(name)"
@@ -855,12 +943,12 @@ public struct StreamingTurnRow: View {
         var parts: [String] = []
         if let ttft = liveStream.firstTokenMs {
             if ttft >= 1_000 {
-                parts.append(String(format: "首字 %.1fs", Double(ttft) / 1_000.0))
+                parts.append(String(format: "首响应 %.1fs", Double(ttft) / 1_000.0))
             } else {
-                parts.append("首字 \(ttft)ms")
+                parts.append("首响应 \(ttft)ms")
             }
         }
-        if liveStream.charsPerSecond > 0, (!liveStream.content.isEmpty || !liveStream.reasoning.isEmpty) {
+        if case .generating = liveStream.phase, liveStream.charsPerSecond > 0, !liveStream.content.isEmpty {
             parts.append("\(liveStream.charsPerSecond) 字/秒")
         }
         if !liveStream.content.isEmpty {
@@ -874,15 +962,8 @@ public struct StreamingTurnRow: View {
         return parts.joined(separator: " · ")
     }
 
-    private func activitiesForGroup(_ callIds: [String]) -> [DSHToolActivity] {
-        var byCallId: [String: DSHToolActivity] = [:]
-        for act in activeTurnActivities {
-            byCallId[act.callId] = act
-        }
-        return callIds.compactMap { byCallId[$0] }
-    }
-
     public var body: some View {
+        let activitiesByID = Dictionary(activeTurnActivities.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         VStack(alignment: .leading, spacing: 9) {
             if let steer = liveStream.recentSteerNote, !steer.isEmpty {
                 HStack(spacing: 6) {
@@ -946,7 +1027,7 @@ public struct StreamingTurnRow: View {
                 #if canImport(UIKit)
                 if !liveStream.content.isEmpty {
                     Button {
-                        UIPasteboard.general.string = liveStream.content
+                        UIPasteboard.general.string = DSChatControlText.assistantDisplay(liveStream.content, live: true)
                         DSHaptics.impact(.light)
                         copiedDraft = true
                         Task { @MainActor in
@@ -978,18 +1059,20 @@ public struct StreamingTurnRow: View {
                             collapseByDefault: collapseThinkingByDefault
                         )
                     case .text(let rawText, let blocks, let tail, let isComplete):
-                        if !blocks.isEmpty || !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let visible = DSChatControlText.assistantDisplay(rawText, live: !isComplete)
+                        if !visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let filtered = visible != rawText
                             StreamingTextSegmentCard(
-                                rawText: rawText,
+                                rawText: visible,
                                 fullTurnText: liveStream.content,
-                                stableBlocks: blocks,
-                                liveTail: tail,
+                                stableBlocks: filtered ? [visible] : blocks,
+                                liveTail: filtered ? "" : tail,
                                 isComplete: isComplete,
                                 phaseAccent: phaseAccent
                             )
                         }
                     case .toolGroup(let callIds):
-                        let items = activitiesForGroup(callIds)
+                        let items = callIds.compactMap { activitiesByID[$0] }
                         if items.count == 1, let single = items.first {
                             DSHToolActivityCard(
                                 activity: single,
